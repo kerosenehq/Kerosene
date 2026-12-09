@@ -5,7 +5,7 @@ export const t = {
   appName: 'Kerosene',
   homeAria: 'Kerosene home',
   unlockTitle: 'Unlock your drive',
-  unlockTagline: 'Kerosene for your most privacy-needed files.',
+  unlockTagline: 'Your files and photos, encrypted end to end.',
   unlockHint: 'Your files are decrypted in this browser, never on the server.',
   unlockStatusDeriving: 'Deriving your key. This takes a moment on purpose.',
   unlockStatusChecking: 'Checking the vault against the last state this browser saw.',
