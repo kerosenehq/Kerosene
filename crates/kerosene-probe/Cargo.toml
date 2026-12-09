@@ -1,0 +1,26 @@
+[package]
+name = "kerosene-probe"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust media parsers for the browser: EXIF, the JPEG preview inside camera RAW, MP4/MOV boxes, TIFF, ThumbHash. No I/O; built for WebAssembly into the media worker, which holds no keys."
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+fast_image_resize = { version = "6", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["tiff"] }
+kamadak-exif = "0.6"
+thumbhash = "0.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Same pins as kerosene-wasm: one wasm-bindgen CLI processes both.
+wasm-bindgen = "=0.2.130"
+js-sys = "=0.3.107"
+serde_json = "1"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["tiff", "jpeg", "png"] }

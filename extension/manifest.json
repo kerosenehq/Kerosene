@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "Kerosene Verify",
+  "version": "1.0.0",
+  "description": "Verifies every Kerosene web app file against a manifest signed with Ed25519 and ML-DSA before the browser runs it.",
+  "icons": { "128": "icon.png" },
+  "permissions": ["browsingData", "debugger", "declarativeNetRequest", "storage", "tabs", "webNavigation", "webRequest", "webRequestBlocking"],
+  "host_permissions": ["https://*/*", "http://*/*"],
+  "background": { "service_worker": "background.js", "scripts": ["background.js"], "type": "module" },
+  "action": { "default_popup": "popup.html", "default_title": "Kerosene Verify" },
+  "web_accessible_resources": [{ "resources": ["gate.html"], "matches": ["https://*/*", "http://*/*"] }],
+  "content_security_policy": { "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'none'" },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "{97df6c44-cd51-46a5-836e-96a59beadd31}",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": { "required": ["none"] }
+    }
+  }
+}

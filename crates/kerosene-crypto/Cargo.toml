@@ -1,0 +1,48 @@
+[package]
+name = "kerosene-crypto"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Kerosene cryptographic primitives: keyslots, key hierarchy, and chunked AEAD. No I/O."
+
+[features]
+# Allows KDF parameters below the 256 MiB floor. Tests, vectors and fuzzing only.
+insecure-test-params = []
+
+[dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["zeroize"] }
+hkdf = "0.13"
+hmac = "0.13"
+rand_core = "0.10"
+sha2 = "0.11"
+subtle = "2.6"
+unicode-normalization = "0.1.26"
+zeroize = "1.9"
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+# AWS-LC, the library behind aws-lc-rs. Used directly so the cipher context
+# can live in locked memory and sealing need not copy plaintext. Keep the
+# version equal to the one aws-lc-rs (rustls) uses, so AWS-LC is built once.
+aws-lc-sys = "0.47"
+libc = "0.2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
+
+[dev-dependencies]
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
+criterion = "0.8"
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+hex = "0.4.3"
+rand_chacha = "0.10"
+serde_json = "1"
+kerosene-crypto = { path = ".", features = ["insecure-test-params"] }
+sha2 = "0.11"
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
+
+[[bench]]
+name = "throughput"
+harness = false

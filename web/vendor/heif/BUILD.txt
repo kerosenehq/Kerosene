@@ -1,0 +1,9 @@
+Built by tools/heif-wasm/build.sh. Do not edit by hand.
+
+libheif 1.23.7   (LGPL-3.0)  sha256 f7483e818503ea6224c8863e4a56ac02c7089021a98472c811c12aa19faf2475
+libde265 1.1.3  (LGPL-3.0)  sha256 554228bd17788c99a7e63b37ab5634722190e6e2bf60c1dcb01cef328e133905
+emsdk 6.0.13        sha256 8c04da75eeceb015e766f4766b713bae0dbb9156ceaacf3cf353585b88656114
+cmake 4.4.5        sha256 ed85135c5a5135b45e50423cb406dea04ca3338da0b8ef3c9ede963559680be0
+
+ab0b94add9fb81d2bb800e4bf73bd6f8c069ccca2b96874f1eccd8580838979a  heif.wasm
+0dbe86c45199dfcf616230eb9ea2415fa8c7fd46fc61cf130a5e6724f0c75be2  heif.mjs

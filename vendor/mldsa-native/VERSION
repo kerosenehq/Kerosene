@@ -1,0 +1,4 @@
+mldsa-native v2.0.0, commit 834a90d5e846ffa1e1611bd24e160bb2e9b86d35
+https://github.com/pq-code-package/mldsa-native
+The same version AWS-LC (aws-lc-sys 0.47.0) vendors for its ML-DSA; only
+mldsa/ (without the native assembly backends) and LICENSE are copied.

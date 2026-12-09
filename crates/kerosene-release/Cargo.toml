@@ -1,0 +1,16 @@
+[package]
+name = "kerosene-release"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Signs the web app's release manifest with Ed25519 and ML-DSA-65 (AWS-LC), and checks one."
+publish = false
+
+[dependencies]
+# The version rustls already pulls in: one AWS-LC build.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+base64 = "=0.23.1"
+serde_json = "1"
+sha2 = "0.11"
+zeroize = "1.9"

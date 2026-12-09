@@ -1,0 +1,201 @@
+//! The E2EE index: SQLCipher keyed with `K_server` (FORMAT.md 8 and 11.1),
+//! schema version 6.
+//!
+//! The server sees only what it needs to store blobs and order changes:
+//! node IDs, change numbers, name tags, sealed records, blob IDs, wrapped
+//! file keys and blob file lengths. Names, the folder tree, sizes, times and
+//! media details are inside the sealed records.
+
+use std::path::Path;
+
+use kerosene_crypto::secret::SecretBuf;
+use rusqlite::{Connection, OpenFlags};
+
+use crate::{Error, Result};
+
+/// Index database schema version.
+pub const SCHEMA_VERSION: u32 = 6;
+
+const SCHEMA_V6: &str = "
+CREATE TABLE nodes (
+    id          BLOB PRIMARY KEY CHECK (length(id) = 16),
+    seq         INTEGER NOT NULL,
+    name_tag    BLOB NOT NULL UNIQUE CHECK (length(name_tag) = 32),
+    record      BLOB NOT NULL CHECK (length(record) BETWEEN 298 AND 4138),
+    blob_id     BLOB UNIQUE CHECK (blob_id IS NULL OR length(blob_id) = 16),
+    file_key    BLOB CHECK (file_key IS NULL OR length(file_key) = 62),
+    blob_len    INTEGER,
+    needs_media INTEGER NOT NULL DEFAULT 0 CHECK (needs_media IN (0, 1)),
+    CHECK ((blob_id IS NULL) = (file_key IS NULL) AND (blob_id IS NULL) = (blob_len IS NULL))
+) WITHOUT ROWID;
+CREATE INDEX nodes_seq ON nodes(seq);
+CREATE INDEX nodes_media ON nodes(needs_media) WHERE needs_media = 1;
+CREATE TABLE derivatives (
+    node_id  BLOB NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    kind     INTEGER NOT NULL CHECK (kind IN (1, 2)),
+    blob_id  BLOB NOT NULL UNIQUE CHECK (length(blob_id) = 16),
+    file_key BLOB NOT NULL CHECK (length(file_key) = 62),
+    blob_len INTEGER NOT NULL,
+    PRIMARY KEY (node_id, kind)
+) WITHOUT ROWID;
+CREATE TABLE deleted (
+    id  BLOB PRIMARY KEY CHECK (length(id) = 16),
+    seq INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX deleted_seq ON deleted(seq);
+CREATE TABLE state (
+    one    INTEGER PRIMARY KEY CHECK (one = 1),
+    seq    INTEGER NOT NULL,
+    record BLOB NOT NULL
+);
+CREATE TABLE uploads (
+    id         BLOB PRIMARY KEY CHECK (length(id) = 16),
+    blob_id    BLOB NOT NULL UNIQUE CHECK (length(blob_id) = 16),
+    length     INTEGER NOT NULL,
+    received   INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    touched_at INTEGER NOT NULL
+);
+";
+
+/// Passes a key statement value (`x'<hex>'`) straight from locked memory
+/// to SQLCipher, instead of formatting it into a `PRAGMA key` string on the
+/// unlocked heap.
+pub(crate) fn apply_raw_key(conn: &Connection, key: &SecretBuf) -> Result<()> {
+    // Return key mismatches as regular errors without SQLCipher stderr noise.
+    let _ = conn.execute_batch("PRAGMA cipher_log_level = NONE;");
+    // SAFETY: the handle is valid while `conn` lives; SQLCipher copies the
+    // key bytes before returning.
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_key_v2(
+            conn.handle(),
+            c"main".as_ptr(),
+            key.as_slice().as_ptr().cast(),
+            key.len() as i32,
+        )
+    };
+    if rc != rusqlite::ffi::SQLITE_OK {
+        // Keep SQLite's code and message: with SQLCipher's log off they are
+        // the only trace of why the key was refused.
+        // SAFETY: sqlite3_errmsg returns a NUL-terminated string owned by
+        // the connection, valid until its next call; it is copied at once.
+        let msg = unsafe { std::ffi::CStr::from_ptr(rusqlite::ffi::sqlite3_errmsg(conn.handle())) }
+            .to_string_lossy()
+            .into_owned();
+        return Err(Error::Db(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rc),
+            Some(format!("SQLCipher rejected the key: {msg}")),
+        )));
+    }
+    Ok(())
+}
+
+/// The pragmas of FORMAT.md section 8. `cipher_memory_security` stays OFF:
+/// when ON it mlocks every SQLite allocation against RLIMIT_MEMLOCK and
+/// munlocks whole pages on free; process-wide `mlockall` locks SQLite's heap
+/// instead.
+pub(crate) fn configure(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA cipher_compatibility = 4;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -65536;
+         PRAGMA secure_delete = ON;
+         PRAGMA foreign_keys = ON;
+         PRAGMA locking_mode = EXCLUSIVE;",
+    )?;
+    // Fails here, on the first page read, if the key is wrong.
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+        .map_err(|_| Error::WrongIndexKey)?;
+    // WAL under EXCLUSIVE locking keeps the WAL index in heap memory: no -shm file.
+    let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+    if mode != "wal" {
+        return Err(Error::Corrupt("could not enable WAL"));
+    }
+    conn.execute_batch("PRAGMA synchronous = FULL;")?;
+    Ok(())
+}
+
+/// Opens the E2EE index at `path` with `K_server` (32 raw bytes). With
+/// `create`, a missing file becomes an empty index of schema 6.
+pub(crate) fn open(path: &Path, server_key: &[u8], create: bool) -> Result<Connection> {
+    let key: &[u8; 32] = server_key
+        .try_into()
+        .map_err(|_| Error::Refused("the index key must be 32 bytes"))?;
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if create {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let conn = Connection::open_with_flags(path, flags)?;
+    apply_raw_key(&conn, &kerosene_crypto::sqlcipher_key_of(key)?)?;
+    configure(&conn)?;
+    let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    match version {
+        0 if create => conn.execute_batch(&format!(
+            "BEGIN; {SCHEMA_V6} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+        ))?,
+        SCHEMA_VERSION => {}
+        v if v > SCHEMA_VERSION => return Err(Error::SchemaTooNew(v)),
+        _ => return Err(Error::Corrupt("unexpected index schema version")),
+    }
+    Ok(conn)
+}
+
+/// Opens an existing E2EE index snapshot read-only with `K_server` (no WAL
+/// sidecar creation, safe on read-only backup media).
+pub(crate) fn open_readonly(path: &Path, server_key: &[u8]) -> Result<Connection> {
+    let key: &[u8; 32] = server_key
+        .try_into()
+        .map_err(|_| Error::Refused("the index key must be 32 bytes"))?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    apply_raw_key(&conn, &kerosene_crypto::sqlcipher_key_of(key)?)?;
+    conn.execute_batch(
+        "PRAGMA cipher_compatibility = 4;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA query_only = ON;",
+    )?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+        .map_err(|_| Error::WrongIndexKey)?;
+    let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    match version {
+        SCHEMA_VERSION => Ok(conn),
+        v if v > SCHEMA_VERSION => Err(Error::SchemaTooNew(v)),
+        _ => Err(Error::Corrupt("unexpected index schema version")),
+    }
+}
+
+/// Creates a fresh single-file (non-WAL) E2EE index at `path` under `K_server`,
+/// used when writing a backup snapshot rebuilt from a verified records feed.
+pub(crate) fn create_snapshot_db(path: &Path, server_key: &[u8]) -> Result<Connection> {
+    let key: &[u8; 32] = server_key
+        .try_into()
+        .map_err(|_| Error::Refused("the index key must be 32 bytes"))?;
+    let flags =
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    apply_raw_key(&conn, &kerosene_crypto::sqlcipher_key_of(key)?)?;
+    conn.execute_batch(
+        "PRAGMA cipher_compatibility = 4;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA secure_delete = ON;
+         PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = FULL;",
+    )?;
+    conn.execute_batch(&format!(
+        "BEGIN; {SCHEMA_V6} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+    ))?;
+    Ok(conn)
+}
+
+/// Runs SQLCipher's page HMAC check and SQLite's integrity check.
+/// Returns the number of problems found.
+pub(crate) fn integrity_problems(conn: &Connection) -> Result<usize> {
+    let mut stmt = conn.prepare("PRAGMA cipher_integrity_check")?;
+    let cipher = stmt.query_map([], |_| Ok(()))?.count();
+    let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+    let rows: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let sqlite = if rows == ["ok"] { 0 } else { rows.len() };
+    Ok(cipher + sqlite)
+}

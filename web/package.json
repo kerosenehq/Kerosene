@@ -1,0 +1,23 @@
+{
+  "name": "kerosene-web",
+  "private": true,
+  "version": "1.0.0",
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "check": "node scripts/copy-pdfjs.mjs && node scripts/build-wasm.mjs && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
+    "prebuild": "node scripts/copy-pdfjs.mjs && node scripts/build-wasm.mjs",
+    "predev": "node scripts/copy-pdfjs.mjs && node scripts/build-wasm.mjs"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.3.1",
+    "pdfjs-dist": "^6.5.438",
+    "svelte": "5.57.3",
+    "svelte-check": "4.7.8",
+    "thumbhash": "^0.1.1",
+    "typescript": "5.9.3",
+    "vite": "8.3.8"
+  }
+}

@@ -1,0 +1,143 @@
+[package]
+name = "kerosene-crypto-fuzz"
+version = "0.0.0"
+publish = false
+license = "AGPL-3.0-or-later"
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kerosene-crypto = { path = "..", features = ["insecure-test-params"] }
+kerosene-client = { path = "../../kerosene-client" }
+
+[[bin]]
+name = "header_parse"
+path = "fuzz_targets/header_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "blob_open"
+path = "fuzz_targets/blob_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_roundtrip"
+path = "fuzz_targets/stream_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "recovery_phrase"
+path = "fuzz_targets/recovery_phrase.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wrapped_key"
+path = "fuzz_targets/wrapped_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record_body"
+path = "fuzz_targets/record_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record_open"
+path = "fuzz_targets/record_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "header_verifier"
+path = "fuzz_targets/header_verifier.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "padded_blob"
+path = "fuzz_targets/padded_blob.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "records_feed"
+path = "fuzz_targets/records_feed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "device_keyfile"
+path = "fuzz_targets/device_keyfile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "device_roster"
+path = "fuzz_targets/device_roster.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "header_device"
+path = "fuzz_targets/header_device.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "drop_item"
+path = "fuzz_targets/drop_item.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "log_page"
+path = "fuzz_targets/log_page.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "panic_request"
+path = "fuzz_targets/panic_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "backup_manifest"
+path = "fuzz_targets/backup_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "drop_upload"
+path = "fuzz_targets/drop_upload.rs"
+test = false
+doc = false
+bench = false

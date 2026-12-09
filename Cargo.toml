@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/kerosene", "crates/kerosene-client", "crates/kerosene-crypto", "crates/kerosene-fuse", "crates/kerosene-media", "crates/kerosene-mobile", "crates/kerosene-probe", "crates/kerosene-release", "crates/kerosene-server", "crates/kerosene-vault", "crates/kerosene-wasm"]
+
+[workspace.package]
+edition = "2024"
+license = "AGPL-3.0-or-later"
+rust-version = "1.91"
+
+[profile.release]
+panic = "abort"
+debug = false
+
+[profile.bench]
+debug = false
+
+# Decoders and crypto are slow unoptimized; tests run against them constantly.
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Kerosene blocked</title>
+    <link rel="stylesheet" href="pages.css" />
+  </head>
+  <body class="blocked">
+    <main>
+      <h1>This Kerosene server was blocked</h1>
+      <p>The web app it served is not a signed Kerosene release. Do not enter your password on it.</p>
+      <p class="reason" id="reason"></p>
+      <p class="origin" id="origin"></p>
+      <p>The server or someone between it and you may have changed the app. Check the server before you use it again; a laptop or the <code>kerosene</code> command line still reach your files safely.</p>
+      <p><button id="retry">Check again</button></p>
+    </main>
+    <script type="module" src="blocked.js"></script>
+  </body>
+</html>

@@ -1,0 +1,381 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+    paths-ignore: &docs-only
+      - "**.md"
+      - "docs/images/**"
+      - "LICENSE"
+  pull_request:
+    paths-ignore: *docs-only
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the run in progress.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Incremental build state is large and useless across runs.
+  CARGO_INCREMENTAL: 0
+  # No debug info: smaller caches, faster links. Backtraces keep line numbers
+  # out, which CI logs do not need.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  RUST_BACKTRACE: short
+  # Caches are written from master only; other branches and pull requests
+  # restore them but never evict master's.
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/master' }}
+
+jobs:
+  # Format, lint, tests, WebAssembly builds, test vectors, CLI tests, advisories.
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      # Preinstalled toolchains this job never uses (.NET, Android, Haskell,
+      # CodeQL); deleted in the background while the job sets up.
+      - name: Free disk space
+        run: sudo nohup rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      # tools/verify_vectors.py needs Argon2id, ML-KEM-768 and ML-DSA-65
+      # from cryptography 50 or later; Ubuntu 24.04's python3-cryptography is older.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: .github/workflows/ci.yml
+      - run: python3 -m pip install "cryptography>=50"
+      - name: Toolchains
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup target add wasm32-unknown-unknown
+      # Prebuilt binaries instead of compiling them with cargo install.
+      # wasm-bindgen must match the version kerosene-wasm pins
+      # (web/scripts/build-wasm.mjs refuses any other).
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,wasm-bindgen@0.2.130
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check
+          cache-on-failure: true
+          save-if: ${{ env.SAVE_CACHE }}
+      # apt's package lists and .debs, so installs skip Ubuntu's mirrors
+      # (sometimes very slow). Refreshed weekly and when the list changes.
+      - name: Week for the apt cache
+        id: week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with: &apt-cache
+          path: ~/apt-cache
+          key: apt-${{ runner.os }}-${{ hashFiles('.github/scripts/apt-install.sh') }}-${{ steps.week.outputs.week }}
+          restore-keys: apt-${{ runner.os }}-${{ hashFiles('.github/scripts/apt-install.sh') }}-
+      - name: System libraries
+        run: .github/scripts/apt-install.sh
+      - name: Format, lint, tests, wasm, vectors, CLI tests, advisories
+        run: tools/check.sh --no-canary
+
+  # Every fuzz target, in parallel. The corpus is kept between runs so each
+  # run starts where the last one stopped.
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchains
+        run: rustup toolchain install nightly --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fuzz
+          workspaces: |
+            crates/kerosene-crypto/fuzz -> target
+            crates/kerosene-media/fuzz -> target
+            crates/kerosene-probe/fuzz -> target
+          cache-on-failure: true
+          save-if: ${{ env.SAVE_CACHE }}
+      - uses: actions/cache@v6
+        with:
+          path: |
+            crates/kerosene-crypto/fuzz/corpus
+            crates/kerosene-media/fuzz/corpus
+            crates/kerosene-probe/fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Fuzz every target for 60 s
+        run: FUZZ_SECONDS=60 tools/fuzz.sh
+      - name: Upload crashing inputs and logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kerosene-fuzz-failure
+          if-no-files-found: ignore
+          path: |
+            crates/*/fuzz/artifacts
+            target/fuzz-logs
+
+  # No plaintext on disk: as root, with all memory locked, the full sandbox,
+  # and swap scanned; then a self-test that planted plaintext is caught.
+  canary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      # The canary's multi-GB vault, backup and export need the space.
+      - name: Free disk space
+        run: sudo nohup rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: .github/workflows/ci.yml
+      - run: python3 -m pip install "cryptography>=50"
+      - name: Toolchains
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: canary
+          cache-on-failure: true
+          save-if: ${{ env.SAVE_CACHE }}
+      - name: Week for the apt cache
+        id: week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with: *apt-cache
+      - name: System libraries
+        run: .github/scripts/apt-install.sh
+      - name: Build the web app and kerosene
+        run: |
+          npm --prefix web ci --no-audit --no-fund
+          npm --prefix web run build
+          cargo build --release -p kerosene
+          cargo build --release -p kerosene --example drop_canary
+      # Most runners come with swap, some none; the canary must scan swap.
+      - name: Swap for the canary to scan
+        run: |
+          if ! swapon --show --noheadings | grep -q .; then
+            sudo fallocate -l 2G /mnt/kerosene-swap
+            sudo chmod 600 /mnt/kerosene-swap
+            sudo mkswap /mnt/kerosene-swap
+            sudo swapon /mnt/kerosene-swap
+          fi
+          swapon --show
+      - name: "Canary (as root: all memory locked, full sandbox, swap scanned)"
+        # sudo resets PATH to the system python3, which lacks cryptography 50.
+        run: sudo -E env KEROSENE_BIN="$PWD/target/release/kerosene" CANARY_PYTHON="$(command -v python3)" CANARY_REQUIRE_SWAP=1 CANARY_REQUIRE_LOCKED=1 tools/canary.sh
+      - name: Canary self-test (planted plaintext must be found)
+        run: |
+          if KEROSENE_BIN="$PWD/target/release/kerosene" CANARY_PLANT=1 tools/canary.sh; then
+            echo "the canary did not catch planted plaintext"; exit 1
+          fi
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - name: Install Android NDK r27c & platform 35
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-linux-android
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android
+          cache-on-failure: true
+          save-if: ${{ env.SAVE_CACHE }}
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.10.2"
+          cache-read-only: ${{ env.SAVE_CACHE != 'true' }}
+      # kerosene-mobile's host tests and lints run in the check job.
+      - name: Cross-compile libkerosene_mobile.so & generate UniFFI Kotlin bindings
+        run: |
+          cargo ndk -t arm64-v8a --platform 26 -o android/app/src/main/jniLibs build --release -p kerosene-mobile
+          cargo run -p kerosene-mobile --features bindgen-cli --bin uniffi-bindgen -- \
+            generate \
+            --library target/aarch64-linux-android/release/libkerosene_mobile.so \
+            --language kotlin --no-format \
+            --out-dir android/app/src/main/java
+      - name: Build Android debug & R8 release APKs
+        working-directory: android
+        run: gradle -Dorg.gradle.jvmargs="-Xmx2048m -XX:MaxMetaspaceSize=512m" :app:assembleDebug :app:assembleRelease
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kerosene-android-apks
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/release/app-release-unsigned.apk
+
+  ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Free disk space
+        run: sudo nohup rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            tools/ui/package-lock.json
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: .github/workflows/ci.yml
+      - run: python3 -m pip install "cryptography>=50"
+      - name: Toolchains
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ui
+          cache-on-failure: true
+          save-if: ${{ env.SAVE_CACHE }}
+      - name: Week for the apt cache
+        id: week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with: *apt-cache
+      - name: System libraries
+        run: .github/scripts/apt-install.sh
+      - name: Build web app
+        run: |
+          npm --prefix web ci --no-audit --no-fund
+          npm --prefix web run build
+          npm --prefix tools/ui ci --no-audit --no-fund
+      # Browser builds are kept per Playwright version; their system
+      # libraries are installed every run.
+      - uses: actions/cache@v6
+        id: playwright
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('tools/ui/package-lock.json') }}
+      - name: Playwright browsers
+        run: |
+          npx --prefix tools/ui playwright-core install-deps chromium firefox
+          if [[ "${{ steps.playwright.outputs.cache-hit }}" != true ]]; then
+            npx --prefix tools/ui playwright-core install chromium firefox
+          fi
+      - name: End-to-end UI, tamper, verifier and media suites
+        run: |
+          CHROMIUM=$(node --input-type=module -e "import { chromium } from './tools/ui/node_modules/playwright-core/index.mjs'; console.log(chromium.executablePath())")
+          FIREFOX=$(node --input-type=module -e "import { firefox } from './tools/ui/node_modules/playwright-core/index.mjs'; console.log(firefox.executablePath())")
+          export CHROMIUM FIREFOX
+          tools/ui/run.sh
+          tools/media_test.sh
+      - name: Upload UI logs and screenshots on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kerosene-ui-failure
+          if-no-files-found: ignore
+          path: |
+            target/ui-tour/*.log
+            target/ui-tour/shots
+            target/ui-albums/shots
+            target/media-test/*.log
+
+  arm64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Toolchains
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add wasm32-unknown-unknown aarch64-unknown-linux-gnu
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.130
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: arm64
+          cache-on-failure: true
+          save-if: ${{ env.SAVE_CACHE }}
+      - name: Cross-compilation toolchain and arm64 OpenSSL
+        run: |
+          sudo rm -f /var/lib/man-db/auto-update
+          sudo dpkg --add-architecture arm64
+          cat <<'EOF' | sudo tee /etc/apt/sources.list.d/ubuntu-arm64.sources > /dev/null
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports/
+          Suites: noble noble-updates noble-security
+          Components: main universe
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+          sudo sed -i '/^Architectures:/d' /etc/apt/sources.list.d/ubuntu.sources
+          sudo sed -i '/^Signed-By:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get update -q
+          sudo apt-get install -yq clang llvm cmake pkg-config gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross libssl-dev:arm64
+      - name: Build web app (embedded by kerosene-server)
+        run: |
+          npm --prefix web ci --no-audit --no-fund
+          npm --prefix web run build
+      - name: Cross-compile kerosene for aarch64-unknown-linux-gnu
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_PATH: /usr/lib/aarch64-linux-gnu/pkgconfig
+          OPENSSL_LIB_DIR: /usr/lib/aarch64-linux-gnu
+          OPENSSL_INCLUDE_DIR: /usr/include
+        run: |
+          cargo build --release --target aarch64-unknown-linux-gnu -p kerosene
+          file target/aarch64-unknown-linux-gnu/release/kerosene
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kerosene-linux-arm64
+          path: target/aarch64-unknown-linux-gnu/release/kerosene

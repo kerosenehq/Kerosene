@@ -1,0 +1,48 @@
+[package]
+name = "kerosene-media"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Kerosene media worker: decodes untrusted images in a sandboxed process."
+
+[features]
+# HEIF family (HEIC, AVIF) through the system libheif and its plugins.
+heif = ["dep:libheif-rs"]
+# Video poster frames and metadata through the system FFmpeg.
+video = ["dep:ffmpeg-next", "dep:ffmpeg-sys-next"]
+# Camera RAW (CR2, CR3, NEF, ARW, DNG, RAF, ORF, RW2, ...) through the
+# system LibRaw.
+raw = ["dep:bindgen", "dep:pkg-config"]
+# Crash, hang and sandbox-probe commands for tests. Never in release builds.
+test-hooks = []
+
+[dependencies]
+fast_image_resize = "6"
+ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-scaling"], optional = true }
+ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "avformat", "swscale"], optional = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "tiff"] }
+kamadak-exif = "0.6"
+libc = "0.2"
+libheif-rs = { version = "3", optional = true, default-features = false, features = ["v1_17"] }
+thumbhash = "0.1"
+webp = { version = "0.3", default-features = false }
+
+[build-dependencies]
+bindgen = { version = "0.73", default-features = false, features = ["runtime"], optional = true }
+pkg-config = { version = "0.3", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+seccompiler = "0.5"
+
+[dev-dependencies]
+kerosene-media = { path = ".", features = ["test-hooks", "heif", "video", "raw"] }
+
+[[bin]]
+name = "kerosene-media-worker"
+path = "src/bin/worker.rs"
+
+[[example]]
+name = "sample_heif"
+required-features = ["heif"]

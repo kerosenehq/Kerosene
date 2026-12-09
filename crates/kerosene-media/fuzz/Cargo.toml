@@ -1,0 +1,23 @@
+[package]
+name = "kerosene-media-fuzz"
+version = "0.0.0"
+publish = false
+license = "AGPL-3.0-or-later"
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kerosene-media = { path = ".." }
+
+[[bin]]
+name = "process_image"
+path = "fuzz_targets/process_image.rs"
+test = false
+doc = false
+bench = false

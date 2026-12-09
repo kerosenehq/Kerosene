@@ -1,0 +1,547 @@
+//! Server API tests for the panic lock (FORMAT.md 13.6): signed panic
+//! while locked and unlocked, single-use challenges, domain separation from
+//! device unlock, both signature halves required, blocking a device and
+//! lifting the block by keep or revoke, and the kind-3 drop item.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, Request, StatusCode};
+use http_body_util::BodyExt;
+use kerosene_crypto::{
+    BlobId, DeviceId, DeviceKeyPair, DeviceRole, HybridSignature, LogEvent, PanicAction, Password, VaultKeys,
+    lock_reason, testing,
+};
+use kerosene_server::b64;
+use kerosene_server::state::{AppState, Config};
+use kerosene_vault::{DROP_DIR, OpenOptions, Vault, os_rng};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const PW: &str = "panic server test password";
+
+fn scratch(name: &str) -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "server-panic-{name}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn new_app(dir: &Path) -> (AppState, axum::Router) {
+    let state = AppState::new(Config {
+        data_dir: dir.to_path_buf(),
+        allowed_hosts: ["localhost".to_owned()].into(),
+        idle_lock: Duration::from_secs(900),
+        listen: vec!["127.0.0.1:8443".parse().unwrap()],
+        backup_dir: None,
+        backup_every: None,
+        backup_keep: kerosene_vault::DEFAULT_KEEP_GENERATIONS,
+        drop_quota: kerosene_vault::DEFAULT_DROP_QUOTA,
+    });
+    let app = kerosene_server::router(state.clone());
+    (state, app)
+}
+
+async fn send(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    body: Vec<u8>,
+    content_type: Option<&str>,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "localhost:8443")
+        .header("x-kerosene", "1");
+    if let Some(c) = cookie {
+        b = b.header("cookie", c);
+    }
+    if let Some(ct) = content_type {
+        b = b.header("content-type", ct);
+    }
+    let resp = app
+        .clone()
+        .oneshot(b.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let (parts, body) = resp.into_parts();
+    (
+        parts.status,
+        parts.headers,
+        body.collect().await.unwrap().to_bytes(),
+    )
+}
+
+async fn post_json(app: &axum::Router, path: &str, cookie: Option<&str>, v: &Value) -> (StatusCode, Value) {
+    let (st, _, body) = send(
+        app,
+        "POST",
+        path,
+        cookie,
+        v.to_string().into_bytes(),
+        Some("application/json"),
+    )
+    .await;
+    (st, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+fn cookie_from(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .map(str::to_owned)
+}
+
+struct Fixture {
+    dir: PathBuf,
+    keys: VaultKeys,
+    auth: Vec<u8>,
+    a: DeviceKeyPair,
+    b: DeviceKeyPair,
+    vault_id: [u8; 16],
+}
+
+fn init(name: &str) -> Fixture {
+    let dir = scratch(name);
+    let opts = OpenOptions {
+        seen_dir: None,
+        enforce_kdf_floor: false,
+        accept_older_state: false,
+    };
+    let pw = Password::new(PW).unwrap();
+    let mut rng = os_rng();
+    let a = DeviceKeyPair::generate(&mut rng).unwrap();
+    let b = DeviceKeyPair::generate(&mut rng).unwrap();
+    let (mut v, _) = Vault::init(&dir, &pw, testing::insecure_params(256, 1, 1).unwrap(), &opts).unwrap();
+    v.enroll_device(a.public().clone(), "Phone".into(), DeviceRole::Client, true)
+        .unwrap();
+    v.enroll_device(b.public().clone(), "Lost laptop".into(), DeviceRole::Client, true)
+        .unwrap();
+    let header = v.header().clone();
+    drop(v);
+    let keys = header.unlock_with_password(&pw).unwrap();
+    let auth = header
+        .public_params()
+        .unwrap()
+        .derive(&pw)
+        .unwrap()
+        .auth_key()
+        .unwrap()
+        .as_slice()
+        .to_vec();
+    Fixture {
+        dir,
+        keys,
+        auth,
+        a,
+        b,
+        vault_id: header.vault_id(),
+    }
+}
+
+/// Password unlock, retrying through the back-off.
+async fn unlock(app: &axum::Router, f: &Fixture) -> String {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let cookie = loop {
+        let (st, hdrs, _) = send(
+            app,
+            "POST",
+            "/api/unlock/proof?target=password",
+            None,
+            f.auth.clone(),
+            Some("application/octet-stream"),
+        )
+        .await;
+        if st == StatusCode::OK {
+            break cookie_from(&hdrs).unwrap();
+        }
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+        assert!(Instant::now() < deadline, "backoff never ended");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    let (st, _, _) = send(
+        app,
+        "POST",
+        "/api/unlock/key",
+        Some(&cookie),
+        f.keys.server_key().unwrap().as_slice().to_vec(),
+        Some("application/octet-stream"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    cookie
+}
+
+async fn panic_challenge(app: &axum::Router, dev: &DeviceKeyPair) -> (StatusCode, Option<[u8; 32]>) {
+    let (st, v) = post_json(
+        app,
+        "/api/panic/challenge",
+        None,
+        &json!({ "device_id": dev.device_id().to_string() }),
+    )
+    .await;
+    let ch = v["challenge"]
+        .as_str()
+        .map(|c| b64::decode(c).unwrap().try_into().unwrap());
+    (st, ch)
+}
+
+fn panic_body(
+    dev: &DeviceKeyPair,
+    challenge: &[u8; 32],
+    action: PanicAction,
+    target: Option<&DeviceId>,
+    sig: &HybridSignature,
+) -> Value {
+    let mut v = json!({
+        "device_id": dev.device_id().to_string(),
+        "challenge": b64::encode(challenge),
+        "action": action as u8,
+        "signature": b64::encode(&sig.to_bytes()),
+    });
+    if let Some(t) = target {
+        v["target"] = json!(t.to_string());
+    }
+    v
+}
+
+/// Fetches a challenge, signs it properly and sends the panic.
+async fn panic(
+    app: &axum::Router,
+    f: &Fixture,
+    dev: &DeviceKeyPair,
+    action: PanicAction,
+    target: Option<&DeviceId>,
+) -> StatusCode {
+    let (st, ch) = panic_challenge(app, dev).await;
+    if st != StatusCode::OK {
+        return st;
+    }
+    let ch = ch.unwrap();
+    let zero = DeviceId::from_bytes([0; 16]);
+    let sig = dev
+        .sign_panic(&f.vault_id, &ch, action, target.unwrap_or(&zero))
+        .unwrap();
+    post_json(
+        app,
+        "/api/panic",
+        None,
+        &panic_body(dev, &ch, action, target, &sig),
+    )
+    .await
+    .0
+}
+
+async fn is_unlocked(app: &axum::Router) -> bool {
+    let (_, _, body) = send(app, "GET", "/api/status", None, Vec::new(), None).await;
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    v["unlocked"].as_bool().unwrap()
+}
+
+/// Opens every item in `drop/` (no deletion) and returns the entries with
+/// the kind they came in.
+fn drop_events(f: &Fixture) -> Vec<(LogEvent, [u8; 16], u64)> {
+    let mut raw = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(f.dir.join(DROP_DIR)) {
+        for e in rd {
+            let e = e.unwrap();
+            let name = e.file_name().into_string().unwrap();
+            if let Ok(id) = BlobId::from_hex(&name) {
+                raw.push((id, std::fs::read(e.path()).unwrap()));
+            }
+        }
+    }
+    let ingest = kerosene_client::open_drop_items(&f.keys, &raw);
+    ingest
+        .entries
+        .iter()
+        .map(|e| (e.event, e.device_id, e.detail))
+        .collect()
+}
+
+async fn blocked_list(app: &axum::Router, cookie: &str) -> Vec<String> {
+    let (st, _, body) = send(app, "GET", "/api/devices/blocked", Some(cookie), Vec::new(), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    v["blocked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn panic_while_unlocked_ends_every_session_and_blocks() {
+    let f = init("unlocked");
+    let (_state, app) = new_app(&f.dir);
+    let s1 = unlock(&app, &f).await;
+    let s2 = unlock(&app, &f).await;
+    assert!(is_unlocked(&app).await);
+
+    let st = panic(&app, &f, &f.a, PanicAction::LockAndBlock, Some(&f.b.device_id())).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!is_unlocked(&app).await);
+    for s in [&s1, &s2] {
+        let (st, _, _) = send(&app, "GET", "/api/records.bin?since=0", Some(s), Vec::new(), None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        kerosene_vault::read_blocked(&f.dir).unwrap(),
+        vec![f.b.device_id()]
+    );
+
+    // The blocked device can neither unlock nor panic; the password still unlocks.
+    let (st, _) = post_json(
+        &app,
+        "/api/unlock/device/challenge",
+        None,
+        &json!({ "device_id": f.b.device_id().to_string() }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(panic_challenge(&app, &f.b).await.0, StatusCode::UNAUTHORIZED);
+    let cookie = unlock(&app, &f).await;
+    assert_eq!(
+        blocked_list(&app, &cookie).await,
+        vec![f.b.device_id().to_string()]
+    );
+
+    // The drop box says who panicked, the action and the target, then the lock.
+    let ev = drop_events(&f);
+    assert!(ev.contains(&(LogEvent::Panic, *f.a.device_id().as_bytes(), 2)));
+    assert!(ev.contains(&(LogEvent::DeviceBlocked, *f.b.device_id().as_bytes(), 0)));
+    assert!(ev.contains(&(LogEvent::Lock, [0; 16], lock_reason::PANIC)));
+
+    // Keep: the block is lifted and the device can ask for a challenge again.
+    let (st, v) = post_json(
+        &app,
+        "/api/devices/unblock",
+        Some(&cookie),
+        &json!({ "device_id": f.b.device_id().to_string() }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["was_blocked"], true);
+    assert!(blocked_list(&app, &cookie).await.is_empty());
+    assert_eq!(panic_challenge(&app, &f.b).await.0, StatusCode::OK);
+    assert!(drop_events(&f).contains(&(LogEvent::DeviceUnblocked, *f.b.device_id().as_bytes(), 0)));
+
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+#[tokio::test]
+async fn panic_while_locked_and_bad_requests_are_refused() {
+    let f = init("locked");
+    let (_state, app) = new_app(&f.dir);
+    let zero = DeviceId::from_bytes([0; 16]);
+
+    // Replay: the same signed body works once.
+    let (st, ch) = panic_challenge(&app, &f.a).await;
+    assert_eq!(st, StatusCode::OK);
+    let ch = ch.unwrap();
+    let sig =
+        f.a.sign_panic(&f.vault_id, &ch, PanicAction::Lock, &zero)
+            .unwrap();
+    let body = panic_body(&f.a, &ch, PanicAction::Lock, None, &sig);
+    assert_eq!(post_json(&app, "/api/panic", None, &body).await.0, StatusCode::OK);
+    assert_eq!(
+        post_json(&app, "/api/panic", None, &body).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(drop_events(&f).contains(&(LogEvent::Panic, *f.a.device_id().as_bytes(), 1)));
+
+    // A challenge issued to another device.
+    let (_, ch) = panic_challenge(&app, &f.a).await;
+    let ch = ch.unwrap();
+    let sig =
+        f.b.sign_panic(&f.vault_id, &ch, PanicAction::Lock, &zero)
+            .unwrap();
+    let body = panic_body(&f.b, &ch, PanicAction::Lock, None, &sig);
+    assert_eq!(
+        post_json(&app, "/api/panic", None, &body).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // A made-up challenge.
+    let ch = [7u8; 32];
+    let sig =
+        f.a.sign_panic(&f.vault_id, &ch, PanicAction::Lock, &zero)
+            .unwrap();
+    let body = panic_body(&f.a, &ch, PanicAction::Lock, None, &sig);
+    assert_eq!(
+        post_json(&app, "/api/panic", None, &body).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Cross-protocol: a device-auth signature sent as a panic.
+    let (_, ch) = panic_challenge(&app, &f.a).await;
+    let ch = ch.unwrap();
+    let sig = f.a.sign_unlock_challenge(&f.vault_id, &ch).unwrap();
+    let body = panic_body(&f.a, &ch, PanicAction::Lock, None, &sig);
+    assert_eq!(
+        post_json(&app, "/api/panic", None, &body).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // The signed action or target changed after signing.
+    let (_, ch) = panic_challenge(&app, &f.a).await;
+    let ch = ch.unwrap();
+    let sig =
+        f.a.sign_panic(&f.vault_id, &ch, PanicAction::Lock, &zero)
+            .unwrap();
+    let body = panic_body(&f.a, &ch, PanicAction::LockAndBlock, Some(&f.b.device_id()), &sig);
+    assert_eq!(
+        post_json(&app, "/api/panic", None, &body).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Only one half valid: swap in the other half of a signature over
+    // another message.
+    for keep_ed in [true, false] {
+        let (_, ch) = panic_challenge(&app, &f.a).await;
+        let ch = ch.unwrap();
+        let good =
+            f.a.sign_panic(&f.vault_id, &ch, PanicAction::Lock, &zero)
+                .unwrap();
+        let other =
+            f.a.sign_panic(&f.vault_id, &[1; 32], PanicAction::Lock, &zero)
+                .unwrap();
+        let mixed = if keep_ed {
+            HybridSignature::from_parts(*good.ed25519(), *other.ml_dsa_65())
+        } else {
+            HybridSignature::from_parts(*other.ed25519(), *good.ml_dsa_65())
+        };
+        let body = panic_body(&f.a, &ch, PanicAction::Lock, None, &mixed);
+        assert_eq!(
+            post_json(&app, "/api/panic", None, &body).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // Malformed pairings are refused before any signature check.
+    let (_, ch) = panic_challenge(&app, &f.a).await;
+    let ch = ch.unwrap();
+    let sig =
+        f.a.sign_panic(&f.vault_id, &ch, PanicAction::Lock, &zero)
+            .unwrap();
+    for body in [
+        panic_body(&f.a, &ch, PanicAction::LockAndBlock, None, &sig),
+        panic_body(&f.a, &ch, PanicAction::Lock, Some(&f.b.device_id()), &sig),
+        panic_body(&f.a, &ch, PanicAction::LockAndBlock, Some(&f.a.device_id()), &sig),
+    ] {
+        assert_eq!(
+            post_json(&app, "/api/panic", None, &body).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut bad_action = panic_body(&f.a, &ch, PanicAction::Lock, None, &sig);
+    bad_action["action"] = json!(3);
+    assert_eq!(
+        post_json(&app, "/api/panic", None, &bad_action).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Only enrolled devices can be blocked.
+    let stranger = DeviceId::from_bytes([0x55; 16]);
+    assert_eq!(
+        panic(&app, &f, &f.a, PanicAction::LockAndBlock, Some(&stranger)).await,
+        StatusCode::CONFLICT
+    );
+    // An unknown device gets no panic challenge.
+    let rogue = DeviceKeyPair::generate(&mut os_rng()).unwrap();
+    assert_eq!(panic_challenge(&app, &rogue).await.0, StatusCode::UNAUTHORIZED);
+
+    // Cross-protocol the other way: a panic signature sent as a device unlock.
+    let (st, v) = post_json(
+        &app,
+        "/api/unlock/device/challenge",
+        None,
+        &json!({ "device_id": f.a.device_id().to_string() }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ch: [u8; 32] = b64::decode(v["challenge"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let sig =
+        f.a.sign_panic(&f.vault_id, &ch, PanicAction::Lock, &zero)
+            .unwrap();
+    let (st, _) = post_json(
+        &app,
+        "/api/unlock/device",
+        None,
+        &json!({
+            "device_id": f.a.device_id().to_string(),
+            "challenge": b64::encode(&ch),
+            "signature": b64::encode(&sig.to_bytes()),
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert!(!is_unlocked(&app).await);
+
+    // Failed panics show up as failed unlocks.
+    let failed: u64 = drop_events(&f)
+        .iter()
+        .filter(|e| e.0 == LogEvent::FailedUnlocks)
+        .map(|e| e.2)
+        .sum();
+    assert!(failed >= 1, "failed panics are logged");
+
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+#[tokio::test]
+async fn revoke_clears_block_and_session_lock_logs_panic() {
+    let f = init("revoke");
+    let (_state, app) = new_app(&f.dir);
+    assert_eq!(
+        panic(&app, &f, &f.a, PanicAction::LockAndBlock, Some(&f.b.device_id())).await,
+        StatusCode::OK
+    );
+    assert_eq!(kerosene_vault::read_blocked(&f.dir).unwrap().len(), 1);
+
+    // Revoke through a local vault (the roster write clears the block).
+    {
+        let opts = OpenOptions {
+            seen_dir: None,
+            enforce_kdf_floor: false,
+            accept_older_state: false,
+        };
+        let pw = Password::new(PW).unwrap();
+        let mut v = Vault::open(&f.dir, kerosene_vault::Unlock::Password(&pw), &opts).unwrap();
+        assert!(v.revoke_device(&f.b.device_id()).unwrap().0);
+    }
+    assert!(kerosene_vault::read_blocked(&f.dir).unwrap().is_empty());
+
+    // "Lock everything now" from a live session.
+    let (_state, app) = new_app(&f.dir);
+    let cookie = unlock(&app, &f).await;
+    let (st, _) = post_json(&app, "/api/lock", Some(&cookie), &json!({ "reason": "panic" })).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!is_unlocked(&app).await);
+    let ev = drop_events(&f);
+    assert!(ev.contains(&(LogEvent::Panic, [0; 16], 0)));
+    assert!(ev.contains(&(LogEvent::Lock, [0; 16], lock_reason::PANIC)));
+
+    // An unknown reason is refused; an empty body is a manual lock.
+    let cookie = unlock(&app, &f).await;
+    let (st, _) = post_json(&app, "/api/lock", Some(&cookie), &json!({ "reason": "later" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _, _) = send(&app, "POST", "/api/lock", Some(&cookie), Vec::new(), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(drop_events(&f).contains(&(LogEvent::Lock, [0; 16], lock_reason::MANUAL)));
+
+    let _ = std::fs::remove_dir_all(&f.dir);
+}

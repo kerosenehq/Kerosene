@@ -1,0 +1,39 @@
+[package]
+name = "kerosene-wasm"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Kerosene in the browser: the key worker's core, built for WebAssembly."
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Self-test against the suite 1 vectors. Never part of a shipped web app:
+# it enables kerosene-crypto's test constructors.
+selftest = ["kerosene-crypto/insecure-test-params"]
+
+[dependencies]
+kerosene-client = { path = "../kerosene-client" }
+kerosene-crypto = { path = "../kerosene-crypto" }
+# Same version rcgen pulls in on the server side: one copy in the tree.
+base64 = "=0.23.1"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+serde_json = "1"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+rand_core = "0.10"
+# Pinned: the wasm-bindgen CLI that processes the output must be this exact
+# version (cargo install wasm-bindgen-cli --version 0.2.130 --locked).
+wasm-bindgen = "=0.2.130"
+js-sys = "=0.3.107"
+sha2 = "0.11"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["sys_rng", "wasm_js"] }
+
+[dev-dependencies]
+kerosene-wasm = { path = ".", features = ["selftest"] }
+kerosene-crypto = { path = "../kerosene-crypto", features = ["insecure-test-params"] }
+serde_json = "1"

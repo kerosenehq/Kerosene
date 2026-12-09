@@ -1,0 +1,87 @@
+# Kerosene as a system service.
+#
+#   sudo install -m 0755 target/release/kerosene /usr/local/bin/kerosene
+#   sudo useradd --system --home-dir /var/lib/kerosene --shell /usr/sbin/nologin kerosene
+#   sudo install -d -o kerosene -g kerosene -m 0700 /var/lib/kerosene
+#   sudo install -m 0644 dist/kerosene.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+# Create the vault once, as the service user and with memory locked like
+# the service (prints the recovery phrase; write it down):
+#   sudo systemd-run --pty --wait --uid=kerosene -p LimitMEMLOCK=infinity \
+#     /usr/local/bin/kerosene --data /var/lib/kerosene init
+#   sudo systemctl enable --now kerosene
+#
+# The vault starts locked and holds no keys until someone unlocks it in the
+# browser. To reach it from other devices, add a --listen with this
+# machine's LAN address (sudo systemctl edit kerosene) and open that port.
+#
+# Kerosene sandboxes itself (Landlock, seccomp, mlockall); everything below
+# is a second, independent layer.
+
+[Unit]
+Description=Kerosene encrypted file vault
+Documentation=https://github.com/kerosenehq/kerosene
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kerosene
+Group=kerosene
+StateDirectory=kerosene
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/kerosene --data /var/lib/kerosene serve --listen 127.0.0.1:8443
+Restart=on-failure
+RestartSec=2
+# SIGTERM locks the vault (wipes keys, closes the index) before exiting.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+# Kerosene locks all of its memory: no key or plaintext page may reach swap.
+LimitMEMLOCK=infinity
+MemorySwapMax=0
+LimitCORE=0
+
+# Filesystem: read-only system, private /tmp, no home directories; the
+# only writable place is /var/lib/kerosene.
+# To enable scheduled online backups to a mounted USB disk, NFS or sshfs share,
+# mount the target via systemd (e.g. /mnt/kerosene-backup), add
+# `--backup-dir /mnt/kerosene-backup --backup-every 6h` to ExecStart, and add
+# `ReadWritePaths=/mnt/kerosene-backup` in `sudo systemctl edit kerosene`.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# Kernel and privileges.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# Kerosene enters its own sandbox, locks its memory and turns off core dumps
+# at startup, so these stay allowed.
+SystemCallFilter=landlock_create_ruleset landlock_add_rule landlock_restrict_self seccomp mlockall setrlimit prlimit64
+SystemCallFilter=~@privileged @mount @debug @obsolete @raw-io @reboot @swap @cpu-emulation @module @clock
+
+# Network: Unix sockets (the system bus, for the sleep lock) and TCP from
+# this machine and private LAN ranges only.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost link-local 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
+
+[Install]
+WantedBy=multi-user.target
