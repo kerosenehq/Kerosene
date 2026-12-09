@@ -8,7 +8,7 @@ description = "Local-only RAM FUSE filesystem for Kerosene: streams decrypted ST
 publish = false
 
 [dependencies]
-fuser = { version = "0.15", default-features = false }
+fuser = { version = "0.16", default-features = false }
 kerosene-client = { path = "../kerosene-client" }
 kerosene-crypto = { path = "../kerosene-crypto" }
 kerosene-vault = { path = "../kerosene-vault" }
