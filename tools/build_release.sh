@@ -13,6 +13,7 @@
 #
 # Usage:
 #   tools/build_release.sh [--out DIR] [--timeout SECS] [--verify-keys PUBLIC.json] [--android-apk FILE]
+#                          [--firefox-xpi FILE]
 #
 # The builds run in containers (podman or docker; KEROSENE_CONTAINER_RT
 # overrides the choice).
@@ -22,6 +23,9 @@
 #   --timeout SECS      Hard timeout for the two-arch build + test (default: 2400).
 #   --verify-keys FILE  Public keys JSON to verify web/dist against (default: extension/release-public.json).
 #   --android-apk FILE  Signed release APK to copy as kerosene-v<version>-android.apk and include in SHA256SUMS.
+#   --firefox-xpi FILE  Mozilla-signed Kerosene Verify .xpi (from AMO) to ship as kerosene-verify-firefox.xpi
+#                       in place of the unsigned Firefox zip. It must be signed, carry this release's version
+#                       and add-on ID, and pin the same public keys as --verify-keys.
 #   --skip-extensions   Skip building Kerosene Verify browser extension zips.
 #   -h, --help          Show this help.
 set -euo pipefail
@@ -33,12 +37,13 @@ OUT_DIR=""
 TIMEOUT_SECS="${KEROSENE_BUILD_TIMEOUT:-2400}"
 VERIFY_KEYS="extension/release-public.json"
 ANDROID_APK=""
+FIREFOX_XPI=""
 SKIP_EXTENSIONS=0
 IMAGE_TAG="kerosene-release-builder:ubuntu22.04"
 RUNTIME_IMAGE="ubuntu:22.04"
 
 usage() {
-  sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -55,6 +60,9 @@ while [[ $# -gt 0 ]]; do
     --android-apk)
       [[ $# -ge 2 ]] || { echo "error: --android-apk requires a file path" >&2; exit 2; }
       ANDROID_APK="$2"; shift 2 ;;
+    --firefox-xpi)
+      [[ $# -ge 2 ]] || { echo "error: --firefox-xpi requires a file path" >&2; exit 2; }
+      FIREFOX_XPI="$2"; shift 2 ;;
     --skip-extensions) SKIP_EXTENSIONS=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *)
@@ -119,6 +127,31 @@ fi
 OUT_DIR="$(realpath -m "$OUT_DIR")"
 
 echo "== Verified signed web/dist for release ${TAG}"
+
+# Check the signed add-on before the long build, so a wrong file fails fast.
+if [[ -n "$FIREFOX_XPI" ]]; then
+  [[ -f "$FIREFOX_XPI" ]] || { echo "error: Firefox add-on not found: $FIREFOX_XPI" >&2; exit 1; }
+  echo "== Checking signed Firefox add-on ($FIREFOX_XPI)"
+  python3 -I - "$FIREFOX_XPI" "$VERSION" extension/manifest.json "$VERIFY_KEYS" <<'PY'
+import json, sys, zipfile
+xpi, version, src_manifest, keys = sys.argv[1:]
+z = zipfile.ZipFile(xpi)
+names = set(z.namelist())
+missing = {"META-INF/cose.sig", "META-INF/mozilla.rsa"} - names
+if missing:
+    sys.exit(f"error: {xpi} is not Mozilla-signed (missing {', '.join(sorted(missing))})")
+m = json.loads(z.read("manifest.json"))
+want_id = json.load(open(src_manifest))["browser_specific_settings"]["gecko"]["id"]
+got_id = m.get("browser_specific_settings", {}).get("gecko", {}).get("id")
+if m.get("version") != version:
+    sys.exit(f"error: add-on version {m.get('version')} is not the release version {version}")
+if got_id != want_id:
+    sys.exit(f"error: add-on ID {got_id} is not extension/manifest.json's {want_id}")
+if z.read("keys.json") != open(keys, "rb").read():
+    sys.exit(f"error: the add-on's keys.json differs from {keys}")
+print(f"ok: signed, version {version}, ID {got_id}, keys match")
+PY
+fi
 
 if [[ -n "${KEROSENE_CONTAINER_RT:-}" ]]; then
   RT="$KEROSENE_CONTAINER_RT"
@@ -346,10 +379,13 @@ if [[ "$SKIP_EXTENSIONS" -eq 0 ]]; then
   echo "== Building Kerosene Verify browser extension zips"
   ext_tmp="$(mktemp -d)"
   tools/build_extension.sh "$VERIFY_KEYS" "$ext_tmp"
-  python3 -I - "$ext_tmp" "$OUT_DIR" <<'PY'
+  # A Mozilla-signed add-on replaces the unsigned Firefox zip.
+  browsers=(chromium firefox)
+  [[ -n "$FIREFOX_XPI" ]] && browsers=(chromium)
+  python3 -I - "$ext_tmp" "$OUT_DIR" "${browsers[@]}" <<'PY'
 import os, sys, zipfile
 src_root, dst_root = sys.argv[1], sys.argv[2]
-for b in ("chromium", "firefox"):
+for b in sys.argv[3:]:
     src = os.path.join(src_root, b)
     out = os.path.join(dst_root, f"kerosene-verify-{b}.zip")
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -361,6 +397,11 @@ PY
   rm -rf "$ext_tmp"
 fi
 
+if [[ -n "$FIREFOX_XPI" ]]; then
+  echo "== Packaging signed Firefox add-on"
+  install -m 0644 "$FIREFOX_XPI" "$OUT_DIR/kerosene-verify-firefox.xpi"
+fi
+
 if [[ -n "$ANDROID_APK" ]]; then
   echo "== Packaging signed Android APK"
   install -m 0644 "$ANDROID_APK" "$OUT_DIR/kerosene-${TAG}-android.apk"
@@ -369,7 +410,7 @@ fi
 (
   cd "$OUT_DIR"
   shopt -s nullglob
-  files=(kerosene-*.tar.gz kerosene-verify-*.zip kerosene-*.apk)
+  files=(kerosene-*.tar.gz kerosene-verify-*.zip kerosene-verify-*.xpi kerosene-*.apk)
   sha256sum "${files[@]}" > SHA256SUMS
 )
 

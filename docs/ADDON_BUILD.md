@@ -47,6 +47,15 @@ compare the file contents, not the zip's bytes.
 - The JavaScript files match the files in `extension/` as written. They are
   not minified or bundled.
 
+## Shipping the signed add-on
+
+Mozilla returns a signed `.xpi`. Pass it to the release build with
+`tools/build_release.sh --firefox-xpi FILE`: the script checks that it is
+signed, carries the release's version and the add-on ID above, and pins the
+same public keys, then ships it as `kerosene-verify-firefox.xpi` in place of
+the unsigned zip. Because the version must match, each release needs the
+version in `extension/manifest.json` bumped and the add-on signed again.
+
 ## Third-party code
 
 `vendor/mldsa-native` is the ML-DSA implementation from the mldsa-native
