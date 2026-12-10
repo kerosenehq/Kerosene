@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [master]
+    branches: [main]
     paths-ignore: &docs-only
       - "**.md"
       - "docs/images/**"
@@ -28,9 +28,9 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
   RUST_BACKTRACE: short
-  # Caches are written from master only; other branches and pull requests
-  # restore them but never evict master's.
-  SAVE_CACHE: ${{ github.ref == 'refs/heads/master' }}
+  # Caches are written from main only; other branches and pull requests
+  # restore them but never evict main's.
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/main' }}
 
 jobs:
   # Format, lint, tests, WebAssembly builds, test vectors, CLI tests, advisories.
