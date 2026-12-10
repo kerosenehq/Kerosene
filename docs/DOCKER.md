@@ -22,11 +22,18 @@ image, create the vault once, and start the server:
 
 ```sh
 docker compose build
-docker compose run --rm kerosene init
+docker compose run --rm cli init
 ```
 
 `init` asks for a vault password and prints your 24-word recovery phrase once.
 Write it down and keep it offline.
+
+Use the `cli` service for every command you run by hand. It has the same
+hardening as the server but keeps no logs (`logging: driver: none`), so the
+recovery phrase printed by `init` and `recovery rotate` never reaches Docker's
+log driver, which may be journald or a remote log server. Don't run those
+commands with `docker compose run kerosene` or `docker compose logs`: that
+container's output is logged.
 
 Then start the server listening on your machine's LAN IP address (replace
 `192.168.1.20` with your host's address):
@@ -39,7 +46,7 @@ You can also put `KEROSENE_LISTEN=192.168.1.20:8443` in a `.env` file next to
 `compose.yaml` so `docker compose up -d` picks it up automatically.
 
 Inspect the startup logs to see the URL, CA fingerprint, setup QR code, and
-sandbox status:
+sandbox status (these are not secret, but they do stay in Docker's logs):
 
 ```sh
 docker compose logs kerosene
@@ -124,4 +131,4 @@ docker compose up -d
 - The release tarball does not include `kerosene-media-worker`; if you need
   `kerosene media`, build from source on a Linux machine.
 - To run CLI commands against the vault in the volume (for example `verify` or
-  `tls show`), use `docker compose run --rm kerosene <command>`.
+  `tls show`), use `docker compose run --rm cli <command>`.
