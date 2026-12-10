@@ -92,6 +92,33 @@ real interfaces without exposing a wildcard listener.
   suspend/hibernate. The idle lock still applies, and you can lock manually
   from any client or with `docker compose stop`.
 
+## What Docker gives up compared with systemd
+
+The systemd service in the release tarball is the more hardened setup. In
+Docker:
+
+- **No IP address restriction.** The unit's `IPAddressDeny=any` with
+  `IPAddressAllow=` local ranges has no Docker equivalent. On kernels 6.7 and
+  later Kerosene's Landlock rules still block every outgoing TCP connection;
+  on 5.13 to 6.6 nothing in the container limits where it can connect. If you
+  need that limit there, add host firewall rules (for example nftables).
+- **A broader sandbox around Kerosene.** There is no equivalent of
+  `ProtectProc=invisible`, `ProtectKernel*`, `RestrictNamespaces`,
+  `MemorySwapMax=0` or the narrow `SystemCallFilter=@system-service`, and
+  Docker's default seccomp profile allows more system calls. Kerosene's own
+  Landlock and seccomp sandbox still applies inside the container.
+- **The `docker` group is root.** Anyone who can run `docker` can open a shell
+  in the container, copy the volume, or start a privileged container that
+  reads Kerosene's memory. With systemd, only root can. Keep the `docker`
+  group to people you would give root.
+- **The data volume is easy to copy.** The vault lives under
+  `/var/lib/docker/volumes/`. It is encrypted, but backup or volume tools may
+  copy it without you noticing.
+- **Downloads are checked, not authenticated.** `SHA256SUMS` comes from the
+  same GitHub release as the tarball, so it catches a damaged download but not
+  a replaced release. The base image `debian:trixie-slim` is pulled by tag,
+  not pinned to a digest, so a rebuild picks up Debian's security updates.
+
 ## Optional backup volume
 
 To enable scheduled online backups to a separate disk or network share mounted
