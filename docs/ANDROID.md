@@ -147,7 +147,7 @@ fingerprint:
 Check a downloaded APK before installing:
 
 ```sh
-apksigner verify --print-certs kerosene-v1.0.0-android.apk
+apksigner verify --print-certs kerosene-v1.1.0-android.apk
 ```
 
 ## On-device zero-plaintext audit

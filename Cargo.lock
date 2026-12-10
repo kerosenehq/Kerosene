@@ -1419,7 +1419,7 @@ dependencies = [
 
 [[package]]
 name = "kerosene"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "clap",
@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "kerosene-client"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "crc32fast",
@@ -1454,7 +1454,7 @@ dependencies = [
 
 [[package]]
 name = "kerosene-crypto"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "argon2",
  "aws-lc-sys",
@@ -1478,7 +1478,7 @@ dependencies = [
 
 [[package]]
 name = "kerosene-fuse"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "fuser",
  "kerosene-client",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "kerosene-media"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bindgen",
  "fast_image_resize",
@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "kerosene-mobile"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "kerosene-client",
@@ -1533,7 +1533,7 @@ dependencies = [
 
 [[package]]
 name = "kerosene-probe"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "fast_image_resize",
  "image",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "kerosene-release"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -1557,7 +1557,7 @@ dependencies = [
 
 [[package]]
 name = "kerosene-server"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "axum",
  "base64",
@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "kerosene-vault"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "getrandom 0.4.3",
  "kerosene-client",
@@ -1604,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "kerosene-wasm"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "getrandom 0.4.3",

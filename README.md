@@ -14,15 +14,15 @@ A self-hosted encrypted drive for files and photos: one Linux machine at home ho
 
 ## Install
 
-Download the `v1.0.0` release tarball for your architecture (`x86_64` or `arm64`) and `SHA256SUMS` from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.0.0), verify the checksum, and run `install.sh`:
+Download the `v1.1.0` release tarball for your architecture (`x86_64` or `arm64`) and `SHA256SUMS` from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0), verify the checksum, and run `install.sh`:
 
 ```sh
 # x86_64 (replace x86_64 with arm64 on ARM64)
-curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.0.0/kerosene-v1.0.0-linux-x86_64.tar.gz
-curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.0.0/SHA256SUMS
+curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.1.0/kerosene-v1.1.0-linux-x86_64.tar.gz
+curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.1.0/SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xf kerosene-v1.0.0-linux-x86_64.tar.gz
-cd kerosene-v1.0.0-linux-x86_64
+tar -xf kerosene-v1.1.0-linux-x86_64.tar.gz
+cd kerosene-v1.1.0-linux-x86_64
 sudo ./install.sh
 ```
 
@@ -36,8 +36,8 @@ To run Kerosene in Docker on Linux instead (built locally from the release tarba
 
 1. Open the URL printed by `install.sh` in your browser and compare the CA fingerprint when asked.
 2. Unlock the vault with the password you chose during `init`.
-3. Add your phone: scan the printed QR code (or Settings → Add a device), or install the Android APK from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.0.0) ([docs/ANDROID.md](docs/ANDROID.md)).
-4. On desktop browsers, install **Kerosene Verify** from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.0.0) to check Ed25519 + ML-DSA-65/87 signatures (Firefox: open `kerosene-verify-firefox.xpi`, signed by Mozilla; Chromium: unzip `kerosene-verify-chromium.zip` and load it unpacked in Developer mode).
+3. Add your phone: scan the printed QR code (or Settings → Add a device), or install the Android APK from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0) ([docs/ANDROID.md](docs/ANDROID.md)).
+4. On desktop browsers, install **Kerosene Verify** from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0) to check Ed25519 + ML-DSA-65/87 signatures (Firefox: open `kerosene-verify-firefox.xpi`, signed by Mozilla; Chromium: unzip `kerosene-verify-chromium.zip` and load it unpacked in Developer mode).
 5. For manual CA setup or other browsers, see [docs/DEVICES.md](docs/DEVICES.md).
 
 ## Away from home
@@ -149,7 +149,7 @@ Release signing (`kerosene-release`, in `crates/kerosene-release`):
 
     kerosene-release keygen release.key release-public.json   # once, offline; keep release.key secret
     npm --prefix web run build
-    kerosene-release sign web/dist release.key 1.0.0           # before building the server, which embeds web/dist
+    kerosene-release sign web/dist release.key 1.1.0           # before building the server, which embeds web/dist
     tools/build_extension.sh release-public.json out/          # out/chromium, out/firefox
 
 ## Build from source
