@@ -1,8 +1,8 @@
 # Running Kerosene in Docker
 
-Kerosene ships a `Dockerfile` and `compose.yaml` so you can build and run the
-server container yourself on Linux. No pre-built image is published to a
-container registry.
+Kerosene publishes a server image for `linux/amd64` and `linux/arm64` at
+`ghcr.io/kerosenehq/kerosene`, and ships the `Dockerfile` and `compose.yaml`
+it is built from, so you can also build it yourself on Linux.
 
 ## Requirements
 
@@ -15,15 +15,19 @@ container registry.
   `network_mode: host` on a Linux kernel so its local TLS certificate matches
   the host's real network interfaces and so Landlock and locked memory work.
 
-## Build and first run
+## Pull and first run
 
-Clone the repository (or download `Dockerfile` and `compose.yaml`), build the
-image, create the vault once, and start the server:
+Download `compose.yaml` (or clone the repository), pull the image, create the
+vault once, and start the server:
 
 ```sh
-docker compose build
+docker compose pull
 docker compose run --rm cli init
 ```
+
+`compose.yaml` pins the image to a release (for example
+`ghcr.io/kerosenehq/kerosene:1.1.0`), never `latest`, so the image only changes
+when you [upgrade](#upgrading).
 
 `init` asks for a vault password and prints your 24-word recovery phrase once.
 Write it down and keep it offline.
@@ -60,6 +64,39 @@ sandbox: landlock FullyEnforced, seccomp denies ... system calls
 
 (`PartiallyEnforced` is expected on kernels between 5.13 and 6.6 that support
 Landlock filesystem rules without TCP port rules.)
+
+## Build it yourself
+
+To build the image from the `Dockerfile` instead of pulling it, clone the
+repository and give the local image its own name, so it can't be mistaken for
+the published one or replaced by `docker compose pull`:
+
+```sh
+echo KEROSENE_IMAGE=kerosene:local >> .env
+docker compose build
+docker compose run --rm cli init
+```
+
+Then start the server as above. The build downloads the same release tarball
+and checks it against `SHA256SUMS`, just like the published image.
+
+## Verify the image
+
+The published image is built by GitHub Actions in this repository
+(`.github/workflows/docker.yml`) and carries a signed build provenance
+attestation. With the [GitHub CLI](https://cli.github.com/), check that an
+image was built there:
+
+```sh
+gh attestation verify oci://ghcr.io/kerosenehq/kerosene:1.1.0 -R kerosenehq/kerosene
+```
+
+The image adds nothing of its own to Kerosene: it repackages the official
+Linux release tarball, which the build checks against the release's
+`SHA256SUMS` before installing it. The web app it serves is still checked by
+the **Kerosene Verify** extension against the signed release manifest, as
+with any other install (see
+[README.md](../README.md#verifying-the-web-app)).
 
 ## Why host networking is required
 
@@ -118,6 +155,9 @@ Docker:
   same GitHub release as the tarball, so it catches a damaged download but not
   a replaced release. The base image `debian:trixie-slim` is pulled by tag,
   not pinned to a digest, so a rebuild picks up Debian's security updates.
+  The published image is only rebuilt for a release, so between releases its
+  Debian packages can fall behind; building it yourself picks them up
+  whenever you rebuild.
 
 ## Optional backup volume
 
@@ -144,12 +184,20 @@ user inside the container).
 
 ## Upgrading
 
-To upgrade to a newer release, update `KEROSENE_VERSION` (or pass
-`--build-arg KEROSENE_VERSION=<version>`), rebuild, and recreate the container.
-Your vault lives in the `kerosene-data` volume and is untouched:
+To upgrade to a newer release, change the image tag in `compose.yaml` (or set
+`KEROSENE_IMAGE=ghcr.io/kerosenehq/kerosene:<version>` in `.env`), then pull
+and recreate the container. Your vault lives in the `kerosene-data` volume and
+is untouched:
 
 ```sh
-docker compose build --build-arg KEROSENE_VERSION=1.1.0
+docker compose pull
+docker compose up -d
+```
+
+If you build the image yourself, rebuild with the new release instead:
+
+```sh
+docker compose build --build-arg KEROSENE_VERSION=<version>
 docker compose up -d
 ```
 
