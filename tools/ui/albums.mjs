@@ -9,8 +9,9 @@
 // one video, one DNG, one screenshot PNG and one panorama, over 3+ months.
 import { chromium } from 'playwright-core';
 import assert from 'node:assert/strict';
+import { copyFileSync, readFileSync } from 'node:fs';
 
-const [base, password, out, countArg] = process.argv.slice(2);
+const [base, password, out, countArg, sampleJpeg] = process.argv.slice(2);
 const total = Number(countArg);
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM ?? '/usr/bin/chromium-browser', args: ['--ignore-certificate-errors'] });
 const errors = [];
@@ -174,6 +175,59 @@ await page.waitForSelector('.crumb.current:has-text("Empty one")');
 await page.waitForSelector('.photos .empty:has-text("This album is empty")');
 await page.screenshot({ path: `${out}/albums-07-empty-album.png` });
 
+console.log('- drop into an open album: overlay names the album, non-media skipped, JPEG added');
+const jpeg = [...readFileSync(sampleJpeg)];
+await page.evaluate(
+  ({ jpeg }) => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['%PDF-1.4'], 'notes.pdf', { type: 'application/pdf' }));
+    dt.items.add(new File([new Uint8Array(jpeg)], 'ALBUM_DROP.jpg', { type: 'image/jpeg' }));
+    const main = document.querySelector('.main');
+    main.dispatchEvent(new DragEvent('dragenter', { dataTransfer: dt, bubbles: true, cancelable: true }));
+  },
+  { jpeg },
+);
+await page.waitForSelector('.drop-overlay:has-text("Empty one")');
+await page.evaluate(
+  ({ jpeg }) => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['%PDF-1.4'], 'notes.pdf', { type: 'application/pdf' }));
+    dt.items.add(new File([new Uint8Array(jpeg)], 'ALBUM_DROP.jpg', { type: 'image/jpeg' }));
+    const main = document.querySelector('.main');
+    for (const type of ['dragover', 'drop']) main.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
+  },
+  { jpeg },
+);
+await page.waitForSelector('.toast.error:has-text("Skipped notes.pdf")');
+await waitTiles(1);
+await page.waitForSelector('.crumb-meta:has-text("1 item")');
+
+console.log('- + button in an open album uploads into the album');
+const plusFile = `${out}/ALBUM_PLUS.jpg`;
+copyFileSync(sampleJpeg, plusFile);
+await page.setViewportSize({ width: 390, height: 844 });
+await page.waitForSelector('.fab');
+const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.click('.fab')]);
+await chooser.setFiles([plusFile]);
+await waitTiles(2);
+await page.setViewportSize({ width: 1440, height: 2200 });
+await page.waitForSelector('.crumb-meta:has-text("2 items")');
+
+console.log('- conflict answered with Replace adds the replacing file to the album');
+await page.evaluate(
+  ({ jpeg }) => {
+    const dt = new DataTransfer();
+    dt.items.add(new File([new Uint8Array(jpeg)], 'IMG_0001.jpg', { type: 'image/jpeg' }));
+    const main = document.querySelector('.main');
+    for (const type of ['dragenter', 'dragover', 'drop']) main.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
+  },
+  { jpeg },
+);
+await page.waitForSelector('.modal:has-text("This name is taken")');
+await page.click('.modal button:has-text("Replace")');
+await waitTiles(3);
+await page.waitForSelector('.crumb-meta:has-text("3 items")');
+
 console.log('- delete albums: photos stay');
 await page.click('.bar [aria-label="Delete album"]');
 await page.click('.modal button:has-text("Delete album")');
@@ -183,7 +237,7 @@ await page.click('.menu button:has-text("Delete album"), [role=menu] button:has-
 await page.click('.modal button:has-text("Delete album")');
 await page.waitForSelector('.albums-wrap .empty:has-text("No albums yet")');
 await page.click('.sidebar .item:has-text("Photos")');
-await waitTiles(total);
+await waitTiles(total + 2);
 await chip('Favorites');
 await waitTiles(5);
 await chip('All');

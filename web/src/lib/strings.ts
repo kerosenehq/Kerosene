@@ -429,4 +429,5 @@ export const t = {
   albumSpan: (from: string, to: string) => (from === to ? from : `${from} – ${to}`),
   photosSkipped: (names: string[]) =>
     `Photos takes only photos and videos. Skipped ${names.length === 1 ? names[0] : names.length <= 3 ? names.join(', ') : `${names.slice(0, 3).join(', ')} and ${names.length - 3} more`}.`,
+  albumUploadAddFailed: 'Uploaded to Photos, but could not be added to the album.',
 };

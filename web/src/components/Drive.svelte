@@ -446,12 +446,18 @@
     document.addEventListener('drop', onPageDragEnd);
     window.addEventListener('popstate', onPop);
     document.addEventListener('click', onDocClick);
-    uploads.onFileDone = (parent) => {
+    uploads.onFileDone = (parent, addedAlbum) => {
       if (route.kind === 'folder' && route.id === parent) scheduleReload();
       else if (isPhotoRoute && parent === photosMeta?.root) {
         refreshPhotos();
+        if (addedAlbum && (route.kind === 'albums' || (route.kind === 'album' && route.id === addedAlbum))) {
+          scheduleReload();
+        }
         void refreshStorage();
       } else void refreshStorage();
+    };
+    uploads.onAlbumAddFailed = () => {
+      toasts.show(t.albumUploadAddFailed, { error: true, ms: 8000 });
     };
 
     const offChanged = vault.onChanged(() => {
@@ -472,6 +478,7 @@
       document.removeEventListener('drop', onPageDragEnd);
       document.removeEventListener('click', onDocClick);
       uploads.onFileDone = null;
+      uploads.onAlbumAddFailed = null;
       uploads.askConflict = null;
       offChanged();
       offFailed();
@@ -678,7 +685,7 @@
     }
   }
 
-  async function uploadToPhotos(files: File[]) {
+  async function uploadToPhotos(files: File[], albumId?: Id) {
     let meta;
     try {
       meta = await loadPhotosMeta();
@@ -689,7 +696,7 @@
     const skipped = files.filter((f) => !isMedia(f.name, meta)).map((f) => f.name);
     if (skipped.length) toasts.show(t.photosSkipped(skipped), { error: true, ms: 8000 });
     const ok = files.filter((f) => isMedia(f.name, meta));
-    if (ok.length) await uploads.add(ok.map((file) => ({ file, parent: meta.root })));
+    if (ok.length) await uploads.add(ok.map((file) => ({ file, parent: meta.root, album: albumId })));
   }
 
   async function createFolder(name: string): Promise<string | null> {
@@ -797,7 +804,7 @@
     else await uploadFileList(Array.from(dt.files), folderId);
   }
 
-  let canDrop = $derived(currentFolder !== null || route.kind === 'photos');
+  let canDrop = $derived(currentFolder !== null || route.kind === 'photos' || route.kind === 'album');
   /** A drag that started on this page (the logo, a thumbnail, a preview):
    * the browser offers it as a file, but it is not one to upload. */
   let pageDrag = false;
@@ -824,11 +831,14 @@
     dragDepth = 0;
     const dt = e.dataTransfer;
     if (!dt || dt.types.includes(DRAG_TYPE) || !outsideFiles(e)) return;
-    if (route.kind === 'photos') {
+    if (route.kind === 'photos' || route.kind === 'album') {
       const entries = Array.from(dt.items)
         .map((i) => i.webkitGetAsEntry?.())
         .filter((x): x is FileSystemEntry => !!x);
-      await uploadToPhotos(entries.length ? await entryFiles(entries) : Array.from(dt.files));
+      await uploadToPhotos(
+        entries.length ? await entryFiles(entries) : Array.from(dt.files),
+        route.kind === 'album' ? route.id : undefined,
+      );
       return;
     }
     if (currentFolder === null) return;
@@ -863,7 +873,7 @@
     const input = e.currentTarget as HTMLInputElement;
     const files = Array.from(input.files ?? []);
     input.value = '';
-    if (files.length) await uploadToPhotos(files);
+    if (files.length) await uploadToPhotos(files, route.kind === 'album' ? route.id : undefined);
   }
 
   function onFabClick(e: MouseEvent) {
@@ -1501,7 +1511,7 @@
     {#if dragDepth > 0}
       <div class="drop-overlay">
         <Icon name="upload" size={34} />
-        <p>{t.dropHere} <strong>{route.kind === 'photos' ? t.photos : currentCrumbName}</strong></p>
+        <p>{t.dropHere} <strong>{route.kind === 'photos' ? t.photos : route.kind === 'album' ? (album?.name ?? t.albums) : currentCrumbName}</strong></p>
       </div>
     {/if}
   </main>

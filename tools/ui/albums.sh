@@ -35,7 +35,7 @@ N=$(ls "$W/photos" | wc -l)
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null || true; wait $SERVER 2>/dev/null || true' EXIT
 for _ in $(seq 1 50); do curl -sk https://localhost:18496/api/status > /dev/null && break; sleep 0.1; done
-timeout 600 node tools/ui/albums.mjs https://localhost:18496 "$PASS" "$W/shots" "$N"
+timeout 600 node tools/ui/albums.mjs https://localhost:18496 "$PASS" "$W/shots" "$N" "$W/photos/IMG_0001.jpg"
 # The vault the browser wrote passes the CLI's full check (rules included).
 kill $SERVER; wait $SERVER 2>/dev/null || true
 "$B" --data "$W/v" --allow-unlocked-memory --password-fd 3 verify 3< <(printf '%s\n' "$PASS")

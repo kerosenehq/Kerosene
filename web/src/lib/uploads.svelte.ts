@@ -35,6 +35,7 @@ export class Transfer {
   constructor(
     readonly file: File,
     readonly parent: Id,
+    readonly album: Id | null = null,
   ) {
     this.name = file.name;
   }
@@ -50,8 +51,10 @@ export type ConflictChoice = 'replace' | 'keep' | 'skip';
 
 class UploadManager {
   items = $state<Transfer[]>([]);
-  /** Called with the folder ID after each finished file. */
-  onFileDone: ((parent: Id) => void) | null = null;
+  /** Called with the folder ID (and album ID, if added to one) after each finished file. */
+  onFileDone: ((parent: Id, album: Id | null) => void) | null = null;
+  /** Called when an upload succeeded into Photos but adding it to the target album failed. */
+  onAlbumAddFailed: ((album: Id, err: unknown) => void) | null = null;
   /** Asks what to do with a file whose name is taken; `all` applies the
    * choice to the rest of this batch. Without it, both are kept. */
   askConflict: ((name: string, left: number) => Promise<{ choice: ConflictChoice; all: boolean }>) | null = null;
@@ -77,7 +80,7 @@ class UploadManager {
   }
 
   /** Queues files, asking first about names already taken. */
-  async add(files: { file: File; parent: Id }[]): Promise<void> {
+  async add(files: { file: File; parent: Id; album?: Id }[]): Promise<void> {
     const taken = new Map<Id, Map<string, Id>>();
     const existing = async (parent: Id): Promise<Map<string, Id>> => {
       let m = taken.get(parent);
@@ -97,7 +100,7 @@ class UploadManager {
     const out: Transfer[] = [];
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
-      const t = new Transfer(f.file, f.parent);
+      const t = new Transfer(f.file, f.parent, f.album ?? null);
       const hit = (await existing(f.parent)).get(f.file.name);
       if (hit && !claimed.has(hit)) {
         let choice: ConflictChoice | null = always;
@@ -189,13 +192,22 @@ class UploadManager {
         replace: t.replace ?? '',
       });
       if ((t.status as Status) !== 'uploading') return; // cancelled meanwhile
+      let addedAlbum: Id | null = null;
+      if (t.album) {
+        try {
+          await api.albumAdd(t.album, [r.id]);
+          addedAlbum = t.album;
+        } catch (e) {
+          this.onAlbumAddFailed?.(t.album, e);
+        }
+      }
       t.renamed = r.name !== t.file.name;
       t.name = r.name;
       t.sent = t.size;
       t.status = 'done';
       t.speed = 0;
       t.attempts = 0;
-      this.onFileDone?.(t.parent);
+      this.onFileDone?.(t.parent, addedAlbum);
     } catch (e) {
       // A pause or cancel lands as an aborted request.
       if ((t.status as Status) !== 'uploading') return;
