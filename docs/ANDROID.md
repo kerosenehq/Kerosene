@@ -150,6 +150,39 @@ Check a downloaded APK before installing:
 apksigner verify --print-certs kerosene-v1.1.0-android.apk
 ```
 
+## Install and update with Obtainium
+
+[Obtainium](https://github.com/ImranR98/Obtainium) installs apps from their
+GitHub releases and notifies you of new ones, so you get each Kerosene
+release without downloading the APK by hand.
+
+1. In Obtainium, open **Add app** and enter
+   `https://github.com/kerosenehq/kerosene` as the **App source URL**.
+   Obtainium picks the GitHub source by itself.
+2. Recommended: in the same form, enter the official certificate fingerprint
+   from [Verifying official release APKs](#verifying-official-release-apks)
+   in **Expected signing certificate hashes**:
+
+   ```text
+   21:FC:6D:DF:30:1C:31:99:FA:EB:EA:15:65:1F:E5:70:1C:B3:78:0B:44:18:D5:AD:43:5B:38:87:4C:9B:FC:35
+   ```
+
+   Obtainium then refuses to install any APK signed with another
+   certificate, the first install included.
+3. Tap **Add**, then install Kerosene from Obtainium.
+
+Each release contains a single APK (`kerosene-v<version>-android.apk`), so no
+APK filter is needed.
+
+Why updates through Obtainium are safe: Android refuses to install an update
+signed with a different certificate from the installed app, so once Kerosene
+is installed, Obtainium can only install updates signed with the same release
+key. What matters is that the first install is the real one. Check it with
+**Expected signing certificate hashes** as above, or download that release's
+APK yourself and compare `apksigner verify --print-certs` with the
+fingerprint before installing. Obtainium also shows the signing certificate
+hash of an installed app on the app's page.
+
 ## On-device zero-plaintext audit
 
 After unlocking, browsing Photos, playing a video, and locking the app on a

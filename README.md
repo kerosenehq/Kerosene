@@ -37,6 +37,7 @@ To run Kerosene in Docker on Linux instead (the `ghcr.io/kerosenehq/kerosene` im
 1. Open the URL printed by `install.sh` in your browser and compare the CA fingerprint when asked.
 2. Unlock the vault with the password you chose during `init`.
 3. Add your phone: scan the printed QR code (or Settings → Add a device), or install the Android APK from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0) ([docs/ANDROID.md](docs/ANDROID.md)).
+   To get Android updates automatically with Obtainium, see [docs/ANDROID.md](docs/ANDROID.md#install-and-update-with-obtainium).
 4. On desktop browsers, install **Kerosene Verify** from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0) to check Ed25519 + ML-DSA-65/87 signatures (Firefox: open `kerosene-verify-firefox.xpi`, signed by Mozilla; Chromium: unzip `kerosene-verify-chromium.zip` and load it unpacked in Developer mode).
 5. For manual CA setup or other browsers, see [docs/DEVICES.md](docs/DEVICES.md).
 
