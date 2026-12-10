@@ -24,8 +24,8 @@
 #   --verify-keys FILE  Public keys JSON to verify web/dist against (default: extension/release-public.json).
 #   --android-apk FILE  Signed release APK to copy as kerosene-v<version>-android.apk and include in SHA256SUMS.
 #   --firefox-xpi FILE  Mozilla-signed Kerosene Verify .xpi (from AMO) to ship as kerosene-verify-firefox.xpi
-#                       in place of the unsigned Firefox zip. It must be signed, carry this release's version
-#                       and add-on ID, and pin the same public keys as --verify-keys.
+#                       in place of the unsigned Firefox zip. It must be signed, carry the version and
+#                       add-on ID of extension/manifest.json, and pin the same public keys as --verify-keys.
 #   --skip-extensions   Skip building Kerosene Verify browser extension zips.
 #   -h, --help          Show this help.
 set -euo pipefail
@@ -132,19 +132,21 @@ echo "== Verified signed web/dist for release ${TAG}"
 if [[ -n "$FIREFOX_XPI" ]]; then
   [[ -f "$FIREFOX_XPI" ]] || { echo "error: Firefox add-on not found: $FIREFOX_XPI" >&2; exit 1; }
   echo "== Checking signed Firefox add-on ($FIREFOX_XPI)"
-  python3 -I - "$FIREFOX_XPI" "$VERSION" extension/manifest.json "$VERIFY_KEYS" <<'PY'
+  python3 -I - "$FIREFOX_XPI" extension/manifest.json "$VERIFY_KEYS" <<'PY'
 import json, sys, zipfile
-xpi, version, src_manifest, keys = sys.argv[1:]
+xpi, src_manifest, keys = sys.argv[1:]
 z = zipfile.ZipFile(xpi)
 names = set(z.namelist())
 missing = {"META-INF/cose.sig", "META-INF/mozilla.rsa"} - names
 if missing:
     sys.exit(f"error: {xpi} is not Mozilla-signed (missing {', '.join(sorted(missing))})")
 m = json.loads(z.read("manifest.json"))
-want_id = json.load(open(src_manifest))["browser_specific_settings"]["gecko"]["id"]
+src = json.load(open(src_manifest))
+version = src["version"]
+want_id = src["browser_specific_settings"]["gecko"]["id"]
 got_id = m.get("browser_specific_settings", {}).get("gecko", {}).get("id")
 if m.get("version") != version:
-    sys.exit(f"error: add-on version {m.get('version')} is not the release version {version}")
+    sys.exit(f"error: add-on version {m.get('version')} is not extension/manifest.json's {version}")
 if got_id != want_id:
     sys.exit(f"error: add-on ID {got_id} is not extension/manifest.json's {want_id}")
 if z.read("keys.json") != open(keys, "rb").read():

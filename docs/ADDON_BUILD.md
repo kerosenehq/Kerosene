@@ -51,10 +51,11 @@ compare the file contents, not the zip's bytes.
 
 Mozilla returns a signed `.xpi`. Pass it to the release build with
 `tools/build_release.sh --firefox-xpi FILE`: the script checks that it is
-signed, carries the release's version and the add-on ID above, and pins the
-same public keys, then ships it as `kerosene-verify-firefox.xpi` in place of
-the unsigned zip. Because the version must match, each release needs the
-version in `extension/manifest.json` bumped and the add-on signed again.
+signed, carries the version in `extension/manifest.json` and the add-on ID
+above, and pins the same public keys, then ships it as
+`kerosene-verify-firefox.xpi` in place of the unsigned zip. The add-on has its
+own version: when the extension changes, bump the version in
+`extension/manifest.json` and have the add-on signed again.
 
 ## Third-party code
 
