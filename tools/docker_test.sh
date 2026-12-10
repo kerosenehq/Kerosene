@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# End-to-end test for Dockerfile and the hardened Docker runtime:
+#   1. Packages target/release/kerosene into a release tarball + SHA256SUMS.
+#   2. Builds the Docker image via Dockerfile (exercising SHA256SUMS verification).
+#   3. Initializes a vault in a volume using the same hardened flags as compose.yaml
+#      (non-root, cap-drop ALL, read-only root, no-new-privileges, memlock -1,
+#      default Docker seccomp profile).
+#   4. Starts `kerosene serve` on 127.0.0.1 and checks TLS /api/status + sandbox log.
+#   5. Runs `kerosene verify` against the vault in the volume.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+BIN="${1:-$ROOT/target/release/kerosene}"
+if [[ ! -x "$BIN" ]]; then
+  echo "error: release binary not found at $BIN (build with: cargo build --release -p kerosene)" >&2
+  exit 1
+fi
+
+case "$(uname -m)" in
+  x86_64) ARCH="x86_64" ;;
+  aarch64|arm64) ARCH="arm64" ;;
+  *) echo "error: unsupported host architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+
+VERSION="1.1.0-test"
+TAG="kerosene-docker-test:$$"
+VOL="kerosene-docker-test-vol-$$"
+CTR="kerosene-docker-test-ctr-$$"
+TMP="$(mktemp -d)"
+HTTP_PID=""
+
+cleanup() {
+  docker rm -f "$CTR" >/dev/null 2>&1 || true
+  docker volume rm -f "$VOL" >/dev/null 2>&1 || true
+  docker rmi -f "$TAG" >/dev/null 2>&1 || true
+  if [[ -n "$HTTP_PID" ]]; then
+    kill "$HTTP_PID" >/dev/null 2>&1 || true
+    wait "$HTTP_PID" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+echo "== Packaging local tarball and SHA256SUMS"
+PKG="kerosene-v${VERSION}-linux-${ARCH}"
+mkdir -p "$TMP/dist/$PKG" "$TMP/serve"
+install -m 0755 "$BIN" "$TMP/dist/$PKG/kerosene"
+tar --owner=0 --group=0 --numeric-owner -C "$TMP/dist" -czf "$TMP/serve/${PKG}.tar.gz" "$PKG"
+(cd "$TMP/serve" && sha256sum "${PKG}.tar.gz" > SHA256SUMS)
+
+HTTP_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+TLS_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+
+python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "$TMP/serve" >/dev/null 2>&1 &
+HTTP_PID=$!
+for _ in $(seq 1 30); do
+  curl -fsS "http://127.0.0.1:${HTTP_PORT}/SHA256SUMS" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+
+echo "== Building Docker image from Dockerfile"
+docker build \
+  --network=host \
+  --build-arg "KEROSENE_VERSION=${VERSION}" \
+  --build-arg "KEROSENE_RELEASE_URL=http://127.0.0.1:${HTTP_PORT}" \
+  -t "$TAG" \
+  "$ROOT"
+
+DOCKER_HARDENED=(
+  --network=host
+  --ulimit memlock=-1:-1
+  --ulimit core=0
+  --security-opt no-new-privileges:true
+  --cap-drop ALL
+  --read-only
+  -v "${VOL}:/var/lib/kerosene"
+)
+
+PASS="correct-horse-battery-staple-docker-test"
+
+echo "== Initializing vault in container"
+printf '%s\n' "$PASS" | docker run --rm -i "${DOCKER_HARDENED[@]}" "$TAG" --password-fd 0 init >/dev/null
+
+echo "== Verifying vault in container"
+printf '%s\n' "$PASS" | docker run --rm -i "${DOCKER_HARDENED[@]}" "$TAG" --password-fd 0 verify
+
+echo "== Starting server in container on 127.0.0.1:${TLS_PORT}"
+docker run -d --name "$CTR" "${DOCKER_HARDENED[@]}" "$TAG" serve --listen "127.0.0.1:${TLS_PORT}" >/dev/null
+
+STATUS=""
+for _ in $(seq 1 60); do
+  if STATUS="$(curl -kfsS "https://127.0.0.1:${TLS_PORT}/api/status" 2>/dev/null)"; then
+    break
+  fi
+  sleep 0.2
+done
+
+if [[ -z "$STATUS" ]]; then
+  echo "error: server did not answer over TLS on 127.0.0.1:${TLS_PORT}" >&2
+  docker logs "$CTR" >&2 || true
+  exit 1
+fi
+echo "TLS /api/status: $STATUS"
+
+LOGS="$(docker logs "$CTR" 2>&1)"
+echo "== Container sandbox log line"
+echo "$LOGS" | grep -E '^sandbox:' || {
+  echo "error: missing sandbox line in container logs:" >&2
+  echo "$LOGS" >&2
+  exit 1
+}
+
+if ! echo "$LOGS" | grep -Eq '^sandbox: landlock (FullyEnforced|PartiallyEnforced), seccomp denies [1-9][0-9]* system calls'; then
+  echo "error: sandbox is not enforced in container logs:" >&2
+  echo "$LOGS" >&2
+  exit 1
+fi
+
+echo "== Docker test passed"

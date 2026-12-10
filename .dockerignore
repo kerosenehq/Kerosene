@@ -1,0 +1,3 @@
+# The Dockerfile fetches the release tarball and verifies SHA256SUMS, so no
+# repository files need to be sent in the Docker build context.
+*

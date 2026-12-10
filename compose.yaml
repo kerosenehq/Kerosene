@@ -1,0 +1,44 @@
+# Kerosene in Docker (Linux only; see docs/DOCKER.md).
+#
+# First run:
+#   docker compose build
+#   docker compose run --rm kerosene init
+#   KEROSENE_LISTEN=192.168.1.20:8443 docker compose up -d
+
+services:
+  kerosene:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: kerosene:local
+    container_name: kerosene
+    restart: unless-stopped
+    # Host networking is required so the local TLS certificate carries your
+    # host's real LAN addresses instead of a Docker bridge 172.x address.
+    network_mode: host
+    # Lock all memory out of swap, matching LimitMEMLOCK=infinity in systemd.
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      core: 0
+    # Keep Docker's default seccomp profile; Kerosene applies its own Landlock
+    # and seccomp sandbox on top. Never use privileged or seccomp=unconfined.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    environment:
+      KEROSENE_DATA: /var/lib/kerosene
+    # Set KEROSENE_LISTEN to your machine's LAN IP (never 0.0.0.0).
+    command: ["serve", "--listen", "${KEROSENE_LISTEN:-127.0.0.1:8443}"]
+    volumes:
+      - kerosene-data:/var/lib/kerosene
+      # Optional: enable scheduled online backups by mounting a separate disk
+      # or share and adding --backup-dir /var/lib/kerosene-backup --backup-every 6h
+      # to command above.
+      # - /mnt/kerosene-backup:/var/lib/kerosene-backup
+
+volumes:
+  kerosene-data:

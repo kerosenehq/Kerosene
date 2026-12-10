@@ -1,0 +1,127 @@
+# Running Kerosene in Docker
+
+Kerosene ships a `Dockerfile` and `compose.yaml` so you can build and run the
+server container yourself on Linux. No pre-built image is published to a
+container registry.
+
+## Requirements
+
+- **Linux host** with Docker Engine **25.0 or later** (required so Docker's
+  default seccomp profile allows the Landlock system calls; do not disable
+  seccomp or use `--privileged`).
+- Linux kernel **5.13 or later** for Landlock filesystem sandboxing (**6.7 or
+  later** also restricts TCP ports).
+- **Docker Desktop on macOS and Windows is unsupported.** Kerosene requires
+  `network_mode: host` on a Linux kernel so its local TLS certificate matches
+  the host's real network interfaces and so Landlock and locked memory work.
+
+## Build and first run
+
+Clone the repository (or download `Dockerfile` and `compose.yaml`), build the
+image, create the vault once, and start the server:
+
+```sh
+docker compose build
+docker compose run --rm kerosene init
+```
+
+`init` asks for a vault password and prints your 24-word recovery phrase once.
+Write it down and keep it offline.
+
+Then start the server listening on your machine's LAN IP address (replace
+`192.168.1.20` with your host's address):
+
+```sh
+KEROSENE_LISTEN=192.168.1.20:8443 docker compose up -d
+```
+
+You can also put `KEROSENE_LISTEN=192.168.1.20:8443` in a `.env` file next to
+`compose.yaml` so `docker compose up -d` picks it up automatically.
+
+Inspect the startup logs to see the URL, CA fingerprint, setup QR code, and
+sandbox status:
+
+```sh
+docker compose logs kerosene
+```
+
+Look for a line confirming that Kerosene's own sandbox is active:
+
+```text
+sandbox: landlock FullyEnforced, seccomp denies ... system calls
+```
+
+(`PartiallyEnforced` is expected on kernels between 5.13 and 6.6 that support
+Landlock filesystem rules without TCP port rules.)
+
+## Why host networking is required
+
+Kerosene generates a local certificate authority and server certificate whose
+Subject Alternative Names come from the machine's active network interfaces,
+and `kerosene serve` refuses to bind `0.0.0.0`. Behind a Docker bridge network
+the container only sees an internal `172.x` address, which does not match your
+LAN address. `network_mode: host` gives the server direct access to the host's
+real interfaces without exposing a wildcard listener.
+
+## Security details
+
+- **Release verification:** The `Dockerfile` downloads the official Linux
+  release tarball and `SHA256SUMS` from GitHub Releases and verifies the
+  checksum before installing `/usr/local/bin/kerosene`. To verify the web app
+  signature end to end, install the **Kerosene Verify** browser extension as
+  described in [README.md](../README.md#verifying-the-web-app).
+- **Non-root user and read-only root:** The container runs as an unprivileged
+  `kerosene` user (`uid 10001`), drops all Linux capabilities (`cap_drop: ALL`),
+  sets `no-new-privileges:true`, and mounts the container root filesystem
+  read-only. Only the `/var/lib/kerosene` volume is writable.
+- **Locked memory:** `compose.yaml` sets `ulimits.memlock: -1` (unlimited) and
+  `core: 0`, matching `LimitMEMLOCK=infinity` and `LimitCORE=0` in
+  `dist/kerosene.service`. No key or plaintext page is swapped to disk.
+- **Sandbox:** Keep Docker's default seccomp profile. Never run Kerosene with
+  `--privileged` or `seccomp=unconfined`. Kerosene enters its own Landlock and
+  seccomp sandbox on startup.
+- **No `logind` sleep lock:** Inside a container there is no host `systemd-logind`
+  system bus, so Kerosene cannot automatically lock the vault on host
+  suspend/hibernate. The idle lock still applies, and you can lock manually
+  from any client or with `docker compose stop`.
+
+## Optional backup volume
+
+To enable scheduled online backups to a separate disk or network share mounted
+on the host (for example `/mnt/kerosene-backup`), mount a second volume in
+`compose.yaml` and pass `--backup-dir` and `--backup-every`:
+
+```yaml
+    command:
+      - serve
+      - --listen
+      - ${KEROSENE_LISTEN:-127.0.0.1:8443}
+      - --backup-dir
+      - /var/lib/kerosene-backup
+      - --backup-every
+      - 6h
+    volumes:
+      - kerosene-data:/var/lib/kerosene
+      - /mnt/kerosene-backup:/var/lib/kerosene-backup
+```
+
+Make sure `/mnt/kerosene-backup` is writable by UID `10001` (the `kerosene`
+user inside the container).
+
+## Upgrading
+
+To upgrade to a newer release, update `KEROSENE_VERSION` (or pass
+`--build-arg KEROSENE_VERSION=<version>`), rebuild, and recreate the container.
+Your vault lives in the `kerosene-data` volume and is untouched:
+
+```sh
+docker compose build --build-arg KEROSENE_VERSION=1.1.0
+docker compose up -d
+```
+
+## Notes
+
+- The release tarball does not include `kerosene-media-worker`; if you need
+  `kerosene media`, build from source on a Linux machine.
+- To run CLI commands against the vault in the volume (for example `verify` or
+  `tls show`), use `docker compose run --rm kerosene <command>`.

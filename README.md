@@ -30,6 +30,8 @@ Requires Linux with `systemd`, Landlock (kernel 5.13 or later; 6.7 or later also
 
 The release tarball does not include `kerosene-media-worker`; if you need `kerosene media`, [build from source](#build-from-source).
 
+To run Kerosene in Docker on Linux instead (built locally from the release tarball with `Dockerfile` and `compose.yaml`), see [docs/DOCKER.md](docs/DOCKER.md).
+
 ## First steps
 
 1. Open the URL printed by `install.sh` in your browser and compare the CA fingerprint when asked.
