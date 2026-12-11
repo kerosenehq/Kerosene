@@ -9,7 +9,7 @@ use crate::kdf::KdfParams;
 use crate::keys::FileKey;
 use crate::recovery::RecoveryKey;
 use crate::secret::Key32;
-use crate::{BlobId, NewVault, Password, Result, VaultKeys, WrappedFileKey};
+use crate::{BlobId, NewVault, Password, Result, VaultHeader, VaultKeys, WrappedFileKey};
 
 fn key(bytes: &[u8; 32]) -> Result<Key32> {
     let mut k = Key32::zeroed()?;
@@ -20,6 +20,13 @@ fn key(bytes: &[u8; 32]) -> Result<Key32> {
 /// Argon2id parameters without the 256 MiB floor (read bounds still apply).
 pub fn insecure_params(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> Result<KdfParams> {
     KdfParams::checked(m_cost_kib, t_cost, p_cost)
+}
+
+/// The Argon2id parameters of every password slot of `header`, in the order
+/// `unlock_with_password` tries them; `None` where they fail to read, which
+/// ends that unlock before any later slot runs Argon2id.
+pub fn password_slot_params(header: &VaultHeader) -> Vec<Option<KdfParams>> {
+    header.all_password_params()
 }
 
 /// A file key with chosen bytes.

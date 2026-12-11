@@ -666,6 +666,21 @@ impl VaultHeader {
         KdfParams::checked(be32(&p[0..4]), be32(&p[4..8]), be32(&p[8..12])).ok()
     }
 
+    /// The Argon2id parameters of every password slot, in the order
+    /// [`Self::unlock_with_password`] tries them; `None` where they fail to
+    /// read, which ends that unlock.
+    #[cfg(feature = "insecure-test-params")]
+    pub(crate) fn all_password_params(&self) -> Vec<Option<KdfParams>> {
+        self.slots
+            .iter()
+            .filter(|s| s.is(SLOT_PASSWORD))
+            .map(|s| {
+                let p = s.params();
+                KdfParams::checked(be32(&p[0..4]), be32(&p[4..8]), be32(&p[8..12])).ok()
+            })
+            .collect()
+    }
+
     /// The public parameters of the password slot (FORMAT.md 11.3), what
     /// an E2EE server hands out before any proof.
     pub fn public_params(&self) -> Option<PublicParams> {

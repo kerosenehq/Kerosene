@@ -15,10 +15,14 @@ fuzz_target!(|data: &[u8]| {
     );
     let rk = testing::recovery_key(&[7; 32]).unwrap();
     assert!(header.unlock_with_recovery(&rk).is_err(), "random header opened");
-    // Run Argon2id only for cheap parameters; the read bounds cap the rest.
-    if header
-        .password_params()
-        .is_some_and(|p| p.m_cost_kib() <= 256 && p.t_cost() <= 2)
+    // Run Argon2id only when every password slot the unlock would try has
+    // cheap parameters: a header may carry several, and the read bounds
+    // allow up to 4 GiB each, past libFuzzer's memory limit.
+    let slots = testing::password_slot_params(&header);
+    if slots
+        .iter()
+        .map_while(Option::as_ref)
+        .all(|p| p.m_cost_kib() <= 256 && p.t_cost() <= 2)
     {
         assert!(header.unlock_with_password(&Password::new("x").unwrap()).is_err());
     }
