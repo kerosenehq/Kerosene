@@ -153,8 +153,17 @@ await session('desktop', { viewport: { width: 1440, height: 2800 } }, async (pag
   assert.equal(await page.locator('.bar .count').count(), 0, 'selection cleared');
   await page.click(filesItem);
   await page.waitForSelector('.crumb.current');
+  // The breadcrumb renders before the listing does; give the rows time to arrive.
+  const isMedia = (n) => /\.(jpe?g|mp4)$/i.test(n);
+  await page
+    .waitForFunction(
+      (re) => [...document.querySelectorAll('.row .name .text')].some((x) => new RegExp(re, 'i').test(x.textContent.trim())),
+      '\\.(jpe?g|mp4)$',
+      { timeout: 30_000 },
+    )
+    .catch(() => {});
   const filesNow = await page.$$eval('.row .name .text', (r) => r.map((x) => x.textContent.trim()));
-  assert.ok(filesNow.some((n) => /\.(jpe?g|mp4)$/i.test(n)), `a photo or video is back in Files: ${filesNow}`);
+  assert.ok(filesNow.some(isMedia), `a photo or video is back in Files: ${filesNow}`);
 });
 
 await session('phone', { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 }, async (page) => {
