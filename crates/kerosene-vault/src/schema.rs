@@ -58,6 +58,27 @@ CREATE TABLE uploads (
 );
 ";
 
+/// Runs SQLite's and SQLCipher's process-wide initialization to completion
+/// before the first connection opens. SQLite marks itself initialized and
+/// only then, outside its mutex, runs SQLCipher's initialization; a thread
+/// opening its first connection in that window is told SQLite is ready, and
+/// SQLCipher refuses its key with SQLITE_ERROR ("not an error"). Every
+/// connection this crate opens waits here first, so none can enter that
+/// window.
+pub(crate) fn initialize() -> Result<()> {
+    static INIT: std::sync::OnceLock<std::ffi::c_int> = std::sync::OnceLock::new();
+    // SAFETY: sqlite3_initialize takes no arguments and is safe to call
+    // from any thread.
+    let rc = *INIT.get_or_init(|| unsafe { rusqlite::ffi::sqlite3_initialize() });
+    if rc != rusqlite::ffi::SQLITE_OK {
+        return Err(Error::Db(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rc),
+            Some("SQLCipher failed to initialize".into()),
+        )));
+    }
+    Ok(())
+}
+
 /// Passes a key statement value (`x'<hex>'`) straight from locked memory
 /// to SQLCipher, instead of formatting it into a `PRAGMA key` string on the
 /// unlocked heap.
@@ -125,6 +146,7 @@ pub(crate) fn open(path: &Path, server_key: &[u8], create: bool) -> Result<Conne
     if create {
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
+    initialize()?;
     let conn = Connection::open_with_flags(path, flags)?;
     apply_raw_key(&conn, &kerosene_crypto::sqlcipher_key_of(key)?)?;
     configure(&conn)?;
@@ -147,6 +169,7 @@ pub(crate) fn open_readonly(path: &Path, server_key: &[u8]) -> Result<Connection
         .try_into()
         .map_err(|_| Error::Refused("the index key must be 32 bytes"))?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    initialize()?;
     let conn = Connection::open_with_flags(path, flags)?;
     apply_raw_key(&conn, &kerosene_crypto::sqlcipher_key_of(key)?)?;
     conn.execute_batch(
@@ -172,6 +195,7 @@ pub(crate) fn create_snapshot_db(path: &Path, server_key: &[u8]) -> Result<Conne
         .map_err(|_| Error::Refused("the index key must be 32 bytes"))?;
     let flags =
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    initialize()?;
     let conn = Connection::open_with_flags(path, flags)?;
     apply_raw_key(&conn, &kerosene_crypto::sqlcipher_key_of(key)?)?;
     conn.execute_batch(
