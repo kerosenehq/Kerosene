@@ -26,7 +26,7 @@ cd kerosene-v1.1.0-linux-x86_64
 sudo ./install.sh
 ```
 
-Requires Linux with `systemd`, Landlock (kernel 5.13 or later; 6.7 or later also restricts the network), glibc 2.34+, and OpenSSL 3. Tested on x86-64; ARM64 tarballs are cross-compiled and untested on real ARM hardware. `install.sh` sets up the hardened `kerosene` service on your LAN IP (port 8443), initializes the vault (write down the 24-word recovery phrase), and prints the URL, CA fingerprint, and setup QR code. Pass `--upgrade` on later releases to update the binary and unit without touching your vault or configuration.
+Requires Linux with `systemd`, Landlock (kernel 5.13 or later; 6.7 or later also restricts the network), glibc 2.34+, and OpenSSL 3. Tested on x86-64 and ARM64: CI runs every ARM64 build, the Docker image and the latest release's ARM64 tarball on real ARM64 hardware (`install.sh` itself is tested on x86-64). `install.sh` sets up the hardened `kerosene` service on your LAN IP (port 8443), initializes the vault (write down the 24-word recovery phrase), and prints the URL, CA fingerprint, and setup QR code. Pass `--upgrade` on later releases to update the binary and unit without touching your vault or configuration.
 
 The release tarball does not include `kerosene-media-worker`; if you need `kerosene media`, [build from source](#build-from-source).
 
@@ -158,8 +158,8 @@ Release signing (`kerosene-release`, in `crates/kerosene-release`):
 ### Requirements
 
 - Linux with Landlock (kernel 5.13 or later; 6.7 or later also restricts
-  the network). Built and tested on x86-64; ARM64 is untested on real
-  hardware.
+  the network). Built and tested on x86-64; ARM64 builds are
+  cross-compiled and run on real ARM64 hardware in CI.
 - To build the server (`kerosene`, with the web app built in): Rust 1.91+
   (with the `wasm32-unknown-unknown` target), Node.js 22.12+, `clang` with
   `wasm32` target support and `llvm-ar` (used to compile `mlkem-native` and
