@@ -921,6 +921,7 @@ impl Store {
     /// A consistent copy of the index, still under `K_server`, at `dest`,
     /// taken with the SQLite online backup API.
     pub(crate) fn snapshot_index_to(&self, dest: &Path) -> Result<()> {
+        schema::initialize()?;
         let mut out = Connection::open(dest)?;
         schema::apply_raw_key(
             &out,
