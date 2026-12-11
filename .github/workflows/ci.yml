@@ -379,3 +379,36 @@ jobs:
         with:
           name: kerosene-linux-arm64
           path: target/aarch64-unknown-linux-gnu/release/kerosene
+
+  # The arm64 job only cross-compiles. This one runs the result on real ARM64
+  # hardware: natively, in the Docker image, and the latest release's tarball.
+  arm64-run:
+    needs: arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: kerosene-linux-arm64
+          path: target/arm64
+      - name: Run the binary natively
+        run: |
+          chmod +x target/arm64/kerosene
+          # Lock memory as the systemd unit does (LimitMEMLOCK=infinity).
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          tools/binary_smoke_test.sh target/arm64/kerosene
+      - name: Run the binary in the Docker image
+        run: tools/docker_test.sh target/arm64/kerosene
+      - name: Run the latest release's arm64 tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p target/release-arm64
+          cd target/release-arm64
+          gh release download -R "$GITHUB_REPOSITORY" --pattern '*-linux-arm64.tar.gz' --pattern SHA256SUMS
+          sha256sum -c SHA256SUMS --ignore-missing
+          tar -xzf kerosene-*-linux-arm64.tar.gz
+          cd ../..
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          tools/binary_smoke_test.sh target/release-arm64/kerosene-*-linux-arm64/kerosene
