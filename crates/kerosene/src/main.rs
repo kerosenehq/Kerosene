@@ -7,6 +7,7 @@ mod memlock;
 mod mount;
 mod remote;
 mod secrets;
+mod trust;
 mod verify_release;
 mod versions;
 
@@ -304,6 +305,23 @@ enum Command {
         /// The port the sandbox allows binding.
         port: u16,
     },
+    /// Trust a Kerosene server's local CA certificate on this Linux machine
+    /// after verifying its SHA-256 fingerprint (browser NSS stores, or the
+    /// system store with --system). Pass --remove to undo.
+    Trust {
+        /// Server URL, e.g. https://192.168.1.20:8443.
+        #[arg(long)]
+        url: Option<String>,
+        /// Expected SHA-256 CA fingerprint (from `kerosene tls show` or setup QR).
+        #[arg(long)]
+        fingerprint: Option<String>,
+        /// Install into (or remove from) the OS system trust store (requires root).
+        #[arg(long)]
+        system: bool,
+        /// Remove the Kerosene CA from the trust store(s) instead of adding it.
+        #[arg(long)]
+        remove: bool,
+    },
     /// Show or renew the local certificate authority.
     Tls {
         #[command(subcommand)]
@@ -522,6 +540,7 @@ fn main() -> ExitCode {
         cli.command,
         Command::Panic { local: true, .. }
             | Command::Tls { .. }
+            | Command::Trust { .. }
             | Command::Doctor { .. }
             | Command::VerifyRelease { .. }
             | Command::Device {
@@ -822,6 +841,20 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             }
         }
         Command::SandboxProbe { port } => sandbox_probe(cli, *port),
+        Command::Trust {
+            url,
+            fingerprint,
+            system,
+            remove,
+        } => {
+            trust::run(&trust::TrustOptions {
+                url: url.clone(),
+                fingerprint: fingerprint.clone(),
+                system: *system,
+                remove: *remove,
+            })?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Tls {
             action: TlsAction::Show,
         } => tls_show(cli),
