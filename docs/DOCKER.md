@@ -17,40 +17,46 @@ it is built from, so you can also build it yourself on Linux.
 
 ## Pull and first run
 
-Download `compose.yaml` (or clone the repository), pull the image, create the
-vault once, and start the server:
+Download `compose.yaml` (or clone the repository), pull the image, start the
+server in setup mode on your machine's LAN IP address (replace `192.168.1.20`
+with your host's address), and print the one-time setup code and QR code:
 
 ```sh
 docker compose pull
-docker compose run --rm cli init
+KEROSENE_LISTEN=192.168.1.20:8443 docker compose up -d
+KEROSENE_LISTEN=192.168.1.20:8443 docker compose run --rm cli setup-code
 ```
+
+Open the printed link in your browser (or scan the QR code) to verify the CA
+fingerprint, enter the one-time setup code, choose a vault password, and save
+your 24-word recovery phrase. You can also put
+`KEROSENE_LISTEN=192.168.1.20:8443` in a `.env` file next to `compose.yaml` so
+`docker compose` picks it up automatically.
 
 `compose.yaml` pins the image to a release (for example
 `ghcr.io/kerosenehq/kerosene:1.1.0`), never `latest`, so the image only changes
 when you [upgrade](#upgrading).
+
+If you prefer to create the vault in the terminal instead of the browser, run
+`init` before `docker compose up -d`:
+
+```sh
+docker compose run --rm cli init
+```
 
 `init` asks for a vault password and prints your 24-word recovery phrase once.
 Write it down and keep it offline.
 
 Use the `cli` service for every command you run by hand. It has the same
 hardening as the server but keeps no logs (`logging: driver: none`), so the
-recovery phrase printed by `init` and `recovery rotate` never reaches Docker's
-log driver, which may be journald or a remote log server. Don't run those
-commands with `docker compose run kerosene` or `docker compose logs`: that
-container's output is logged.
+one-time setup code printed by `setup-code` and the recovery phrase printed by
+`init` and `recovery rotate` never reach Docker's log driver, which may be
+journald or a remote log server. Don't run those commands with
+`docker compose run kerosene` or `docker compose logs`: that container's output
+is logged.
 
-Then start the server listening on your machine's LAN IP address (replace
-`192.168.1.20` with your host's address):
-
-```sh
-KEROSENE_LISTEN=192.168.1.20:8443 docker compose up -d
-```
-
-You can also put `KEROSENE_LISTEN=192.168.1.20:8443` in a `.env` file next to
-`compose.yaml` so `docker compose up -d` picks it up automatically.
-
-Inspect the startup logs to see the URL, CA fingerprint, setup QR code, and
-sandbox status (these are not secret, but they do stay in Docker's logs):
+Inspect the startup logs to see the URL, CA fingerprint, and sandbox status
+(these are not secret; the setup code itself is never written to logs):
 
 ```sh
 docker compose logs kerosene

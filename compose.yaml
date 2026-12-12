@@ -1,12 +1,16 @@
 # Kerosene in Docker (Linux only; see docs/DOCKER.md).
 #
-# First run:
+# First run (browser setup):
 #   docker compose pull
+#   KEROSENE_LISTEN=192.168.1.20:8443 docker compose up -d
+#   KEROSENE_LISTEN=192.168.1.20:8443 docker compose run --rm cli setup-code
+#
+# Or initialize the vault in the terminal instead:
 #   docker compose run --rm cli init
 #   KEROSENE_LISTEN=192.168.1.20:8443 docker compose up -d
 #
 # To build the image yourself instead, set KEROSENE_IMAGE=kerosene:local and
-# run docker compose build before init.
+# run docker compose build first.
 
 # Settings shared by the server and the CLI container.
 x-kerosene: &kerosene
@@ -49,8 +53,8 @@ services:
       # - /mnt/kerosene-backup:/var/lib/kerosene-backup
 
   # One-off CLI commands: docker compose run --rm cli <command>.
-  # `init` and `recovery rotate` print the recovery phrase, so this container
-  # keeps no logs: Docker's log driver would otherwise store the phrase.
+  # `setup-code`, `init`, and `recovery rotate` print secrets, so this container
+  # keeps no logs: Docker's log driver would otherwise store them.
   cli:
     <<: *kerosene
     profiles: ["cli"]
@@ -59,6 +63,9 @@ services:
     pull_policy: missing
     logging:
       driver: none
+    environment:
+      KEROSENE_DATA: /var/lib/kerosene
+      KEROSENE_LISTEN: ${KEROSENE_LISTEN:-}
     volumes:
       - kerosene-data:/var/lib/kerosene
 

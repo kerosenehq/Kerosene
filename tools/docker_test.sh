@@ -27,13 +27,15 @@ esac
 VERSION="1.1.0-test"
 TAG="kerosene-docker-test:$$"
 VOL="kerosene-docker-test-vol-$$"
+VOL_SETUP="kerosene-docker-test-setup-vol-$$"
 CTR="kerosene-docker-test-ctr-$$"
+CTR_SETUP="kerosene-docker-test-setup-ctr-$$"
 TMP="$(mktemp -d)"
 HTTP_PID=""
 
 cleanup() {
-  docker rm -f "$CTR" >/dev/null 2>&1 || true
-  docker volume rm -f "$VOL" >/dev/null 2>&1 || true
+  docker rm -f "$CTR" "$CTR_SETUP" >/dev/null 2>&1 || true
+  docker volume rm -f "$VOL" "$VOL_SETUP" >/dev/null 2>&1 || true
   docker rmi -f "$TAG" >/dev/null 2>&1 || true
   if [[ -n "$HTTP_PID" ]]; then
     kill "$HTTP_PID" >/dev/null 2>&1 || true
@@ -107,6 +109,44 @@ DOCKER_HARDENED=(
 )
 
 PASS="correct-horse-battery-staple-docker-test"
+
+echo "== Testing setup mode on an empty volume (default Docker flow)"
+SETUP_HARDENED=(
+  --network=host
+  --ulimit memlock=-1:-1
+  --ulimit core=0
+  --security-opt no-new-privileges:true
+  --cap-drop ALL
+  --read-only
+  -v "${VOL_SETUP}:/var/lib/kerosene"
+)
+docker run -d --name "$CTR_SETUP" "${SETUP_HARDENED[@]}" "$TAG" serve --listen "127.0.0.1:${TLS_PORT}" >/dev/null
+
+SETUP_STATUS=""
+for _ in $(seq 1 60); do
+  if SETUP_STATUS="$(curl -kfsS "https://127.0.0.1:${TLS_PORT}/api/status" 2>/dev/null)"; then
+    break
+  fi
+  sleep 0.2
+done
+[[ -n "$SETUP_STATUS" ]] || { echo "error: setup-mode server did not answer" >&2; docker logs "$CTR_SETUP" >&2 || true; exit 1; }
+python3 -I - "$SETUP_STATUS" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+assert s.get("setup") is True, s
+assert s.get("unlocked") is False, s
+PY
+SETUP_CODE_OUT="$(docker run --rm "${SETUP_HARDENED[@]}" -e "KEROSENE_LISTEN=127.0.0.1:${TLS_PORT}" "$TAG" setup-code)"
+SETUP_CODE_VAL="$(printf '%s\n' "$SETUP_CODE_OUT" | awk '$1 == "Setup" && $2 == "code:" { print $3; exit }')"
+[[ -n "$SETUP_CODE_VAL" ]] || { echo "error: setup-code did not print a code" >&2; exit 1; }
+grep -q "#fp=.*&code=${SETUP_CODE_VAL}" <<< "$SETUP_CODE_OUT"
+SETUP_LOGS="$(docker logs "$CTR_SETUP" 2>&1)"
+echo "$SETUP_LOGS" | grep -q '^setup mode:'
+if grep -qF "$SETUP_CODE_VAL" <<< "$SETUP_LOGS"; then
+  echo "error: setup code leaked into container logs!" >&2
+  exit 1
+fi
+docker rm -f "$CTR_SETUP" >/dev/null
 
 echo "== Initializing vault in container"
 printf '%s\n' "$PASS" | docker run --rm -i "${DOCKER_HARDENED[@]}" "$TAG" --password-fd 0 init >/dev/null

@@ -272,7 +272,8 @@ enum Command {
         #[arg(long, conflicts_with_all = ["url", "block"])]
         local: bool,
     },
-    /// Serve the web UI over HTTPS. Starts locked; unlock in the browser.
+    /// Serve the web UI over HTTPS. Starts locked when a vault exists, or in
+    /// browser setup mode on an empty data directory.
     Serve {
         /// Address to listen on; repeat for several. Use the LAN address
         /// (for example 192.168.1.10:8443) to reach it from other devices.
@@ -297,6 +298,14 @@ enum Command {
         /// (e.g. 10G, 500M, or bytes; default 10G).
         #[arg(long, default_value = "10G", value_name = "SIZE")]
         drop_quota: String,
+    },
+    /// Print the one-time setup code and QR code for browser vault setup
+    /// (only while the server is in setup mode, before a vault exists).
+    SetupCode {
+        /// Server URL to encode in the setup QR (default: detected from
+        /// kerosene.service or KEROSENE_LISTEN).
+        #[arg(long)]
+        url: Option<String>,
     },
     /// Enters the server's sandbox and reports what is still possible
     /// (for tests).
@@ -526,7 +535,7 @@ fn main() -> ExitCode {
     harden_process();
     let mut cli = Cli::parse();
     cli.data = cli.data_arg.clone().unwrap_or_else(|| {
-        if matches!(cli.command, Command::Doctor { .. }) {
+        if matches!(cli.command, Command::Doctor { .. } | Command::SetupCode { .. }) {
             PathBuf::from("/var/lib/kerosene")
         } else {
             PathBuf::from("kerosene-data")
@@ -841,6 +850,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             }
         }
         Command::SandboxProbe { port } => sandbox_probe(cli, *port),
+        Command::SetupCode { url } => setup_code_cmd(cli, url.as_deref()),
         Command::Trust {
             url,
             fingerprint,
@@ -1602,17 +1612,42 @@ fn serve(
     drop_quota: &str,
 ) -> Result<ExitCode> {
     let drop_quota_bytes = parse_size(drop_quota)?;
-    if !kerosene_vault::read_header(&cli.data)?.has_verifier(AuthTarget::Password) {
-        return Err("the vault header is missing its password verifier".into());
-    }
-    if !cli.data.join("tls/server.crt").exists() {
-        let fp = kerosene_server::tls::generate(&cli.data, &kerosene_server::tls::default_names())?;
-        eprintln!("created TLS certificates (CA fingerprint {fp})");
-    }
     for addr in listen {
         if addr.ip().is_unspecified() {
             return Err("refusing to listen on all interfaces; give the LAN address instead".into());
         }
+    }
+    let header_path = cli.data.join("vault.header");
+    let setup_code = if header_path.exists() {
+        if !kerosene_vault::read_header(&cli.data)?.has_verifier(AuthTarget::Password) {
+            return Err("the vault header is missing its password verifier".into());
+        }
+        kerosene_server::setup::remove_code_file(&cli.data);
+        None
+    } else {
+        if cli.data.join("index.db").exists() || cli.data.join("blobs").exists() {
+            return Err(format!(
+                "vault.header is missing, but vault data already exists in {}; refusing to enter setup mode",
+                cli.data.display()
+            )
+            .into());
+        }
+        if !cli.data.exists() {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(&cli.data)?;
+            std::fs::set_permissions(&cli.data, std::fs::Permissions::from_mode(0o700))?;
+        }
+        if !cli.data.join("tls/server.crt").exists() {
+            let fp = kerosene_server::tls::generate(&cli.data, &kerosene_server::tls::default_names())?;
+            eprintln!("created TLS certificates (CA fingerprint {fp})");
+        }
+        let code = kerosene_server::setup::generate_code();
+        kerosene_server::setup::write_code_file(&cli.data, &code)?;
+        Some(code)
+    };
+    if !cli.data.join("tls/server.crt").exists() {
+        let fp = kerosene_server::tls::generate(&cli.data, &kerosene_server::tls::default_names())?;
+        eprintln!("created TLS certificates (CA fingerprint {fp})");
     }
     let every = if backup_dir.is_some() {
         Some(parse_duration(backup_every)?)
@@ -1633,13 +1668,21 @@ fn serve(
     eprintln!("CA certificate: {}", cli.data.join("tls/ca.crt").display());
     let fingerprint = kerosene_server::tls::ca_fingerprint(&cli.data)?;
     eprintln!("CA fingerprint: {fingerprint}");
-    // Phones and other computers: scan to open the setup page, which
-    // installs and checks the CA (see docs/DEVICES.md).
-    for addr in kerosene_server::devices::lan_addresses(listen) {
-        let url = kerosene_server::devices::setup_url(&addr, &fingerprint);
-        eprintln!("\nAdd a device: scan this code, or open {url}");
-        if let Some(qr) = kerosene_server::devices::terminal_qr(&url) {
-            eprintln!("{qr}");
+    if setup_code.is_some() {
+        // Never print or log the setup code itself: it belongs only in
+        // DATA/setup-code (0600) and in memory.
+        eprintln!(
+            "setup mode: no vault exists yet; run `kerosene setup-code` to view the one-time setup code"
+        );
+    } else {
+        // Phones and other computers: scan to open the setup page, which
+        // installs and checks the CA (see docs/DEVICES.md).
+        for addr in kerosene_server::devices::lan_addresses(listen) {
+            let url = kerosene_server::devices::setup_url(&addr, &fingerprint);
+            eprintln!("\nAdd a device: scan this code, or open {url}");
+            if let Some(qr) = kerosene_server::devices::terminal_qr(&url) {
+                eprintln!("{qr}");
+            }
         }
     }
     // Locked memory counts every thread's whole stack: bound the blocking
@@ -1670,8 +1713,58 @@ fn serve(
         backup_every: every,
         backup_keep: backup_keep.max(1),
         drop_quota: drop_quota_bytes,
-        setup_code: None,
+        setup_code,
     }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn setup_code_cmd(cli: &Cli, url_override: Option<&str>) -> Result<ExitCode> {
+    if cli.data.join("vault.header").exists() {
+        return Err(format!(
+            "a vault already exists in {}; setup mode is finished",
+            cli.data.display()
+        )
+        .into());
+    }
+    if !cli.data.join(kerosene_server::setup::SETUP_CODE_FILE).exists() {
+        return Err(format!(
+            "no setup code found in {}; start `kerosene serve` first to enter setup mode",
+            cli.data.display()
+        )
+        .into());
+    }
+    let code = kerosene_server::setup::read_code_file(&cli.data)?;
+    let formatted = kerosene_server::setup::format_code(&code);
+    let fingerprint = kerosene_server::tls::ca_fingerprint(&cli.data)?;
+    let fp_hex: String = fingerprint
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+
+    let urls: Vec<String> = if let Some(u) = url_override {
+        vec![u.trim().trim_end_matches('/').to_owned()]
+    } else {
+        let detected = doctor::detected_listen_addrs();
+        if !detected.is_empty() {
+            detected.into_iter().map(|a| format!("https://{a}")).collect()
+        } else {
+            vec!["https://127.0.0.1:8443".to_owned()]
+        }
+    };
+
+    say(&format!("Setup code:     {}\n", formatted.as_str()));
+    say(&format!("CA fingerprint: {fingerprint}\n"));
+    for base in &urls {
+        let link = zeroize::Zeroizing::new(format!("{base}/setup#fp={fp_hex}&code={}", formatted.as_str()));
+        say(&format!(
+            "\nOpen in a browser or scan to set up:\n  {}\n",
+            link.as_str()
+        ));
+        if let Some(qr) = kerosene_server::devices::terminal_qr(link.as_str()) {
+            say(&format!("{qr}\n"));
+        }
+    }
     Ok(ExitCode::SUCCESS)
 }
 

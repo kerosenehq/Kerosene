@@ -214,6 +214,23 @@ fn is_container_or_no_systemd() -> bool {
         || !Path::new("/run/systemd/system").is_dir()
 }
 
+/// Resolves configured listen addresses from `kerosene.service` (when systemd
+/// is running) or `KEROSENE_LISTEN`. Used by both `doctor` and `setup-code`.
+pub(crate) fn detected_listen_addrs() -> Vec<SocketAddr> {
+    if !is_container_or_no_systemd() {
+        let svc = query_systemd_service();
+        if !svc.listen_addrs.is_empty() {
+            return svc.listen_addrs;
+        }
+    }
+    if let Ok(env_listen) = std::env::var("KEROSENE_LISTEN")
+        && let Ok(addr) = env_listen.trim().parse::<SocketAddr>()
+    {
+        return vec![addr];
+    }
+    Vec::new()
+}
+
 fn resolve_listen_addrs(opts: &DoctorOptions, svc: Option<&ServiceInfo>) -> Vec<SocketAddr> {
     if let Some(url) = &opts.url
         && let Some(addr) = parse_url_socket_addr(url)
@@ -459,12 +476,15 @@ fn check_version(
         );
     }
 
-    match fetch_status_version(&url, &ca_path) {
-        Ok(running) if running == BINARY_VERSION => Check::ok(
-            "version",
-            format!("binary v{BINARY_VERSION} matches running service v{running} ({url})"),
-        ),
-        Ok(running) => Check::warn(
+    match fetch_status(&url, &ca_path) {
+        Ok((running, setup)) if running == BINARY_VERSION => {
+            let mode = if setup { ", setup mode" } else { "" };
+            Check::ok(
+                "version",
+                format!("binary v{BINARY_VERSION} matches running service v{running} ({url}{mode})"),
+            )
+        }
+        Ok((running, _)) => Check::warn(
             "version",
             format!("binary is v{BINARY_VERSION} but running service reports v{running}"),
             if in_docker {
@@ -491,7 +511,7 @@ fn check_version(
     }
 }
 
-fn fetch_status_version(url: &str, ca: &Path) -> Result<String, String> {
+fn fetch_status(url: &str, ca: &Path) -> Result<(String, bool), String> {
     let mut http = crate::remote::Http::new(url, ca)
         .map_err(|e| e.to_string())?
         .with_timeout(Duration::from_secs(5));
@@ -499,10 +519,12 @@ fn fetch_status_version(url: &str, ca: &Path) -> Result<String, String> {
         .request("GET", "/api/status", &[], None, &[])
         .map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_slice(&body).map_err(|e| format!("invalid JSON: {e}"))?;
-    v["version"]
+    let ver = v["version"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| "missing version field in /api/status".into())
+        .ok_or_else(|| "missing version field in /api/status".to_owned())?;
+    let setup = v["setup"].as_bool().unwrap_or(false);
+    Ok((ver, setup))
 }
 
 fn check_addresses(data_dir: &Path, listen_addrs: &[SocketAddr], in_docker: bool) -> Check {

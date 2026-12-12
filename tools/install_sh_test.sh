@@ -308,4 +308,13 @@ rm -f "$FAKE_EMPTY/data/vault.header"
 PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall "$FAKE_EMPTY/data" 1 "$FAKE_EMPTY/kerosene" "$FAKE_EMPTY/kerosene.service" "$FAKE_EMPTY/dropin" <<< "$FAKE_EMPTY/data" >/dev/null
 [[ ! -e "$FAKE_EMPTY/data" ]]
 
+# 9. --browser-setup help and flag conflict checks.
+"$INSTALL_SH" --help | grep -q -- '--browser-setup'
+for bad in "--browser-setup --upgrade" "--browser-setup --uninstall" "--browser-setup --no-init"; do
+  RC=0
+  # shellcheck disable=SC2086
+  "$INSTALL_SH" $bad 2>/dev/null || RC=$?
+  [[ "$RC" -eq 2 ]]
+done
+
 echo "install_sh_test: all checks passed"

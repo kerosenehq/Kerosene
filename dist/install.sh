@@ -11,6 +11,7 @@
 #   --listen ADDR      Listen address, e.g. 192.168.1.20:8443 (repeatable; default: detected LAN IP on 8443)
 #   --tailscale        Also listen on this machine's Tailscale IPv6 address and order after tailscaled
 #   --upgrade          Upgrade binary and unit only; keep existing config and vault untouched
+#   --browser-setup    Start in setup mode and create the vault in the browser instead of `kerosene init`
 #   --no-init          Skip interactive `kerosene init` (for scripted installs or restored vaults)
 #   --uninstall        Stop/disable service and remove binary, unit and override (keeps data and user)
 #   --purge            With --uninstall: also delete vault data directory and kerosene user (asks to confirm)
@@ -25,12 +26,13 @@ DATA_DIR_EXPLICIT=0
 LISTENS=()
 USE_TAILSCALE=0
 UPGRADE=0
+BROWSER_SETUP=0
 NO_INIT=0
 UNINSTALL=0
 PURGE=0
 
 usage() {
-  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -48,6 +50,8 @@ while [[ $# -gt 0 ]]; do
       USE_TAILSCALE=1; shift ;;
     --upgrade)
       UPGRADE=1; shift ;;
+    --browser-setup)
+      BROWSER_SETUP=1; shift ;;
     --no-init)
       NO_INIT=1; shift ;;
     --uninstall)
@@ -70,6 +74,11 @@ if [[ "$PURGE" -eq 1 && "$UNINSTALL" -eq 0 ]]; then
 fi
 if [[ "$UNINSTALL" -eq 1 && "$UPGRADE" -eq 1 ]]; then
   echo "error: --uninstall cannot be combined with --upgrade" >&2
+  usage >&2
+  exit 2
+fi
+if [[ "$BROWSER_SETUP" -eq 1 && ( "$UPGRADE" -eq 1 || "$UNINSTALL" -eq 1 || "$NO_INIT" -eq 1 ) ]]; then
+  echo "error: --browser-setup cannot be combined with --upgrade, --uninstall, or --no-init" >&2
   usage >&2
   exit 2
 fi
@@ -651,7 +660,7 @@ fi
 
 systemctl daemon-reload
 
-if [[ ! -f "$DATA_DIR/vault.header" && "$NO_INIT" -eq 0 ]]; then
+if [[ ! -f "$DATA_DIR/vault.header" && "$NO_INIT" -eq 0 && "$BROWSER_SETUP" -eq 0 ]]; then
   echo
   echo "== Initializing a new vault in $DATA_DIR"
   echo "   Write down the 24-word recovery phrase printed below."
@@ -664,7 +673,7 @@ fi
 
 systemctl enable kerosene.service
 
-if [[ ! -f "$DATA_DIR/vault.header" ]]; then
+if [[ ! -f "$DATA_DIR/vault.header" && "$BROWSER_SETUP" -eq 0 ]]; then
   echo
   echo "Kerosene is installed, but no vault exists in $DATA_DIR yet (--no-init)."
   echo "Initialize or restore a vault, then start the service with:"
@@ -682,6 +691,19 @@ fi
 
 INVOCATION_ID="$(systemctl show -p InvocationID --value kerosene.service)"
 wait_for_startup "$INVOCATION_ID" "$(expected_listen_count)"
+
+if [[ ! -f "$DATA_DIR/vault.header" && "$BROWSER_SETUP" -eq 1 ]]; then
+  echo
+  echo "Kerosene is running in setup mode."
+  echo "Open the link below (or scan the QR code) to create your vault in the browser:"
+  echo
+  /usr/local/bin/kerosene --data "$DATA_DIR" setup-code
+  echo "  Reminder: open your listening port (default 8443/tcp) on your LAN firewall"
+  echo "  if enabled, and set a DHCP reservation on your router so this machine's LAN"
+  echo "  IP stays fixed."
+  run_doctor
+  exit 0
+fi
 
 TLS_INFO="$(/usr/local/bin/kerosene --data "$DATA_DIR" tls show 2>/dev/null || true)"
 CA_FINGERPRINT="$(printf '%s\n' "$TLS_INFO" | awk '$1 == "fingerprint:" {print $2; exit}')"
