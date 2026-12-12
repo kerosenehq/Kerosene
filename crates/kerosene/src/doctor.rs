@@ -6,16 +6,12 @@
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::{Value, json};
 
 const BINARY_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -496,98 +492,17 @@ fn check_version(
 }
 
 fn fetch_status_version(url: &str, ca: &Path) -> Result<String, String> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or("URL must start with https://")?
-        .trim_end_matches('/');
-    let (host, port): (&str, u16) = if let Some(after_open) = rest.strip_prefix('[') {
-        let (h, tail) = after_open.split_once(']').ok_or("malformed IPv6 host")?;
-        let p = match tail.strip_prefix(':') {
-            Some(ps) => ps.parse().map_err(|_| "bad port")?,
-            None if tail.is_empty() => 443,
-            None => return Err("malformed URL".into()),
-        };
-        (h, p)
-    } else if let Some((h, ps)) = rest.rsplit_once(':') {
-        (h, ps.parse().map_err(|_| "bad port")?)
-    } else {
-        (rest, 443)
-    };
-
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_file_iter(ca).map_err(|e| format!("read CA: {e}"))? {
-        roots
-            .add(cert.map_err(|e| format!("parse CA: {e}"))?)
-            .map_err(|e| format!("add CA: {e}"))?;
-    }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS config: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-
-    let sni = ServerName::try_from(host.to_owned()).map_err(|_| "invalid server name")?;
-    let sock_addr = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("resolve {host}:{port}: {e}"))?
-        .next()
-        .ok_or("no address resolved")?;
-    let tcp = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5))
-        .map_err(|e| format!("connect {sock_addr}: {e}"))?;
-    tcp.set_read_timeout(Some(Duration::from_secs(5)))
+    let mut http = crate::remote::Http::new(url, ca)
+        .map_err(|e| e.to_string())?
+        .with_timeout(Duration::from_secs(5));
+    let body = http
+        .request("GET", "/api/status", &[], None, &[])
         .map_err(|e| e.to_string())?;
-    tcp.set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| e.to_string())?;
-
-    let conn = rustls::ClientConnection::new(Arc::new(cfg), sni).map_err(|e| format!("TLS: {e}"))?;
-    let mut tls = rustls::StreamOwned::new(conn, tcp);
-    let host_header = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-    let req = format!("GET /api/status HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
-    tls.write_all(req.as_bytes()).map_err(|e| format!("write: {e}"))?;
-    let mut raw = Vec::new();
-    let _ = tls.read_to_end(&mut raw);
-    let text = String::from_utf8(raw).map_err(|_| "non-UTF-8 HTTP response")?;
-    let (head, body) = text.split_once("\r\n\r\n").ok_or("incomplete HTTP response")?;
-    let status_line = head.lines().next().unwrap_or("");
-    if !status_line.contains(" 200 ") {
-        return Err(format!("HTTP {status_line}"));
-    }
-    let body_json = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        decode_chunked(body)?
-    } else {
-        body.to_owned()
-    };
-    let v: Value = serde_json::from_str(&body_json).map_err(|e| format!("invalid JSON: {e}"))?;
+    let v: Value = serde_json::from_slice(&body).map_err(|e| format!("invalid JSON: {e}"))?;
     v["version"]
         .as_str()
         .map(str::to_owned)
         .ok_or_else(|| "missing version field in /api/status".into())
-}
-
-fn decode_chunked(mut s: &str) -> Result<String, String> {
-    let mut out = String::new();
-    while !s.is_empty() {
-        let Some((len_line, rest)) = s.split_once("\r\n") else {
-            break;
-        };
-        let len = usize::from_str_radix(len_line.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| "bad chunk length")?;
-        if len == 0 {
-            break;
-        }
-        if rest.len() < len {
-            return Err("truncated chunk".into());
-        }
-        out.push_str(&rest[..len]);
-        s = rest[len..].strip_prefix("\r\n").unwrap_or(&rest[len..]);
-    }
-    Ok(out)
 }
 
 fn check_addresses(data_dir: &Path, listen_addrs: &[SocketAddr], in_docker: bool) -> Check {
@@ -789,7 +704,7 @@ fn check_memlock(svc: Option<&ServiceInfo>, in_docker: bool) -> Check {
     };
 
     match fs::read_to_string(&path) {
-        Ok(text) => evaluate_memlock(&text, fix),
+        Ok(text) => evaluate_memlock(&text, fix, in_docker),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Check::warn(
             "memlock",
             format!("cannot read {} (permission denied)", path.display()),
@@ -819,16 +734,23 @@ fn parse_proc_limits_memlock(text: &str) -> Option<MemlockLimit> {
     None
 }
 
-fn evaluate_memlock(proc_limits: &str, fix: &str) -> Check {
+fn evaluate_memlock(proc_limits: &str, fix: &str, in_docker: bool) -> Check {
+    let scope = if in_docker {
+        " (this container's limit; compose gives the server the same ulimits)"
+    } else {
+        ""
+    };
     match parse_proc_limits_memlock(proc_limits) {
-        Some(MemlockLimit::Unlimited) => Check::ok("memlock", "Max locked memory is unlimited"),
+        Some(MemlockLimit::Unlimited) => {
+            Check::ok("memlock", format!("Max locked memory is unlimited{scope}"))
+        }
         Some(MemlockLimit::Bytes(n)) if n >= MIN_MEMLOCK_BYTES => Check::ok(
             "memlock",
-            format!("Max locked memory is {} (>= 1 GiB)", format_bytes(n)),
+            format!("Max locked memory is {} (>= 1 GiB){scope}", format_bytes(n)),
         ),
         Some(MemlockLimit::Bytes(n)) => Check::fail(
             "memlock",
-            format!("Max locked memory is {} (need >= 1 GiB)", format_bytes(n)),
+            format!("Max locked memory is {} (need >= 1 GiB){scope}", format_bytes(n)),
             fix,
         ),
         None => Check::fail(
@@ -1114,13 +1036,20 @@ mod tests {
             parse_proc_limits_memlock(unlimited),
             Some(MemlockLimit::Unlimited)
         );
-        assert_eq!(evaluate_memlock(unlimited, "fix").status, Status::Ok);
+        assert_eq!(evaluate_memlock(unlimited, "fix", false).status, Status::Ok);
+        let docker_ok = evaluate_memlock(unlimited, "fix", true);
+        assert_eq!(docker_ok.status, Status::Ok);
+        assert!(
+            docker_ok
+                .message
+                .contains("this container's limit; compose gives the server the same ulimits")
+        );
 
         let two_gib = "Max locked memory         2147483648           2147483648           bytes     \n";
-        assert_eq!(evaluate_memlock(two_gib, "fix").status, Status::Ok);
+        assert_eq!(evaluate_memlock(two_gib, "fix", false).status, Status::Ok);
 
         let low = "Max locked memory         67108864             67108864             bytes     \n";
-        assert_eq!(evaluate_memlock(low, "fix").status, Status::Fail);
+        assert_eq!(evaluate_memlock(low, "fix", false).status, Status::Fail);
     }
 
     #[test]

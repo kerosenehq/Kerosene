@@ -319,6 +319,9 @@ fn read_der_time(input: &[u8]) -> Result<(OffsetDateTime, &[u8]), TlsError> {
     let digits = s
         .strip_suffix('Z')
         .ok_or_else(|| TlsError("X.509 time missing Z suffix".into()))?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(TlsError("X.509 time contains non-ASCII-digit bytes".into()));
+    }
     let (year, tail) = match tag {
         // UTCTime: YYMMDDHHMMSSZ (RFC 5280: 50..99 -> 1950..1999, 00..49 -> 2000..2049)
         0x17 if digits.len() == 12 => {
@@ -389,5 +392,30 @@ mod tests {
         assert!((3648..=3651).contains(&ca_days), "ca days={ca_days}");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_der_time_rejects_malformed_inputs() {
+        let make_tlv = |tag: u8, payload: &[u8]| -> Vec<u8> {
+            let mut v = vec![tag, payload.len() as u8];
+            v.extend_from_slice(payload);
+            v
+        };
+        // 12 bytes of multi-byte UTF-8 ("é" * 6) + 'Z': would panic if sliced without ASCII check.
+        let utf8_12 = "ééééééZ".as_bytes();
+        assert_eq!(utf8_12.len(), 13);
+        assert!(read_der_time(&make_tlv(0x17, utf8_12)).is_err());
+
+        // 14 bytes of multi-byte UTF-8 ("é" * 7) + 'Z' for GeneralizedTime.
+        let utf8_14 = "éééééééZ".as_bytes();
+        assert_eq!(utf8_14.len(), 15);
+        assert!(read_der_time(&make_tlv(0x18, utf8_14)).is_err());
+
+        // Non-digit ASCII, missing Z, wrong length, invalid date, wrong tag.
+        assert!(read_der_time(&make_tlv(0x17, b"26010100000aZ")).is_err());
+        assert!(read_der_time(&make_tlv(0x17, b"260101000000")).is_err());
+        assert!(read_der_time(&make_tlv(0x17, b"2601010000Z")).is_err());
+        assert!(read_der_time(&make_tlv(0x17, b"261301000000Z")).is_err());
+        assert!(read_der_time(&make_tlv(0x04, b"260101000000Z")).is_err());
     }
 }

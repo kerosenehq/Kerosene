@@ -7,7 +7,7 @@
 //! connection per [`Http`], `Content-Length` or chunked bodies.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +58,8 @@ pub struct Http {
     port: u16,
     name: ServerName<'static>,
     config: Arc<rustls::ClientConfig>,
+    connect_timeout: Option<Duration>,
+    read_timeout: Duration,
     cookie: Option<String>,
     conn: Option<Box<Conn>>,
 }
@@ -69,6 +71,8 @@ impl Clone for Http {
             port: self.port,
             name: self.name.clone(),
             config: Arc::clone(&self.config),
+            connect_timeout: self.connect_timeout,
+            read_timeout: self.read_timeout,
             cookie: self.cookie.clone(),
             conn: None,
         }
@@ -105,14 +109,35 @@ impl Http {
             port,
             name,
             config: Arc::new(config),
+            connect_timeout: None,
+            read_timeout: Duration::from_secs(600),
             cookie: None,
             conn: None,
         })
     }
 
+    /// Sets both connect and read/write timeouts (default: no connect timeout,
+    /// 600 s read timeout).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self.read_timeout = timeout;
+        self
+    }
+
     fn connect(&self) -> Result<Box<Conn>> {
-        let tcp = TcpStream::connect((self.host.trim_start_matches('[').trim_end_matches(']'), self.port))?;
-        tcp.set_read_timeout(Some(Duration::from_secs(600)))?;
+        let bare = self.host.trim_start_matches('[').trim_end_matches(']');
+        let tcp = if let Some(timeout) = self.connect_timeout {
+            let addr = (bare, self.port)
+                .to_socket_addrs()?
+                .next()
+                .ok_or_else(|| err("could not resolve server address"))?;
+            let stream = TcpStream::connect_timeout(&addr, timeout)?;
+            stream.set_write_timeout(Some(timeout))?;
+            stream
+        } else {
+            TcpStream::connect((bare, self.port))?
+        };
+        tcp.set_read_timeout(Some(self.read_timeout))?;
         tcp.set_nodelay(true)?;
         let conn = rustls::ClientConnection::new(Arc::clone(&self.config), self.name.clone())?;
         Ok(Box::new(BufReader::with_capacity(
