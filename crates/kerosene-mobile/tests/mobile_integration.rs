@@ -67,6 +67,7 @@ async fn start_server(password: &str) -> LiveServer {
             backup_every: None,
             backup_keep: kerosene_vault::DEFAULT_KEEP_GENERATIONS,
             drop_quota: kerosene_vault::DEFAULT_DROP_QUOTA,
+            setup_code: None,
         };
         let _ = run(opts).await;
     });
