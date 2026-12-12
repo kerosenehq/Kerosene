@@ -77,8 +77,10 @@ docker compose build
 docker compose run --rm cli init
 ```
 
-Then start the server as above. The build downloads the same release tarball
-and checks it against `SHA256SUMS`, just like the published image.
+Then start the server as above. The build downloads the release tarball,
+`SHA256SUMS`, and `SHA256SUMS.sig`, verifies all three signatures (Ed25519,
+ML-DSA-65, and ML-DSA-87) with OpenSSL 3.5 against the PEM keys in
+`docs/release-keys/`, and checks the tarball's SHA-256 before unpacking.
 
 ## Verify the image
 
@@ -92,10 +94,13 @@ gh attestation verify oci://ghcr.io/kerosenehq/kerosene:1.1.0 -R kerosenehq/kero
 ```
 
 The image adds nothing of its own to Kerosene: it repackages the official
-Linux release tarball, which the build checks against the release's
-`SHA256SUMS` before installing it. The web app it serves is still checked by
-the **Kerosene Verify** extension against the signed release manifest, as
-with any other install (see
+Linux release tarball, verifying `SHA256SUMS.sig` (Ed25519, ML-DSA-65, and
+ML-DSA-87) against `docs/release-keys/` and checking `SHA256SUMS` before
+unpacking it. If you already have Kerosene installed and download release
+files yourself, verify them first with
+`kerosene verify-release SHA256SUMS SHA256SUMS.sig <file>` before unpacking.
+The web app it serves is still checked by the **Kerosene Verify** extension
+against the signed release manifest, as with any other install (see
 [README.md](../README.md#verifying-the-web-app)).
 
 ## Why host networking is required
@@ -110,10 +115,15 @@ real interfaces without exposing a wildcard listener.
 ## Security details
 
 - **Release verification:** The `Dockerfile` downloads the official Linux
-  release tarball and `SHA256SUMS` from GitHub Releases and verifies the
-  checksum before installing `/usr/local/bin/kerosene`. To verify the web app
-  signature end to end, install the **Kerosene Verify** browser extension as
-  described in [README.md](../README.md#verifying-the-web-app).
+  release tarball, `SHA256SUMS`, and `SHA256SUMS.sig` from GitHub Releases and
+  verifies all three signatures (Ed25519, ML-DSA-65, and ML-DSA-87) with
+  OpenSSL 3.5 against `docs/release-keys/` before checking `SHA256SUMS` and
+  unpacking `/usr/local/bin/kerosene`. On a first install, those PEM keys come
+  from the same GitHub repository as the release (see
+  [docs/release-keys/README.md](release-keys/README.md) for their SHA-256
+  fingerprints). To verify the web app signature end to end, install the
+  **Kerosene Verify** browser extension as described in
+  [README.md](../README.md#verifying-the-web-app).
 - **Non-root user and read-only root:** The container runs as an unprivileged
   `kerosene` user (`uid 10001`), drops all Linux capabilities (`cap_drop: ALL`),
   sets `no-new-privileges:true`, and mounts the container root filesystem
@@ -151,13 +161,16 @@ Docker:
 - **The data volume is easy to copy.** The vault lives under
   `/var/lib/docker/volumes/`. It is encrypted, but backup or volume tools may
   copy it without you noticing.
-- **Downloads are checked, not authenticated.** `SHA256SUMS` comes from the
-  same GitHub release as the tarball, so it catches a damaged download but not
-  a replaced release. The base image `debian:trixie-slim` is pulled by tag,
-  not pinned to a digest, so a rebuild picks up Debian's security updates.
-  The published image is only rebuilt for a release, so between releases its
-  Debian packages can fall behind; building it yourself picks them up
-  whenever you rebuild.
+- **Base image updates and first-install key trust.** The `Dockerfile`
+  verifies `SHA256SUMS.sig` against `docs/release-keys/`, which live in the
+  same GitHub repository as the release — that proves the downloaded tarball
+  matches the repository's release keys, not that the keys are independent of
+  GitHub (on upgrades, an existing `kerosene` binary can check a download
+  independently with `kerosene verify-release`). The base image
+  `debian:trixie-slim` is pulled by tag, not pinned to a digest, so a rebuild
+  picks up Debian's security updates. The published image is only rebuilt for a
+  release, so between releases its Debian packages can fall behind; building
+  it yourself picks them up whenever you rebuild.
 
 ## Optional backup volume
 

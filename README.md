@@ -14,17 +14,57 @@ A self-hosted encrypted drive for files and photos: one Linux machine at home ho
 
 ## Install
 
-Download the `v1.1.0` release tarball for your architecture (`x86_64` or `arm64`) and `SHA256SUMS` from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0), verify the checksum, and run `install.sh`:
+Download the release tarball for your architecture (`x86_64` or `arm64`), `SHA256SUMS`, and `SHA256SUMS.sig` from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0), verify the signature and checksum before unpacking, and run `install.sh`:
 
 ```sh
 # x86_64 (replace x86_64 with arm64 on ARM64)
 curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.1.0/kerosene-v1.1.0-linux-x86_64.tar.gz
 curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.1.0/SHA256SUMS
+curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.1.0/SHA256SUMS.sig
+```
+
+**Upgrading an existing install (strong check):** use your already-installed `kerosene` binary before unpacking anything from the download. It checks all three signatures (Ed25519, ML-DSA-65, and ML-DSA-87) against the release public keys compiled into it, then checks the tarball's SHA-256:
+
+```sh
+kerosene verify-release SHA256SUMS SHA256SUMS.sig kerosene-v1.1.0-linux-x86_64.tar.gz
+tar -xf kerosene-v1.1.0-linux-x86_64.tar.gz
+cd kerosene-v1.1.0-linux-x86_64
+sudo ./install.sh --upgrade
+```
+
+**First install (no trusted binary yet):** check `SHA256SUMS.sig` with stock OpenSSL against the PEM public keys in [`docs/release-keys/`](docs/release-keys/README.md), then check the tarball and install. On a first install, these PEM keys come from the same GitHub repository as the tarball, so this check proves the download matches the keys committed in this repository, not that it is independent of GitHub; the strong check is on upgrades via the installed `kerosene verify-release`. Compare the SHA-256 of each PEM file out of band if you have another copy:
+
+| Key file | SHA-256 |
+|---|---|
+| `docs/release-keys/ed25519.pem` | `be34298e8124a3b455f5d1bb2366a2b105548b726581eb782d0dd3c8adadc783` |
+| `docs/release-keys/ml-dsa-65.pem` | `ba000a1c9b52050bdcc39984a0d9b7369719b5e4261ec7069161496848f58543` |
+| `docs/release-keys/ml-dsa-87.pem` | `25a30183fac17e317974251c6619ba4a73a1886db9e8bc11acf239d9ca4d03ac` |
+
+On **Debian 13** (or any system with OpenSSL 3.5+), verify all three signatures (Ed25519, ML-DSA-65, and ML-DSA-87) before unpacking:
+
+```sh
+for k in ed25519.pem ml-dsa-65.pem ml-dsa-87.pem; do
+  curl -fLO "https://raw.githubusercontent.com/kerosenehq/kerosene/main/docs/release-keys/$k"
+done
+sha256sum ed25519.pem ml-dsa-65.pem ml-dsa-87.pem
+
+{ printf 'kerosene release checksums v1\0'; cat SHA256SUMS; } > SHA256SUMS.msg
+sed -n 's/.*"ed25519"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' SHA256SUMS.sig | base64 -d > ed25519.sig
+sed -n 's/.*"ml_dsa_65"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' SHA256SUMS.sig | base64 -d > ml-dsa-65.sig
+sed -n 's/.*"ml_dsa_87"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' SHA256SUMS.sig | base64 -d > ml-dsa-87.sig
+test -s ed25519.sig && test -s ml-dsa-65.sig && test -s ml-dsa-87.sig
+openssl pkeyutl -verify -pubin -inkey ed25519.pem -rawin -in SHA256SUMS.msg -sigfile ed25519.sig
+openssl pkeyutl -verify -pubin -inkey ml-dsa-65.pem -rawin -in SHA256SUMS.msg -sigfile ml-dsa-65.sig
+openssl pkeyutl -verify -pubin -inkey ml-dsa-87.pem -rawin -in SHA256SUMS.msg -sigfile ml-dsa-87.sig
+rm -f SHA256SUMS.msg ed25519.sig ml-dsa-65.sig ml-dsa-87.sig
+
 sha256sum -c SHA256SUMS --ignore-missing
 tar -xf kerosene-v1.1.0-linux-x86_64.tar.gz
 cd kerosene-v1.1.0-linux-x86_64
 sudo ./install.sh
 ```
+
+On **Ubuntu 24.04**, stock OpenSSL (3.0) checks only Ed25519 (`openssl pkeyutl ... -inkey ed25519.pem`), so the post-quantum signatures (ML-DSA-65 and ML-DSA-87) are not checked. To verify all three signatures before installing on Ubuntu 24.04, run the commands above inside a `debian:trixie-slim` container (`docker run --rm -v "$PWD:/work:ro" debian:trixie-slim ...`), or run `kerosene verify-release` once Kerosene is installed.
 
 Requires Linux with `systemd`, Landlock (kernel 5.13 or later; 6.7 or later also restricts the network), glibc 2.34+, and OpenSSL 3. Tested on x86-64 and ARM64: CI runs every ARM64 build, the Docker image and the latest release's ARM64 tarball on real ARM64 hardware (`install.sh` itself is tested on x86-64). `install.sh` sets up the hardened `kerosene` service on your LAN IP (port 8443), initializes the vault (write down the 24-word recovery phrase), and prints the URL, CA fingerprint, and setup QR code. Pass `--upgrade` on later releases to update the binary and unit without touching your vault or configuration.
 
@@ -117,6 +157,7 @@ Settings → Add a device.
 | `export <dir>` | Write decrypted copies (a deliberate plaintext export): the whole vault as `<dir>/Files` and `<dir>/Photos`, or one part with `--from /path` or `--photos` |
 | `backup <dir>` | Incremental copy of the vault; stays encrypted |
 | `verify` | Check the index and authenticate every blob |
+| `verify-release SHA256SUMS SHA256SUMS.sig [files...]` | Verify a downloaded release's Ed25519, ML-DSA-65 and ML-DSA-87 signatures against this binary's release keys, then check file digests |
 | `change-password` | New password; nothing is re-encrypted |
 | `recovery rotate [--url <server>]` | Generate a new 24-word recovery phrase and invalidate the old one immediately (offline with password or `--device`, or online with `--url`; see [docs/RECOVERY.md](docs/RECOVERY.md)) |
 | `log [--url <server>] [--limit N]` | The sealed activity log, newest first: unlocks, failed unlock attempts, locks, password/recovery/device changes. Takes in the server's drop box first (offline, or online with `--url`; see [docs/ACTIVITY.md](docs/ACTIVITY.md)) |
@@ -151,6 +192,7 @@ Release signing (`kerosene-release`, in `crates/kerosene-release`):
     kerosene-release keygen release.key release-public.json   # once, offline; keep release.key secret
     npm --prefix web run build
     kerosene-release sign web/dist release.key 1.1.0           # before building the server, which embeds web/dist
+    kerosene-release sign-sums SHA256SUMS release.key          # signs SHA256SUMS -> SHA256SUMS.sig (all three keys)
     tools/build_extension.sh release-public.json out/          # out/chromium, out/firefox
 
 ## Build from source
