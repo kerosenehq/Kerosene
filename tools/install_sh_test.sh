@@ -195,4 +195,97 @@ grep -q '████████' <<< "$QR"
 grep -q '^run_doctor()' "$INSTALL_SH"
 [[ "$(grep -c '^[[:space:]]*run_doctor$' "$INSTALL_SH")" -ge 3 ]]
 
+# 8. --uninstall and --purge argument validation, safety checks, and file/user actions.
+"$INSTALL_SH" --help | grep -q -- '--uninstall'
+"$INSTALL_SH" --help | grep -q -- '--purge'
+
+RC=0
+"$INSTALL_SH" --purge 2>/dev/null || RC=$?
+[[ "$RC" -eq 2 ]]
+
+RC=0
+"$INSTALL_SH" --uninstall --upgrade 2>/dev/null || RC=$?
+[[ "$RC" -eq 2 ]]
+
+for bad_dir in "" "/" "/var" "/var/lib" "/etc" "/home" "var/lib/kerosene" "/var/lib/kerosene/../other"; do
+  ! is_safe_purge_dir "$bad_dir"
+done
+for good_dir in "/var/lib/kerosene" "/srv/kerosene-vault" "/tmp/kerosene-test-data"; do
+  is_safe_purge_dir "$good_dir"
+done
+
+UNINSTALL_MOCK="$MOCK_BIN/uninstall"
+mkdir -p "$UNINSTALL_MOCK/bin" "$UNINSTALL_MOCK/state"
+cat > "$UNINSTALL_MOCK/bin/systemctl" <<EOF
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "\$*" >> "$UNINSTALL_MOCK/state/calls.log"
+EOF
+cat > "$UNINSTALL_MOCK/bin/id" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == "-u kerosene" ]]; then exit 0; fi
+exec /usr/bin/id "$@"
+EOF
+cat > "$UNINSTALL_MOCK/bin/getent" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$*" == "group kerosene" ]]; then exit 0; fi
+exec /usr/bin/getent "$@"
+EOF
+cat > "$UNINSTALL_MOCK/bin/userdel" <<EOF
+#!/usr/bin/env bash
+printf 'userdel %s\n' "\$*" >> "$UNINSTALL_MOCK/state/calls.log"
+EOF
+cat > "$UNINSTALL_MOCK/bin/groupdel" <<EOF
+#!/usr/bin/env bash
+printf 'groupdel %s\n' "\$*" >> "$UNINSTALL_MOCK/state/calls.log"
+EOF
+chmod +x "$UNINSTALL_MOCK/bin/"*
+
+setup_fake_install() {
+  local root="$1"
+  rm -rf "$root"
+  mkdir -p "$root/dropin" "$root/data"
+  printf 'bin' > "$root/kerosene"
+  printf '[Unit]\n' > "$root/kerosene.service"
+  printf '[Service]\n' > "$root/dropin/10-install.conf"
+  printf 'hdr' > "$root/data/vault.header"
+  : > "$UNINSTALL_MOCK/state/calls.log"
+}
+
+# 8a. --uninstall without --purge: removes binary, unit, override; keeps data and user.
+FAKE_A="$UNINSTALL_MOCK/case_a"
+setup_fake_install "$FAKE_A"
+PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall "$FAKE_A/data" 0 "$FAKE_A/kerosene" "$FAKE_A/kerosene.service" "$FAKE_A/dropin" >/dev/null
+[[ ! -e "$FAKE_A/kerosene" ]]
+[[ ! -e "$FAKE_A/kerosene.service" ]]
+[[ ! -e "$FAKE_A/dropin" ]]
+[[ -f "$FAKE_A/data/vault.header" ]]
+grep -q '^systemctl stop kerosene.service$' "$UNINSTALL_MOCK/state/calls.log"
+grep -q '^systemctl disable kerosene.service$' "$UNINSTALL_MOCK/state/calls.log"
+grep -q '^systemctl daemon-reload$' "$UNINSTALL_MOCK/state/calls.log"
+! grep -q '^userdel ' "$UNINSTALL_MOCK/state/calls.log"
+! grep -q '^groupdel ' "$UNINSTALL_MOCK/state/calls.log"
+
+# 8b. --uninstall --purge with wrong confirmation: aborts and removes nothing.
+FAKE_B="$UNINSTALL_MOCK/case_b"
+setup_fake_install "$FAKE_B"
+if PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall "$FAKE_B/data" 1 "$FAKE_B/kerosene" "$FAKE_B/kerosene.service" "$FAKE_B/dropin" <<< "wrong-path" >/dev/null 2>&1; then
+  echo "FAIL: expected wrong purge confirmation to abort" >&2; exit 1
+fi
+[[ -f "$FAKE_B/kerosene" ]]
+[[ -f "$FAKE_B/kerosene.service" ]]
+[[ -f "$FAKE_B/dropin/10-install.conf" ]]
+[[ -f "$FAKE_B/data/vault.header" ]]
+[[ ! -s "$UNINSTALL_MOCK/state/calls.log" ]]
+
+# 8c. --uninstall --purge with exact path confirmation: removes everything including data and user/group.
+FAKE_C="$UNINSTALL_MOCK/case_c"
+setup_fake_install "$FAKE_C"
+PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall "$FAKE_C/data" 1 "$FAKE_C/kerosene" "$FAKE_C/kerosene.service" "$FAKE_C/dropin" <<< "$FAKE_C/data" >/dev/null
+[[ ! -e "$FAKE_C/kerosene" ]]
+[[ ! -e "$FAKE_C/kerosene.service" ]]
+[[ ! -e "$FAKE_C/dropin" ]]
+[[ ! -e "$FAKE_C/data" ]]
+grep -q '^userdel kerosene$' "$UNINSTALL_MOCK/state/calls.log"
+grep -q '^groupdel kerosene$' "$UNINSTALL_MOCK/state/calls.log"
+
 echo "install_sh_test: all checks passed"

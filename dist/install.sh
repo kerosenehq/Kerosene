@@ -12,6 +12,8 @@
 #   --tailscale        Also listen on this machine's Tailscale IPv6 address and order after tailscaled
 #   --upgrade          Upgrade binary and unit only; keep existing config and vault untouched
 #   --no-init          Skip interactive `kerosene init` (for scripted installs or restored vaults)
+#   --uninstall        Stop/disable service and remove binary, unit and override (keeps data and user)
+#   --purge            With --uninstall: also delete vault data directory and kerosene user (asks to confirm)
 #   -h, --help         Show this help
 set -euo pipefail
 
@@ -24,9 +26,11 @@ LISTENS=()
 USE_TAILSCALE=0
 UPGRADE=0
 NO_INIT=0
+UNINSTALL=0
+PURGE=0
 
 usage() {
-  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -46,6 +50,10 @@ while [[ $# -gt 0 ]]; do
       UPGRADE=1; shift ;;
     --no-init)
       NO_INIT=1; shift ;;
+    --uninstall)
+      UNINSTALL=1; shift ;;
+    --purge)
+      PURGE=1; shift ;;
     -h|--help)
       usage; exit 0 ;;
     *)
@@ -54,6 +62,17 @@ while [[ $# -gt 0 ]]; do
       exit 2 ;;
   esac
 done
+
+if [[ "$PURGE" -eq 1 && "$UNINSTALL" -eq 0 ]]; then
+  echo "error: --purge requires --uninstall" >&2
+  usage >&2
+  exit 2
+fi
+if [[ "$UNINSTALL" -eq 1 && "$UPGRADE" -eq 1 ]]; then
+  echo "error: --uninstall cannot be combined with --upgrade" >&2
+  usage >&2
+  exit 2
+fi
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "error: run this installer with sudo or as root" >&2
@@ -65,25 +84,27 @@ command -v systemctl >/dev/null 2>&1 || {
   exit 1
 }
 
-# Locate binary: explicit flag -> next to script (tarball) -> repo build output.
-if [[ -z "$BINARY" ]]; then
-  if [[ -x "$SCRIPT_DIR/kerosene" ]]; then
-    BINARY="$SCRIPT_DIR/kerosene"
-  elif [[ -x "$SCRIPT_DIR/../target/release/kerosene" ]]; then
-    BINARY="$SCRIPT_DIR/../target/release/kerosene"
+if [[ "$UNINSTALL" -eq 0 ]]; then
+  # Locate binary: explicit flag -> next to script (tarball) -> repo build output.
+  if [[ -z "$BINARY" ]]; then
+    if [[ -x "$SCRIPT_DIR/kerosene" ]]; then
+      BINARY="$SCRIPT_DIR/kerosene"
+    elif [[ -x "$SCRIPT_DIR/../target/release/kerosene" ]]; then
+      BINARY="$SCRIPT_DIR/../target/release/kerosene"
+    else
+      echo "error: kerosene binary not found. Pass --binary PATH or run \`cargo build --release -p kerosene\` first." >&2
+      exit 1
+    fi
+  fi
+  [[ -x "$BINARY" ]] || { echo "error: binary is not executable: $BINARY" >&2; exit 1; }
+
+  # Locate unit file: next to script (both tarball and dist/kerosene.service).
+  if [[ -f "$SCRIPT_DIR/kerosene.service" ]]; then
+    UNIT="$SCRIPT_DIR/kerosene.service"
   else
-    echo "error: kerosene binary not found. Pass --binary PATH or run \`cargo build --release -p kerosene\` first." >&2
+    echo "error: kerosene.service not found next to $0" >&2
     exit 1
   fi
-fi
-[[ -x "$BINARY" ]] || { echo "error: binary is not executable: $BINARY" >&2; exit 1; }
-
-# Locate unit file: next to script (both tarball and dist/kerosene.service).
-if [[ -f "$SCRIPT_DIR/kerosene.service" ]]; then
-  UNIT="$SCRIPT_DIR/kerosene.service"
-else
-  echo "error: kerosene.service not found next to $0" >&2
-  exit 1
 fi
 
 # Match crates/kerosene-server/src/net.rs private ranges, excluding loopback and link-local:
@@ -372,11 +393,108 @@ run_doctor() {
   fi
 }
 
+is_safe_purge_dir() {
+  local dir="$1"
+  [[ -n "$dir" && "$dir" == /* ]] || return 1
+  # Reject relative traversal segments.
+  case "$dir" in
+    *"/.."*|*"/./"*|*"/.") return 1 ;;
+  esac
+  # Strip trailing slashes (keeping root as /).
+  local clean="${dir%/}"
+  [[ -n "$clean" ]] || return 1
+  case "$clean" in
+    /|/bin|/boot|/dev|/etc|/home|/lib|/lib64|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var|/var/lib)
+      return 1 ;;
+  esac
+  return 0
+}
+
+detect_installed_data_dir() {
+  local dropin_dir="$1"
+  local exec_line=""
+  if command -v systemctl >/dev/null 2>&1; then
+    exec_line="$(systemctl show -p ExecStart --value kerosene.service 2>/dev/null || true)"
+  fi
+  if [[ -z "$exec_line" && -d "$dropin_dir" ]]; then
+    exec_line="$(grep -h '^ExecStart=' "$dropin_dir"/*.conf 2>/dev/null | tail -n 1 || true)"
+  fi
+  printf '%s\n' "$exec_line" | awk '{
+    for (i = 1; i <= NF; i++) {
+      if ($i == "--data" && i + 1 <= NF) { print $(i + 1); exit }
+      if (index($i, "--data=") == 1) { print substr($i, 8); exit }
+    }
+  }'
+}
+
+perform_uninstall() {
+  local data_dir="$1"
+  local purge="$2"
+  local bin_dest="${3:-/usr/local/bin/kerosene}"
+  local unit_dest="${4:-/etc/systemd/system/kerosene.service}"
+  local dropin_dir="${5:-/etc/systemd/system/kerosene.service.d}"
+
+  if [[ "$purge" -eq 1 ]]; then
+    if ! is_safe_purge_dir "$data_dir"; then
+      echo "error: refusing to purge unsafe data directory path: '$data_dir'" >&2
+      return 1
+    fi
+    echo "WARNING: --purge will permanently delete all vault data in:"
+    echo "  $data_dir"
+    echo "and remove the 'kerosene' system user and group."
+    printf "Type '%s' to confirm permanent deletion: " "$data_dir"
+    local confirm=""
+    IFS= read -r confirm || confirm=""
+    if [[ "$confirm" != "$data_dir" ]]; then
+      echo "aborted: confirmation did not match '$data_dir'; nothing was removed." >&2
+      return 1
+    fi
+  fi
+
+  echo "== Stopping and disabling kerosene.service"
+  systemctl stop kerosene.service 2>/dev/null || true
+  systemctl disable kerosene.service 2>/dev/null || true
+
+  echo "== Removing binary, unit, and systemd override"
+  rm -f -- "$bin_dest" "$unit_dest"
+  rm -rf -- "$dropin_dir"
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl reset-failed kerosene.service 2>/dev/null || true
+
+  if [[ "$purge" -eq 1 ]]; then
+    echo "== Purging vault data directory and kerosene user/group"
+    rm -rf -- "$data_dir"
+    if id -u kerosene >/dev/null 2>&1; then
+      userdel kerosene
+    fi
+    if getent group kerosene >/dev/null 2>&1; then
+      groupdel kerosene
+    fi
+    echo "Kerosene uninstalled and purged (removed $data_dir and user/group 'kerosene')."
+  else
+    echo "Kerosene uninstalled."
+    echo "  Kept vault data in: $data_dir"
+    echo "  Kept system user/group: kerosene"
+    echo "  To remove them as well, re-run with: sudo $0 --uninstall --purge --data $data_dir"
+  fi
+}
+
 DROPIN_DIR="/etc/systemd/system/kerosene.service.d"
 DROPIN="$DROPIN_DIR/10-install.conf"
 HAS_DROPIN=0
 if compgen -G "$DROPIN_DIR/*.conf" >/dev/null 2>&1; then
   HAS_DROPIN=1
+fi
+
+if [[ "$UNINSTALL" -eq 1 ]]; then
+  if [[ "$DATA_DIR_EXPLICIT" -eq 0 ]]; then
+    DETECTED_DATA="$(detect_installed_data_dir "$DROPIN_DIR" || true)"
+    if [[ -n "$DETECTED_DATA" ]]; then
+      DATA_DIR="$DETECTED_DATA"
+    fi
+  fi
+  perform_uninstall "$DATA_DIR" "$PURGE" "/usr/local/bin/kerosene" "/etc/systemd/system/kerosene.service" "$DROPIN_DIR"
+  exit 0
 fi
 
 # Resolve listen addresses before modifying the system on a fresh install.
