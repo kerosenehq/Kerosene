@@ -44,6 +44,8 @@ pub struct ServeOptions {
     pub backup_keep: usize,
     /// Total byte quota for locked background `drop/blobs/` + `drop/staging/` (default 10 GiB).
     pub drop_quota: u64,
+    /// When `Some`, start in browser setup mode with this one-time 128-bit code.
+    pub setup_code: Option<zeroize::Zeroizing<[u8; 16]>>,
 }
 
 // 'wasm-unsafe-eval' lets the key worker compile its WebAssembly; it allows
@@ -56,6 +58,8 @@ const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; wor
 pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/status", get(api::status))
+        .route("/setup/check", post(api::setup_check))
+        .route("/setup", post(api::setup))
         .route("/unlock/proof", post(api::unlock_proof))
         .route("/unlock/device/challenge", post(api::unlock_device_challenge))
         .route("/unlock/device", post(api::unlock_device))
@@ -265,17 +269,22 @@ pub async fn run(opts: ServeOptions) -> Result<(), Box<dyn std::error::Error + S
             allowed.insert(addr.ip().to_string());
         }
     }
-    let state = AppState::new(Config {
-        data_dir: opts.data_dir.clone(),
-        allowed_hosts: allowed,
-        idle_lock: opts.idle_lock,
-        listen: opts.listen.clone(),
-        backup_dir: opts.backup_dir.clone(),
-        backup_every: opts.backup_every,
-        backup_keep: opts.backup_keep.max(1),
-        drop_quota: opts.drop_quota,
-    });
-    state.record_server_started();
+    let state = AppState::new_with_setup(
+        Config {
+            data_dir: opts.data_dir.clone(),
+            allowed_hosts: allowed,
+            idle_lock: opts.idle_lock,
+            listen: opts.listen.clone(),
+            backup_dir: opts.backup_dir.clone(),
+            backup_every: opts.backup_every,
+            backup_keep: opts.backup_keep.max(1),
+            drop_quota: opts.drop_quota,
+        },
+        opts.setup_code,
+    );
+    if !state.in_setup_mode() {
+        state.record_server_started();
+    }
     let app = router(state.clone());
     let acceptor = TlsAcceptor::from(tls_config);
 

@@ -28,7 +28,8 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::b64;
-use crate::state::{AppState, LiveUpload, UnlockError, Unlocked};
+use crate::setup::{SetupCodeError, parse_setup_body};
+use crate::state::{AppState, LiveUpload, SetupSubmitError, UnlockError, Unlocked};
 
 pub const COOKIE: &str = "kerosene_session";
 
@@ -249,8 +250,10 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Json<V
             "rp_id": hf.rp_id,
         })
     });
+    let setup = state.in_setup_mode();
     let backup_configured = state.config().backup_dir.is_some();
     Json(json!({
+        "setup": setup,
         "unlocked": unlocked,
         "session": session && unlocked,
         "version": env!("CARGO_PKG_VERSION"),
@@ -259,6 +262,88 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Json<V
         "hw_factor": hw_factor,
         "backup_configured": backup_configured,
     }))
+}
+
+/// `POST /api/setup/check`: verifies the 16-byte one-time setup code
+/// (`Content-Type: application/octet-stream`, exact 16-byte body) before the
+/// browser runs Argon2id. Shares the global 2-second slowdown after 5 wrong
+/// attempts and returns 404 once a vault exists.
+pub async fn setup_check(State(state): State<AppState>, body: Bytes) -> Response<Body> {
+    if !state.in_setup_mode() {
+        return ApiError(StatusCode::NOT_FOUND, "no such endpoint").into_response();
+    }
+    if body.len() != 16 {
+        return bad("setup code must be 16 bytes").into_response();
+    }
+    let mut candidate = zeroize::Zeroizing::new([0u8; 16]);
+    candidate.copy_from_slice(&body);
+    match state.check_setup_code(&candidate).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(SetupCodeError::NotInSetupMode) => {
+            ApiError(StatusCode::NOT_FOUND, "no such endpoint").into_response()
+        }
+        Err(SetupCodeError::TooSoon(secs)) => {
+            let mut resp = ApiError(StatusCode::TOO_MANY_REQUESTS, "too many attempts, wait").into_response();
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+            resp
+        }
+        Err(SetupCodeError::WrongCode) => {
+            ApiError(StatusCode::UNAUTHORIZED, "wrong setup code").into_response()
+        }
+    }
+}
+
+/// `POST /api/setup`: atomically initializes a new vault from the browser.
+///
+/// Binary request body (`Content-Type: application/octet-stream`, max 64 KiB,
+/// no trailing bytes):
+/// ```text
+/// code (16 bytes)
+/// || server_key (32 bytes)
+/// || header_len (u32 big-endian) || header (header_len bytes)
+/// || write_len  (u32 big-endian) || write  (write_len bytes, UTF-8 JSON matching /api/write)
+/// ```
+///
+/// Checks the 16-byte setup code in constant time (with a global 2-second
+/// slowdown after 5 failures), validates the header's Argon2id floor and
+/// standard slots, creates the vault and applies the initial root-folder write
+/// atomically under the setup lock (rolling back all vault artifacts on any
+/// error), deletes `setup-code`, and leaves the server locked. Returns 404
+/// once a vault exists.
+pub async fn setup(State(state): State<AppState>, body: Bytes) -> Response<Body> {
+    if !state.in_setup_mode() {
+        return ApiError(StatusCode::NOT_FOUND, "no such endpoint").into_response();
+    }
+    let parsed = match parse_setup_body(&body) {
+        Ok(p) => p,
+        Err(why) => return bad(why).into_response(),
+    };
+    match state
+        .complete_setup(
+            &parsed.code,
+            parsed.server_key,
+            parsed.header_bytes,
+            parsed.write_bytes,
+        )
+        .await
+    {
+        Ok(params) => Json(json!({ "ok": true, "params": params })).into_response(),
+        Err(SetupSubmitError::NotInSetupMode) => {
+            ApiError(StatusCode::NOT_FOUND, "no such endpoint").into_response()
+        }
+        Err(SetupSubmitError::TooSoon(secs)) => {
+            let mut resp = ApiError(StatusCode::TOO_MANY_REQUESTS, "too many attempts, wait").into_response();
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(secs));
+            resp
+        }
+        Err(SetupSubmitError::WrongCode) => {
+            ApiError(StatusCode::UNAUTHORIZED, "wrong setup code").into_response()
+        }
+        Err(SetupSubmitError::BadRequest(why)) => bad(why).into_response(),
+        Err(SetupSubmitError::Store(e)) => ApiError::from(e).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1298,6 +1383,11 @@ pub struct WriteJson {
 
 fn wrapped(s: &str) -> ApiResult<WrappedFileKey> {
     WrappedFileKey::from_bytes(&unb64(s)?).map_err(|_| bad("bad wrapped key"))
+}
+
+pub(crate) fn parse_write_bytes(bytes: &[u8]) -> Result<Write, &'static str> {
+    let w: WriteJson = serde_json::from_slice(bytes).map_err(|_| "malformed initial write")?;
+    parse_write(w).map_err(|e| e.1)
 }
 
 fn parse_write(w: WriteJson) -> ApiResult<Write> {

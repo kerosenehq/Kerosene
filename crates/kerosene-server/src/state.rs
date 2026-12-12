@@ -25,6 +25,9 @@ use kerosene_vault::{DropBlobStore, DropBlobWriter, DropStore};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::b64;
+use crate::setup::{SetupCodeError, SetupState, remove_code_file, validate_setup_header};
+
 /// Server settings.
 pub struct Config {
     /// The vault directory.
@@ -227,12 +230,23 @@ pub enum UnlockError {
     Other(String),
 }
 
+/// Why `POST /api/setup` failed.
+pub enum SetupSubmitError {
+    NotInSetupMode,
+    TooSoon(u64),
+    WrongCode,
+    BadRequest(&'static str),
+    Store(kerosene_vault::Error),
+}
+
 /// Shared server state.
 #[derive(Clone)]
 pub struct AppState(Arc<Inner>);
 
 struct Inner {
     config: Config,
+    in_setup: AtomicBool,
+    setup: tokio::sync::Mutex<SetupState>,
     unlocked: RwLock<Option<Arc<Unlocked>>>,
     sessions: Mutex<HashMap<[u8; 32], Session>>,
     challenges: Mutex<HashMap<[u8; 32], PendingChallenge>>,
@@ -262,10 +276,23 @@ fn token_hash(token: &str) -> [u8; 32] {
 }
 
 impl AppState {
-    /// A locked server.
+    /// A locked server (normal mode, vault already exists).
     pub fn new(config: Config) -> Self {
+        Self::new_with_setup(config, None)
+    }
+
+    /// A server in setup mode when `setup_code` is `Some`, or a normal locked
+    /// server when `None`.
+    pub fn new_with_setup(config: Config, setup_code: Option<Zeroizing<[u8; 16]>>) -> Self {
+        let in_setup = setup_code.is_some();
+        let setup_state = match setup_code {
+            Some(code) => SetupState::active(code),
+            None => SetupState::Done,
+        };
         AppState(Arc::new(Inner {
             config,
+            in_setup: AtomicBool::new(in_setup),
+            setup: tokio::sync::Mutex::new(setup_state),
             unlocked: RwLock::new(None),
             sessions: Mutex::new(HashMap::new()),
             challenges: Mutex::new(HashMap::new()),
@@ -285,6 +312,97 @@ impl AppState {
             backup_lock: Arc::new(tokio::sync::Mutex::new(())),
             backup_runtime: Mutex::new(BackupRuntime::default()),
         }))
+    }
+
+    /// True while the server is in browser setup mode (no vault exists yet).
+    pub fn in_setup_mode(&self) -> bool {
+        self.0.in_setup.load(Ordering::Acquire)
+    }
+
+    /// Checks a setup code without consuming it, enforcing constant-time
+    /// comparison and the 2-second slowdown after 5 failures.
+    pub async fn check_setup_code(&self, candidate: &[u8; 16]) -> Result<(), SetupCodeError> {
+        let mut st = self.0.setup.lock().await;
+        st.verify_code(candidate, Instant::now())
+    }
+
+    /// Atomically verifies the setup code, creates the vault (`Store::create_in_setup_dir`),
+    /// applies the initial write (`Files` + `Photos` roots and state counter 1),
+    /// deletes `setup-code`, and leaves setup mode in the locked state.
+    ///
+    /// If any step fails, removes all newly created vault artifacts so the
+    /// directory stays cleanly in setup mode.
+    pub async fn complete_setup(
+        &self,
+        candidate: &[u8; 16],
+        server_key: SecretBuf,
+        header_bytes: Vec<u8>,
+        write_bytes: Vec<u8>,
+    ) -> Result<String, SetupSubmitError> {
+        let mut st = self.0.setup.lock().await;
+        match st.verify_code(candidate, Instant::now()) {
+            Ok(()) => {}
+            Err(SetupCodeError::NotInSetupMode) => return Err(SetupSubmitError::NotInSetupMode),
+            Err(SetupCodeError::TooSoon(s)) => return Err(SetupSubmitError::TooSoon(s)),
+            Err(SetupCodeError::WrongCode) => return Err(SetupSubmitError::WrongCode),
+        }
+        let header = kerosene_crypto::VaultHeader::parse(&header_bytes)
+            .map_err(|_| SetupSubmitError::BadRequest("malformed vault header"))?;
+        validate_setup_header(&header).map_err(SetupSubmitError::BadRequest)?;
+        let first_write =
+            crate::api::parse_write_bytes(&write_bytes).map_err(SetupSubmitError::BadRequest)?;
+        if first_write.base_seq != 0
+            || !first_write.deletes.is_empty()
+            || first_write.upserts.len() != 2
+            || first_write.state.is_empty()
+            || first_write
+                .upserts
+                .iter()
+                .any(|u| u.blob.is_some() || !u.derivatives.is_empty() || u.needs_media)
+        {
+            return Err(SetupSubmitError::BadRequest(
+                "initial write must create only the two root folders at base_seq 0",
+            ));
+        }
+
+        let params_b64 = header
+            .public_params()
+            .map(|p| b64::encode(&p.to_bytes()))
+            .ok_or(SetupSubmitError::BadRequest("header missing password slot"))?;
+        let dir = self.0.config.data_dir.clone();
+        let res = tokio::task::spawn_blocking(move || -> kerosene_vault::Result<()> {
+            if dir.join("vault.header").exists() {
+                return Err(kerosene_vault::Error::NotEmpty);
+            }
+            let store = match Store::create_in_setup_dir(&dir, &header, server_key.as_slice()) {
+                Ok(s) => s,
+                Err(kerosene_vault::Error::NotEmpty) => return Err(kerosene_vault::Error::NotEmpty),
+                Err(e) => {
+                    Store::rollback_setup_artifacts(&dir);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = store.apply(&first_write) {
+                drop(store);
+                Store::rollback_setup_artifacts(&dir);
+                return Err(e);
+            }
+            // Leave the server locked; the browser now unlocks via the normal two-step flow.
+            drop(store);
+            remove_code_file(&dir);
+            Ok(())
+        })
+        .await
+        .map_err(|_| SetupSubmitError::Store(kerosene_vault::Error::Corrupt("setup task panicked")))?;
+
+        match res {
+            Ok(()) => {
+                st.mark_done();
+                self.0.in_setup.store(false, Ordering::Release);
+                Ok(params_b64)
+            }
+            Err(e) => Err(SetupSubmitError::Store(e)),
+        }
     }
 
     /// Last backup timestamp (Unix ms), last error summary, and last attempt instant.

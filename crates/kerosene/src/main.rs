@@ -1670,6 +1670,7 @@ fn serve(
         backup_every: every,
         backup_keep: backup_keep.max(1),
         drop_quota: drop_quota_bytes,
+        setup_code: None,
     }))?;
     Ok(ExitCode::SUCCESS)
 }

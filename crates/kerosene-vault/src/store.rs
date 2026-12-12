@@ -115,6 +115,57 @@ impl Store {
         if !is_empty_or_missing(dir)? {
             return Err(Error::NotEmpty);
         }
+        Self::create_unchecked(dir, header, server_key)
+    }
+
+    /// Creates an empty E2EE vault in a setup-mode data directory that may
+    /// already hold `tls/`, `setup-code`, and `kerosene.pid` (and nothing else).
+    /// Refuses if any vault file or unknown entry is already present.
+    pub fn create_in_setup_dir(dir: &Path, header: &VaultHeader, server_key: &[u8]) -> Result<Store> {
+        const ALLOWED: &[&str] = &["tls", "setup-code", "kerosene.pid"];
+        match fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.ctx("read vault directory")?;
+                    let name = entry.file_name();
+                    let ok = name.to_str().is_some_and(|s| ALLOWED.contains(&s));
+                    if !ok {
+                        return Err(Error::NotEmpty);
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Error::Io {
+                    context: "read vault directory",
+                    source: e,
+                });
+            }
+        }
+        Self::create_unchecked(dir, header, server_key)
+    }
+
+    /// Removes the vault artifacts created by [`Store::create_in_setup_dir`]
+    /// if the atomic initial write fails, leaving `tls/`, `setup-code`, and
+    /// `kerosene.pid` untouched so the server stays cleanly in setup mode.
+    pub fn rollback_setup_artifacts(dir: &Path) {
+        for name in [
+            HEADER,
+            "vault.header.tmp",
+            INDEX,
+            "index.db-wal",
+            "index.db-shm",
+            "vault.lock",
+        ] {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        for sub in ["blobs", "staging"] {
+            let _ = fs::remove_dir_all(dir.join(sub));
+        }
+        let _ = fsync_dir(dir);
+    }
+
+    fn create_unchecked(dir: &Path, header: &VaultHeader, server_key: &[u8]) -> Result<Store> {
         mkdir_private(dir)?;
         if let Some(parent) = dir.canonicalize().ctx("resolve vault directory")?.parent() {
             fsync_dir(parent)?;

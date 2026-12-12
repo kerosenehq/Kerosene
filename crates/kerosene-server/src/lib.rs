@@ -16,6 +16,7 @@ pub mod net;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
 mod server;
+pub mod setup;
 #[cfg(target_os = "linux")]
 mod sleep;
 pub mod state;
