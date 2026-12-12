@@ -11,6 +11,7 @@ kerosene-crypto = { path = "../kerosene-crypto" }
 kerosene-fuse = { path = "../kerosene-fuse" }
 kerosene-vault = { path = "../kerosene-vault" }
 kerosene-client = { path = "../kerosene-client" }
+kerosene-release = { path = "../kerosene-release" }
 # Only the worker's client and protocol: the decoders run in the separate
 # kerosene-media-worker binary, so this one links no libheif, LibRaw or FFmpeg.
 kerosene-media = { path = "../kerosene-media" }

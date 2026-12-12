@@ -6,6 +6,7 @@ mod memlock;
 mod mount;
 mod remote;
 mod secrets;
+mod verify_release;
 mod versions;
 
 use std::path::{Path, PathBuf};
@@ -159,6 +160,18 @@ enum Command {
         /// Print the paths of damaged files (only to a terminal).
         #[arg(long)]
         show_names: bool,
+    },
+    /// Verify a downloaded release's SHA256SUMS.sig (Ed25519, ML-DSA-65 and
+    /// ML-DSA-87) against this binary's compiled-in release keys, then check
+    /// the downloaded file(s) before unpacking.
+    VerifyRelease {
+        /// Path to the release's SHA256SUMS file.
+        sums: PathBuf,
+        /// Path to the detached SHA256SUMS.sig signature file.
+        sig: PathBuf,
+        /// Specific downloaded file(s) to check. When omitted, checks every
+        /// file listed in SHA256SUMS that is present beside it.
+        files: Vec<PathBuf>,
     },
     /// Take a signed generational backup (offline or against a running server
     /// with --url), or verify one (`kerosene backup verify DEST [--deep]`).
@@ -483,6 +496,7 @@ fn main() -> ExitCode {
         cli.command,
         Command::Panic { local: true, .. }
             | Command::Tls { .. }
+            | Command::VerifyRelease { .. }
             | Command::Device {
                 action: DeviceAction::Show { .. } | DeviceAction::Anchor { token: Some(_), .. }
             }
@@ -676,6 +690,10 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             workers,
             show_names,
         } => verify(cli, *quick, *workers, *show_names),
+        Command::VerifyRelease { sums, sig, files } => {
+            verify_release::run(sums, sig, files)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Backup {
             action:
                 Some(BackupAction::Verify {
