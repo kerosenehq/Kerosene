@@ -115,7 +115,7 @@ impl Store {
         if !is_empty_or_missing(dir)? {
             return Err(Error::NotEmpty);
         }
-        Self::create_unchecked(dir, header, server_key)
+        Self::create_unchecked(dir, header, server_key, true)
     }
 
     /// Creates an empty E2EE vault in a setup-mode data directory that may
@@ -142,7 +142,9 @@ impl Store {
                 });
             }
         }
-        Self::create_unchecked(dir, header, server_key)
+        // In setup mode `dir` already exists and the server is already inside
+        // its Landlock sandbox, which forbids touching `dir`'s parent.
+        Self::create_unchecked(dir, header, server_key, false)
     }
 
     /// Removes the vault artifacts created by [`Store::create_in_setup_dir`]
@@ -165,10 +167,17 @@ impl Store {
         let _ = fsync_dir(dir);
     }
 
-    fn create_unchecked(dir: &Path, header: &VaultHeader, server_key: &[u8]) -> Result<Store> {
-        mkdir_private(dir)?;
-        if let Some(parent) = dir.canonicalize().ctx("resolve vault directory")?.parent() {
-            fsync_dir(parent)?;
+    fn create_unchecked(
+        dir: &Path,
+        header: &VaultHeader,
+        server_key: &[u8],
+        create_root: bool,
+    ) -> Result<Store> {
+        if create_root {
+            mkdir_private(dir)?;
+            if let Some(parent) = dir.canonicalize().ctx("resolve vault directory")?.parent() {
+                fsync_dir(parent)?;
+            }
         }
         let lock = take_lock(dir)?;
         let store = BlobStore::new(dir);

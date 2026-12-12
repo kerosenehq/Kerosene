@@ -70,6 +70,9 @@ const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, i
 const page = await ctx.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
+page.on('console', (m) => {
+  if (m.type() === 'error') console.error('[browser console.error]', m.text());
+});
 
 try {
   step('start kerosene serve on an empty data directory (setup mode)');
@@ -148,7 +151,19 @@ try {
   }
   await page.click('[data-testid="setup-create-submit"]');
 
-  await page.locator('[data-word-index="24"]').waitFor({ timeout: 120_000 });
+  await Promise.race([
+    page.locator('[data-word-index="24"]').waitFor({ timeout: 120_000 }),
+    page.locator('.error').waitFor({ timeout: 120_000 }).then(async () => {
+      const txt = await page.locator('.error').allInnerTexts();
+      throw new Error(`browser setup showed error: ${txt.join(' | ')}`);
+    }),
+  ]).catch(async (e) => {
+    const errs = await page.locator('.error').allInnerTexts().catch(() => []);
+    const statusTxt = await page.locator('[role="status"]').allInnerTexts().catch(() => []);
+    const btnDisabled = await page.locator('[data-testid="setup-create-submit"]').isDisabled().catch(() => null);
+    console.error('setup failed; .error =', errs, 'status =', statusTxt, 'btnDisabled =', btnDisabled, 'pageerrors =', errors);
+    throw e;
+  });
   await page.screenshot({ path: `${out}/04-browser-setup-recovery.png` });
 
   const words = [];
