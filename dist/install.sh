@@ -410,6 +410,23 @@ is_safe_purge_dir() {
   return 0
 }
 
+is_kerosene_or_empty_dir() {
+  local dir="$1"
+  if [[ ! -e "$dir" ]]; then
+    return 0
+  fi
+  if [[ ! -d "$dir" ]]; then
+    return 1
+  fi
+  if [[ -f "$dir/vault.header" ]]; then
+    return 0
+  fi
+  if [[ -z "$(ls -A -- "$dir" 2>/dev/null)" ]]; then
+    return 0
+  fi
+  return 1
+}
+
 detect_installed_data_dir() {
   local dropin_dir="$1"
   local exec_line=""
@@ -439,9 +456,14 @@ perform_uninstall() {
       echo "error: refusing to purge unsafe data directory path: '$data_dir'" >&2
       return 1
     fi
+    if ! is_kerosene_or_empty_dir "$data_dir"; then
+      echo "error: refusing to purge '$data_dir': directory is not empty and has no vault.header" >&2
+      return 1
+    fi
     echo "WARNING: --purge will permanently delete all vault data in:"
     echo "  $data_dir"
     echo "and remove the 'kerosene' system user and group."
+    echo "A purged vault can only be brought back from a backup; run \`kerosene backup DIR\` first if you want to keep your files."
     printf "Type '%s' to confirm permanent deletion: " "$data_dir"
     local confirm=""
     IFS= read -r confirm || confirm=""

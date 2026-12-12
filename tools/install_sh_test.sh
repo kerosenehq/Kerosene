@@ -277,7 +277,20 @@ fi
 [[ -f "$FAKE_B/data/vault.header" ]]
 [[ ! -s "$UNINSTALL_MOCK/state/calls.log" ]]
 
-# 8c. --uninstall --purge with exact path confirmation: removes everything including data and user/group.
+# 8c. --uninstall --purge on a non-empty directory without vault.header: refused before prompt.
+FAKE_NONVAULT="$UNINSTALL_MOCK/case_nonvault"
+setup_fake_install "$FAKE_NONVAULT"
+rm -f "$FAKE_NONVAULT/data/vault.header"
+printf 'important' > "$FAKE_NONVAULT/data/other-file.txt"
+if PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall "$FAKE_NONVAULT/data" 1 "$FAKE_NONVAULT/kerosene" "$FAKE_NONVAULT/kerosene.service" "$FAKE_NONVAULT/dropin" <<< "$FAKE_NONVAULT/data" >/dev/null 2>"$UNINSTALL_MOCK/nonvault.err"; then
+  echo "FAIL: expected purge of non-empty dir without vault.header to be refused" >&2; exit 1
+fi
+grep -q "no vault.header" "$UNINSTALL_MOCK/nonvault.err"
+[[ -f "$FAKE_NONVAULT/data/other-file.txt" ]]
+[[ -f "$FAKE_NONVAULT/kerosene" ]]
+[[ ! -s "$UNINSTALL_MOCK/state/calls.log" ]]
+
+# 8d. --uninstall --purge with vault.header and exact path confirmation: removes everything including data and user/group.
 FAKE_C="$UNINSTALL_MOCK/case_c"
 setup_fake_install "$FAKE_C"
 PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall "$FAKE_C/data" 1 "$FAKE_C/kerosene" "$FAKE_C/kerosene.service" "$FAKE_C/dropin" <<< "$FAKE_C/data" >/dev/null
@@ -287,5 +300,12 @@ PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall "$FAKE_C/data" 1 "$FAKE_C/ker
 [[ ! -e "$FAKE_C/data" ]]
 grep -q '^userdel kerosene$' "$UNINSTALL_MOCK/state/calls.log"
 grep -q '^groupdel kerosene$' "$UNINSTALL_MOCK/state/calls.log"
+
+# 8e. --uninstall --purge on an empty data directory with exact path confirmation: allowed.
+FAKE_EMPTY="$UNINSTALL_MOCK/case_empty"
+setup_fake_install "$FAKE_EMPTY"
+rm -f "$FAKE_EMPTY/data/vault.header"
+PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall "$FAKE_EMPTY/data" 1 "$FAKE_EMPTY/kerosene" "$FAKE_EMPTY/kerosene.service" "$FAKE_EMPTY/dropin" <<< "$FAKE_EMPTY/data" >/dev/null
+[[ ! -e "$FAKE_EMPTY/data" ]]
 
 echo "install_sh_test: all checks passed"

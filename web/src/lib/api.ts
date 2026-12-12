@@ -177,7 +177,7 @@ let roots: { files: Id; photos: Id } | null = null;
 export const api = {
   devices: () => server<DeviceSetup>('GET', '/api/devices'),
   status: () => server<Status>('GET', '/api/status'),
-  /** Signed web app version from `/kerosene-manifest.json`, or null if unsigned. */
+  /** Web app version from `/kerosene-manifest.json` (signature is verified by Kerosene Verify, not the page), or null if unsigned. */
   manifestVersion: async (): Promise<string | null> => {
     try {
       const resp = await fetch('/kerosene-manifest.json', {
