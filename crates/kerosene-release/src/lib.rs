@@ -1,17 +1,23 @@
-//! The web app's release manifest (FORMAT.md 12): the SHA-256 of every
-//! file the server serves as the app, signed twice, with Ed25519 and with
-//! ML-DSA-65 (manifest v1) or ML-DSA-87 (manifest v2), both through AWS-LC.
-//! A verifier accepts it only if both signatures hold, so forging it takes
-//! breaking both.
+//! The web app's release manifest and release checksums (FORMAT.md 12):
+//!
+//! - **Web app manifest**: the SHA-256 of every file the server serves as the
+//!   app, signed twice, with Ed25519 and with ML-DSA-65 (manifest v1) or
+//!   ML-DSA-87 (manifest v2), both through AWS-LC.
+//! - **Release checksums** (FORMAT.md 12.1): a detached `SHA256SUMS.sig`
+//!   envelope signed with all three keys (Ed25519, ML-DSA-65, ML-DSA-87).
 //!
 //! ```text
-//! v1:
+//! manifest v1:
 //!   signed message = "kerosene web app manifest v1" || 0x00 || body
 //!   envelope       = {"body":"<base64 body>","ed25519":"<base64>","kerosene_manifest":1,"ml_dsa_65":"<base64>"}
 //!
-//! v2:
+//! manifest v2:
 //!   signed message = "kerosene web app manifest v2" || 0x00 || body
 //!   envelope       = {"body":"<base64 body>","ed25519":"<base64>","kerosene_manifest":2,"ml_dsa_87":"<base64>"}
+//!
+//! release checksums v1:
+//!   signed message = "kerosene release checksums v1" || 0x00 || sha256sums_bytes
+//!   envelope       = {"ed25519":"<base64>","kerosene_checksums":1,"ml_dsa_65":"<base64>","ml_dsa_87":"<base64>"}
 //! ```
 
 #![warn(missing_docs)]
@@ -34,10 +40,14 @@ use zeroize::Zeroizing;
 pub const CONTEXT: &[u8] = b"kerosene web app manifest v1\0";
 /// Domain separation prefix for manifest v2 (Ed25519 + ML-DSA-87).
 pub const CONTEXT_V2: &[u8] = b"kerosene web app manifest v2\0";
+/// Domain separation prefix for detached release checksums (FORMAT.md 12.1).
+pub const CHECKSUMS_CONTEXT: &[u8] = b"kerosene release checksums v1\0";
 /// The manifest's path in the served app.
 pub const MANIFEST_PATH: &str = "kerosene-manifest.json";
 /// Ed25519 public key length.
 pub const ED25519_PUBLIC_LEN: usize = 32;
+/// Ed25519 signature length.
+pub const ED25519_SIG_LEN: usize = 64;
 /// ML-DSA-65 public key length.
 pub const ML_DSA_65_PUBLIC_LEN: usize = 1952;
 /// ML-DSA-65 signature length.
@@ -46,6 +56,19 @@ pub const ML_DSA_65_SIG_LEN: usize = 3309;
 pub const ML_DSA_87_PUBLIC_LEN: usize = 2592;
 /// ML-DSA-87 signature length.
 pub const ML_DSA_87_SIG_LEN: usize = 4627;
+
+// Fixed ASN.1 DER SubjectPublicKeyInfo headers for raw public keys.
+const ED25519_SPKI_PREFIX: &[u8] = &[
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+const ML_DSA_65_SPKI_PREFIX: &[u8] = &[
+    0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+    0x03, 0x82, 0x07, 0xa1, 0x00,
+];
+const ML_DSA_87_SPKI_PREFIX: &[u8] = &[
+    0x30, 0x82, 0x0a, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13,
+    0x03, 0x82, 0x0a, 0x21, 0x00,
+];
 
 /// Any failure, as text.
 pub type Error = String;
@@ -201,6 +224,45 @@ impl SigningKeys {
         })
         .to_string())
     }
+
+    /// Signs a `SHA256SUMS` file with all three release keys (Ed25519,
+    /// ML-DSA-65, ML-DSA-87): the detached `SHA256SUMS.sig` envelope
+    /// (FORMAT.md 12.1).
+    pub fn sign_checksums(&self, sums: &[u8]) -> Result<String> {
+        let ml87 = self
+            .ml87
+            .as_ref()
+            .ok_or("this key file has no ML-DSA-87 key (run add-mldsa87 first)")?;
+        let msg = message(CHECKSUMS_CONTEXT, sums);
+        let ed = self.ed.sign(&msg);
+        let mut ml65 = vec![0u8; ML_DSA_65_SIG_LEN];
+        let n65 = self.ml65.sign(&msg, &mut ml65).map_err(e("ML-DSA-65 sign"))?;
+        ml65.truncate(n65);
+        let mut ml87_sig = vec![0u8; ML_DSA_87_SIG_LEN];
+        let n87 = ml87.sign(&msg, &mut ml87_sig).map_err(e("ML-DSA-87 sign"))?;
+        ml87_sig.truncate(n87);
+        let mut text = serde_json::to_string_pretty(&json!({
+            "kerosene_checksums": 1,
+            "ed25519": B64.encode(ed.as_ref()),
+            "ml_dsa_65": B64.encode(&ml65),
+            "ml_dsa_87": B64.encode(&ml87_sig),
+        }))
+        .map_err(e("encode checksums signature"))?;
+        text.push('\n');
+        Ok(text)
+    }
+}
+
+fn spki_pem(prefix: &[u8], raw_key: &[u8]) -> String {
+    let der = [prefix, raw_key].concat();
+    let b64 = B64.encode(der);
+    let mut out = String::from("-----BEGIN PUBLIC KEY-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
+        out.push('\n');
+    }
+    out.push_str("-----END PUBLIC KEY-----\n");
+    out
 }
 
 /// The public keys from their JSON (`{"ed25519": ..., "ml_dsa_65"?: ..., "ml_dsa_87"?: ...}`).
@@ -282,6 +344,75 @@ impl PublicKeys {
             }
             _ => Err(format!("unsupported manifest version {version}")),
         }
+    }
+
+    /// Checks a detached `SHA256SUMS.sig` envelope against `sums`
+    /// (FORMAT.md 12.1): Ed25519, ML-DSA-65, and ML-DSA-87 must all hold.
+    pub fn verify_checksums(&self, sums: &[u8], envelope: &[u8]) -> Result<()> {
+        let v: Value = serde_json::from_slice(envelope).map_err(e("checksums signature"))?;
+        let version = v["kerosene_checksums"]
+            .as_u64()
+            .ok_or("checksums signature: missing kerosene_checksums version")?;
+        if version != 1 {
+            return Err(format!("unsupported checksums signature version {version}"));
+        }
+        let ml65 = self
+            .ml65
+            .as_ref()
+            .ok_or("checksums signature refused: no ML-DSA-65 public key configured")?;
+        let ml87 = self
+            .ml87
+            .as_ref()
+            .ok_or("checksums signature refused: no ML-DSA-87 public key configured")?;
+        let sig_field = |k: &str, expected_len: usize| -> Result<Vec<u8>> {
+            let sig = B64
+                .decode(
+                    v[k].as_str()
+                        .ok_or(format!("checksums signature: no {k} signature"))?,
+                )
+                .map_err(e("checksums signature"))?;
+            if sig.len() != expected_len {
+                return Err(format!("checksums signature: {k} has the wrong length"));
+            }
+            Ok(sig)
+        };
+        let ed_sig = sig_field("ed25519", ED25519_SIG_LEN)?;
+        let ml65_sig = sig_field("ml_dsa_65", ML_DSA_65_SIG_LEN)?;
+        let ml87_sig = sig_field("ml_dsa_87", ML_DSA_87_SIG_LEN)?;
+        let msg = message(CHECKSUMS_CONTEXT, sums);
+        UnparsedPublicKey::new(&ED25519, &self.ed)
+            .verify(&msg, &ed_sig)
+            .map_err(|_| "the Ed25519 signature does not verify".to_owned())?;
+        UnparsedPublicKey::new(&ML_DSA_65, ml65)
+            .verify(&msg, &ml65_sig)
+            .map_err(|_| "the ML-DSA-65 signature does not verify".to_owned())?;
+        UnparsedPublicKey::new(&ML_DSA_87, ml87)
+            .verify(&msg, &ml87_sig)
+            .map_err(|_| "the ML-DSA-87 signature does not verify".to_owned())?;
+        Ok(())
+    }
+
+    /// SubjectPublicKeyInfo PEM for the Ed25519 public key.
+    pub fn ed25519_spki_pem(&self) -> String {
+        spki_pem(ED25519_SPKI_PREFIX, &self.ed)
+    }
+
+    /// SubjectPublicKeyInfo PEM for the ML-DSA-65 public key, if present.
+    pub fn ml_dsa_65_spki_pem(&self) -> Result<String> {
+        let k = self
+            .ml65
+            .as_ref()
+            .ok_or("public keys: no ml_dsa_65 key configured")?;
+        Ok(spki_pem(ML_DSA_65_SPKI_PREFIX, k))
+    }
+
+    /// SubjectPublicKeyInfo PEM for the ML-DSA-87 public key, if present.
+    pub fn ml_dsa_87_spki_pem(&self) -> Result<String> {
+        let k = self
+            .ml87
+            .as_ref()
+            .ok_or("public keys: no ml_dsa_87 key configured")?;
+        Ok(spki_pem(ML_DSA_87_SPKI_PREFIX, k))
     }
 }
 
@@ -376,5 +507,148 @@ mod tests {
             "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn checksums_sign_verify_and_refusals() {
+        let (keys, seed) = SigningKeys::generate().unwrap();
+        let public = PublicKeys::from_json(&keys.public_json()).unwrap();
+        let sums = b"0000000000000000000000000000000000000000000000000000000000000000  test.tar.gz\n";
+
+        let env = keys.sign_checksums(sums).unwrap();
+        public.verify_checksums(sums, env.as_bytes()).unwrap();
+
+        // Any tampered byte in SHA256SUMS fails.
+        let mut bad_sums = sums.to_vec();
+        bad_sums[0] ^= 1;
+        assert!(public.verify_checksums(&bad_sums, env.as_bytes()).is_err());
+
+        // Missing or wrong-version or tampered signature fields all fail.
+        let v: Value = serde_json::from_str(&env).unwrap();
+        for k in ["kerosene_checksums", "ed25519", "ml_dsa_65", "ml_dsa_87"] {
+            let mut missing = v.clone();
+            missing.as_object_mut().unwrap().remove(k);
+            assert!(
+                public
+                    .verify_checksums(sums, missing.to_string().as_bytes())
+                    .is_err(),
+                "{k} missing"
+            );
+        }
+        let mut wrong_ver = v.clone();
+        wrong_ver["kerosene_checksums"] = json!(2);
+        assert!(
+            public
+                .verify_checksums(sums, wrong_ver.to_string().as_bytes())
+                .is_err()
+        );
+        for k in ["ed25519", "ml_dsa_65", "ml_dsa_87"] {
+            let mut tampered = v.clone();
+            let mut bytes = B64.decode(v[k].as_str().unwrap()).unwrap();
+            bytes[0] ^= 0xff;
+            tampered[k] = json!(B64.encode(&bytes));
+            assert!(
+                public
+                    .verify_checksums(sums, tampered.to_string().as_bytes())
+                    .is_err(),
+                "{k} tampered"
+            );
+            bytes.pop();
+            tampered[k] = json!(B64.encode(&bytes));
+            assert!(
+                public
+                    .verify_checksums(sums, tampered.to_string().as_bytes())
+                    .is_err(),
+                "{k} truncated"
+            );
+        }
+
+        // Cross-domain refusal: manifest signatures over the same bytes must not verify as checksums.
+        let m1: Value = serde_json::from_str(&keys.sign(sums).unwrap()).unwrap();
+        let m2: Value = serde_json::from_str(&keys.sign_v2(sums).unwrap()).unwrap();
+        let cross = json!({
+            "kerosene_checksums": 1,
+            "ed25519": m1["ed25519"],
+            "ml_dsa_65": m1["ml_dsa_65"],
+            "ml_dsa_87": m2["ml_dsa_87"],
+        });
+        assert!(
+            public
+                .verify_checksums(sums, cross.to_string().as_bytes())
+                .is_err()
+        );
+
+        // A 64-byte v1-only keyfile cannot sign or verify checksums (ML-DSA-87 required).
+        let v1_only = SigningKeys::from_seeds(&seed[..64]).unwrap();
+        assert!(v1_only.sign_checksums(sums).is_err());
+        let v1_pub = PublicKeys::from_json(&v1_only.public_json()).unwrap();
+        assert!(v1_pub.verify_checksums(sums, env.as_bytes()).is_err());
+
+        // Another key's signature is refused.
+        let (other, _) = SigningKeys::generate().unwrap();
+        assert!(
+            public
+                .verify_checksums(sums, other.sign_checksums(sums).unwrap().as_bytes())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn checksums_vector_matches_spec() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/release-checksums.json");
+        let vec: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let seed_hex = vec["seeds"]["keyfile"].as_str().unwrap();
+        let seed: Vec<u8> = (0..seed_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&seed_hex[i..i + 2], 16).unwrap())
+            .collect();
+        let keys = SigningKeys::from_seeds(&seed).unwrap();
+        let derived_pub: Value = serde_json::from_str(&keys.public_json()).unwrap();
+        assert_eq!(derived_pub, vec["public_keys"]);
+
+        let public = PublicKeys::from_json(&vec["public_keys"].to_string()).unwrap();
+        assert_eq!(
+            hex(&Sha256::digest(public.ed25519_spki_pem().as_bytes())),
+            vec["spki_pem_sha256"]["ed25519"].as_str().unwrap()
+        );
+        assert_eq!(
+            hex(&Sha256::digest(public.ml_dsa_65_spki_pem().unwrap().as_bytes())),
+            vec["spki_pem_sha256"]["ml_dsa_65"].as_str().unwrap()
+        );
+        assert_eq!(
+            hex(&Sha256::digest(public.ml_dsa_87_spki_pem().unwrap().as_bytes())),
+            vec["spki_pem_sha256"]["ml_dsa_87"].as_str().unwrap()
+        );
+
+        let sums = vec["sha256sums"].as_str().unwrap().as_bytes();
+        assert_eq!(
+            hex(&message(CHECKSUMS_CONTEXT, sums)),
+            vec["message_hex"].as_str().unwrap()
+        );
+        let env = vec["envelope"].to_string();
+        public.verify_checksums(sums, env.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn committed_release_pem_keys_match_release_public_json() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let json_text = fs::read_to_string(root.join("extension/release-public.json")).unwrap();
+        let public = PublicKeys::from_json(&json_text).unwrap();
+        let keys_dir = root.join("docs/release-keys");
+        assert_eq!(
+            fs::read_to_string(keys_dir.join("ed25519.pem")).unwrap(),
+            public.ed25519_spki_pem(),
+            "docs/release-keys/ed25519.pem drifted from extension/release-public.json"
+        );
+        assert_eq!(
+            fs::read_to_string(keys_dir.join("ml-dsa-65.pem")).unwrap(),
+            public.ml_dsa_65_spki_pem().unwrap(),
+            "docs/release-keys/ml-dsa-65.pem drifted from extension/release-public.json"
+        );
+        assert_eq!(
+            fs::read_to_string(keys_dir.join("ml-dsa-87.pem")).unwrap(),
+            public.ml_dsa_87_spki_pem().unwrap(),
+            "docs/release-keys/ml-dsa-87.pem drifted from extension/release-public.json"
+        );
     }
 }

@@ -11,6 +11,7 @@ HChaCha20, the CBOR subset and Padmé are written here from the spec.
     python3 -I tools/verify_vectors.py
 """
 
+import base64
 import hashlib
 import hmac
 import json
@@ -20,7 +21,7 @@ import sys
 import unicodedata
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa, mlkem, x25519
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
@@ -32,6 +33,7 @@ E2EE_VECTORS = ROOT / "crates/kerosene-crypto/tests/vectors/suite1-e2ee.json"
 PQ_VECTORS = ROOT / "crates/kerosene-crypto/tests/vectors/suite1-pq.json"
 DROP_VECTORS = ROOT / "crates/kerosene-crypto/tests/vectors/suite1-drop.json"
 BACKUP_VECTORS = ROOT / "crates/kerosene-crypto/tests/vectors/suite1-backup.json"
+CHECKSUMS_VECTORS = ROOT / "crates/kerosene-release/tests/vectors/release-checksums.json"
 WORDLIST = ROOT / "crates/kerosene-crypto/src/wordlist/bip39-english.txt"
 
 C = 65536
@@ -665,6 +667,8 @@ def main() -> int:
     print(f"ok: {dr} checks, drop box and log vectors match docs/FORMAT.md section 16")
     bk = check_backup()
     print(f"ok: {bk} checks, signed backup vectors match docs/FORMAT.md section 17")
+    cs = check_release_checksums()
+    print(f"ok: {cs} checks, release checksums vectors match docs/FORMAT.md section 12.1")
     return 0
 
 
@@ -997,6 +1001,77 @@ def check_backup() -> int:
     except InvalidSignature:
         pass
     checks += 7
+    return checks
+
+
+# --- FORMAT.md section 12.1 (release checksums SHA256SUMS.sig) ------------
+
+def check_release_checksums() -> int:
+    vec = json.loads(CHECKSUMS_VECTORS.read_text())
+    checks = 0
+    seeds = vec["seeds"]
+    seed_ed = bytes.fromhex(seeds["ed25519"])
+    seed_65 = bytes.fromhex(seeds["ml_dsa_65"])
+    seed_87 = bytes.fromhex(seeds["ml_dsa_87"])
+    assert (seed_ed + seed_65 + seed_87).hex() == seeds["keyfile"], "keyfile seed layout"
+
+    sk_ed = ed25519.Ed25519PrivateKey.from_private_bytes(seed_ed)
+    sk_65 = mldsa.MLDSA65PrivateKey.from_seed_bytes(seed_65)
+    sk_87 = mldsa.MLDSA87PrivateKey.from_seed_bytes(seed_87)
+    pk_ed = sk_ed.public_key()
+    pk_65 = sk_65.public_key()
+    pk_87 = sk_87.public_key()
+
+    pub = vec["public_keys"]
+    assert base64.b64encode(pk_ed.public_bytes_raw()).decode() == pub["ed25519"], "release ed25519 pk"
+    assert base64.b64encode(pk_65.public_bytes_raw()).decode() == pub["ml_dsa_65"], "release ml_dsa_65 pk"
+    assert base64.b64encode(pk_87.public_bytes_raw()).decode() == pub["ml_dsa_87"], "release ml_dsa_87 pk"
+    checks += 3
+
+    for name, pk in (("ed25519", pk_ed), ("ml_dsa_65", pk_65), ("ml_dsa_87", pk_87)):
+        pem = pk.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        assert hashlib.sha256(pem).hexdigest() == vec["spki_pem_sha256"][name], f"spki pem {name}"
+        checks += 1
+
+    sums = vec["sha256sums"].encode("utf-8")
+    msg = b"kerosene release checksums v1\0" + sums
+    assert msg.hex() == vec["message_hex"], "checksums message"
+    env = vec["envelope"]
+    assert env["kerosene_checksums"] == 1
+    sig_ed = base64.b64decode(env["ed25519"])
+    sig_65 = base64.b64decode(env["ml_dsa_65"])
+    sig_87 = base64.b64decode(env["ml_dsa_87"])
+    assert len(sig_ed) == 64 and len(sig_65) == 3309 and len(sig_87) == 4627
+    assert sk_ed.sign(msg) == sig_ed, "checksums ed25519 deterministic"
+    pk_ed.verify(sig_ed, msg)
+    pk_65.verify(sig_65, msg)
+    pk_87.verify(sig_87, msg)
+    checks += 4
+
+    # Cross-domain refusal against web app manifest v1 / v2.
+    for other_ctx in (b"kerosene web app manifest v1\0", b"kerosene web app manifest v2\0"):
+        other_msg = other_ctx + sums
+        for pk, sig in ((pk_ed, sig_ed), (pk_65, sig_65), (pk_87, sig_87)):
+            try:
+                pk.verify(sig, other_msg)
+                raise AssertionError("checksums signature verified under manifest domain")
+            except InvalidSignature:
+                pass
+            checks += 1
+
+    # Committed PEM keys under docs/release-keys/ match extension/release-public.json.
+    shipped = json.loads((ROOT / "extension/release-public.json").read_text())
+    for fname, field, cls in (
+        ("ed25519.pem", "ed25519", ed25519.Ed25519PublicKey),
+        ("ml-dsa-65.pem", "ml_dsa_65", mldsa.MLDSA65PublicKey),
+        ("ml-dsa-87.pem", "ml_dsa_87", mldsa.MLDSA87PublicKey),
+    ):
+        want = cls.from_public_bytes(base64.b64decode(shipped[field])).public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        got = (ROOT / "docs/release-keys" / fname).read_bytes()
+        assert got == want, f"docs/release-keys/{fname} differs from extension/release-public.json"
+        checks += 1
     return checks
 
 

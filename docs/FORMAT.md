@@ -744,6 +744,33 @@ in `keys.json` and both Ed25519 and ML-DSA-65 verify, and MUST accept a version
 2 manifest only if `ml_dsa_87` is configured in `keys.json` and both Ed25519
 and ML-DSA-87 verify.
 
+### 12.1 Release checksums (`SHA256SUMS.sig`)
+
+Each release signs its `SHA256SUMS` file with all three release signing keys
+(Ed25519, ML-DSA-65, and ML-DSA-87) in a detached JSON envelope shipped beside
+it as `SHA256SUMS.sig`:
+
+```
+envelope = {"kerosene_checksums": 1,
+            "ed25519": base64(sig_ed),
+            "ml_dsa_65": base64(sig_ml65),
+            "ml_dsa_87": base64(sig_ml87)}
+message  = "kerosene release checksums v1" || 0x00 || sha256sums_bytes
+sig_ed   = Ed25519(release key, message)                  (RFC 8032, 64 bytes)
+sig_ml65 = ML-DSA-65(release key, message, empty context) (FIPS 204, pure, 3,309 bytes)
+sig_ml87 = ML-DSA-87(release key, message, empty context) (FIPS 204, pure, 4,627 bytes)
+```
+
+`sha256sums_bytes` are the exact bytes of `SHA256SUMS`. A verifier MUST check
+that `kerosene_checksums` is `1`, that all three signatures are present with
+their expected byte lengths, and that all three verify over `message` against
+the release public keys. Any missing field, unknown version, or failed
+signature MUST be rejected.
+
+The domain prefix `"kerosene release checksums v1\0"` separates release
+checksum signatures from web app manifest v1 and v2 signatures. Test vectors
+live in `crates/kerosene-release/tests/vectors/release-checksums.json`.
+
 ## 13. Post-quantum device keys
 
 Enrolled devices use hybrid post-quantum identities, an encrypted device

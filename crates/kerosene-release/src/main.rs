@@ -1,10 +1,12 @@
-//! `kerosene-release`: release signing for the web app (FORMAT.md 12).
+//! `kerosene-release`: release signing for the web app and release checksums (FORMAT.md 12).
 //!
 //! ```text
-//! kerosene-release keygen KEYFILE PUBLIC.json                      new keys (Ed25519 + ML-DSA-65 + ML-DSA-87)
-//! kerosene-release add-mldsa87 OLD_KEYFILE NEW_KEYFILE PUBLIC.json keep Ed25519 + ML-DSA-65, add ML-DSA-87
-//! kerosene-release sign [--v2] DIST KEYFILE VERSION                writes DIST/kerosene-manifest.json
-//! kerosene-release verify DIST PUBLIC.json                         checks it against DIST, both signatures
+//! kerosene-release keygen KEYFILE PUBLIC.json                       new keys (Ed25519 + ML-DSA-65 + ML-DSA-87)
+//! kerosene-release add-mldsa87 OLD_KEYFILE NEW_KEYFILE PUBLIC.json  keep Ed25519 + ML-DSA-65, add ML-DSA-87
+//! kerosene-release sign [--v2] DIST KEYFILE VERSION                 writes DIST/kerosene-manifest.json
+//! kerosene-release verify DIST PUBLIC.json                          checks it against DIST, both signatures
+//! kerosene-release sign-sums SHA256SUMS KEYFILE                     writes SHA256SUMS.sig (all three signatures)
+//! kerosene-release verify-sums SHA256SUMS SHA256SUMS.sig PUBLIC.json checks SHA256SUMS.sig, all three signatures
 //! ```
 
 use std::fs;
@@ -42,6 +44,29 @@ fn sign_cmd(dist: &str, keyfile: &str, version: &str, v2: bool) -> Result<()> {
     Ok(())
 }
 
+fn sign_sums_cmd(sums_path: &str, keyfile: &str) -> Result<()> {
+    let sums = fs::read(sums_path).map_err(|e| format!("{sums_path}: {e}"))?;
+    if sums.is_empty() {
+        return Err(format!("{sums_path}: file is empty"));
+    }
+    let seed = Zeroizing::new(fs::read(keyfile).map_err(|e| format!("{keyfile}: {e}"))?);
+    let keys = SigningKeys::from_seeds(&seed)?;
+    let env = keys.sign_checksums(&sums)?;
+    let sig_path = format!("{sums_path}.sig");
+    fs::write(&sig_path, env).map_err(|e| format!("{sig_path}: {e}"))?;
+    println!("signed {sums_path} -> {sig_path} (Ed25519 + ML-DSA-65 + ML-DSA-87)");
+    Ok(())
+}
+
+fn verify_sums_cmd(sums_path: &str, sig_path: &str, public: &str) -> Result<()> {
+    let keys = PublicKeys::from_json(&fs::read_to_string(public).map_err(|e| format!("{public}: {e}"))?)?;
+    let sums = fs::read(sums_path).map_err(|e| format!("{sums_path}: {e}"))?;
+    let env = fs::read(sig_path).map_err(|e| format!("{sig_path}: {e}"))?;
+    keys.verify_checksums(&sums, &env)?;
+    println!("ok: all three signatures verify (Ed25519, ML-DSA-65, ML-DSA-87)");
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<()> {
     match args {
         [cmd, keyfile, public] if cmd == "keygen" => {
@@ -76,8 +101,10 @@ fn run(args: &[String]) -> Result<()> {
             println!("ok: version {version}, both signatures verify, every file matches");
             Ok(())
         }
+        [cmd, sums, keyfile] if cmd == "sign-sums" => sign_sums_cmd(sums, keyfile),
+        [cmd, sums, sig, public] if cmd == "verify-sums" => verify_sums_cmd(sums, sig, public),
         _ => Err(
-            "usage: kerosene-release keygen KEYFILE PUBLIC.json | add-mldsa87 OLD NEW PUBLIC.json | sign [--v2] DIST KEYFILE VERSION | verify DIST PUBLIC.json"
+            "usage: kerosene-release keygen KEYFILE PUBLIC.json | add-mldsa87 OLD NEW PUBLIC.json | sign [--v2] DIST KEYFILE VERSION | verify DIST PUBLIC.json | sign-sums SHA256SUMS KEYFILE | verify-sums SHA256SUMS SHA256SUMS.sig PUBLIC.json"
                 .into(),
         ),
     }
