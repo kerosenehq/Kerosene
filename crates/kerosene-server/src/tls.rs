@@ -92,7 +92,8 @@ pub fn default_names() -> Vec<String> {
     names.into_iter().collect()
 }
 
-fn interface_addresses() -> Vec<IpAddr> {
+/// All IP addresses currently assigned to local network interfaces.
+pub fn interface_addresses() -> Vec<IpAddr> {
     let mut out = Vec::new();
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills a linked list we free below.
@@ -225,6 +226,124 @@ pub fn names(data_dir: &Path) -> Result<Vec<String>, TlsError> {
         .collect())
 }
 
+/// Certificate validity window parsed from X.509 DER.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertValidity {
+    /// `notBefore` as Unix timestamp in seconds.
+    pub not_before_unix: i64,
+    /// `notAfter` as Unix timestamp in seconds.
+    pub not_after_unix: i64,
+    /// `notAfter` formatted as `YYYY-MM-DD` (UTC).
+    pub not_after_date: String,
+}
+
+/// Reads a PEM certificate file and returns its UTC validity window from the
+/// X.509 `TBSCertificate.validity` sequence.
+pub fn cert_validity(path: &Path) -> Result<CertValidity, TlsError> {
+    let pem = fs::read(path).map_err(err)?;
+    let der = CertificateDer::from_pem_slice(&pem).map_err(err)?;
+    let (nb, na) = parse_cert_validity(&der)?;
+    let d = na.date();
+    let not_after_date = format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day());
+    Ok(CertValidity {
+        not_before_unix: nb.unix_timestamp(),
+        not_after_unix: na.unix_timestamp(),
+        not_after_date,
+    })
+}
+
+fn parse_cert_validity(der: &[u8]) -> Result<(OffsetDateTime, OffsetDateTime), TlsError> {
+    let (cert_body, rest) = read_der_tlv(der, 0x30)?;
+    if !rest.is_empty() {
+        return Err(TlsError("trailing bytes after X.509 certificate".into()));
+    }
+    let (mut tbs, _) = read_der_tlv(cert_body, 0x30)?;
+    // Optional explicit [0] version tag.
+    if tbs.first() == Some(&0xa0) {
+        let (_, after) = read_der_tlv(tbs, 0xa0)?;
+        tbs = after;
+    }
+    // serialNumber (INTEGER)
+    let (_, tbs) = read_der_tlv(tbs, 0x02)?;
+    // signature (AlgorithmIdentifier SEQUENCE)
+    let (_, tbs) = read_der_tlv(tbs, 0x30)?;
+    // issuer (Name SEQUENCE)
+    let (_, tbs) = read_der_tlv(tbs, 0x30)?;
+    // validity (SEQUENCE { notBefore Time, notAfter Time })
+    let (validity, _) = read_der_tlv(tbs, 0x30)?;
+    let (not_before, rest) = read_der_time(validity)?;
+    let (not_after, rest) = read_der_time(rest)?;
+    if !rest.is_empty() {
+        return Err(TlsError("trailing bytes in X.509 validity".into()));
+    }
+    Ok((not_before, not_after))
+}
+
+fn read_der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8]), TlsError> {
+    let Some((&tag, rest)) = input.split_first() else {
+        return Err(TlsError("truncated X.509 DER".into()));
+    };
+    if tag != expected_tag {
+        return Err(TlsError(format!(
+            "unexpected X.509 DER tag 0x{tag:02x} (expected 0x{expected_tag:02x})"
+        )));
+    }
+    let Some((&first_len, rest)) = rest.split_first() else {
+        return Err(TlsError("truncated X.509 DER length".into()));
+    };
+    let (len, rest) = if first_len & 0x80 == 0 {
+        (first_len as usize, rest)
+    } else {
+        let n = (first_len & 0x7f) as usize;
+        if n == 0 || n > 4 || rest.len() < n {
+            return Err(TlsError("invalid X.509 DER length".into()));
+        }
+        let mut len = 0usize;
+        for &b in &rest[..n] {
+            len = (len << 8) | (b as usize);
+        }
+        (len, &rest[n..])
+    };
+    if rest.len() < len {
+        return Err(TlsError("truncated X.509 DER value".into()));
+    }
+    Ok((&rest[..len], &rest[len..]))
+}
+
+fn read_der_time(input: &[u8]) -> Result<(OffsetDateTime, &[u8]), TlsError> {
+    let Some(&tag) = input.first() else {
+        return Err(TlsError("truncated X.509 time".into()));
+    };
+    let (raw, rest) = read_der_tlv(input, tag)?;
+    let s = std::str::from_utf8(raw).map_err(|_| TlsError("non-UTF-8 X.509 time".into()))?;
+    let digits = s
+        .strip_suffix('Z')
+        .ok_or_else(|| TlsError("X.509 time missing Z suffix".into()))?;
+    let (year, tail) = match tag {
+        // UTCTime: YYMMDDHHMMSSZ (RFC 5280: 50..99 -> 1950..1999, 00..49 -> 2000..2049)
+        0x17 if digits.len() == 12 => {
+            let yy: i32 = digits[0..2].parse().map_err(err)?;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (year, &digits[2..])
+        }
+        // GeneralizedTime: YYYYMMDDHHMMSSZ
+        0x18 if digits.len() == 14 => {
+            let year: i32 = digits[0..4].parse().map_err(err)?;
+            (year, &digits[4..])
+        }
+        _ => return Err(TlsError(format!("unsupported X.509 time tag 0x{tag:02x}"))),
+    };
+    let month_u8: u8 = tail[0..2].parse().map_err(err)?;
+    let month = time::Month::try_from(month_u8).map_err(err)?;
+    let day: u8 = tail[2..4].parse().map_err(err)?;
+    let hour: u8 = tail[4..6].parse().map_err(err)?;
+    let min: u8 = tail[6..8].parse().map_err(err)?;
+    let sec: u8 = tail[8..10].parse().map_err(err)?;
+    let date = time::Date::from_calendar_date(year, month, day).map_err(err)?;
+    let t = time::Time::from_hms(hour, min, sec).map_err(err)?;
+    Ok((date.with_time(t).assume_utc(), rest))
+}
+
 /// TLS 1.3 only, X25519MLKEM768 preferred, ALPN h2 then http/1.1.
 pub fn server_config(data_dir: &Path) -> Result<Arc<ServerConfig>, TlsError> {
     let paths = TlsPaths::new(data_dir);
@@ -243,4 +362,32 @@ pub fn server_config(data_dir: &Path) -> Result<Arc<ServerConfig>, TlsError> {
         .map_err(err)?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cert_validity_parses_generated_ca_and_leaf() {
+        let mut rnd = [0u8; 8];
+        getrandom_fill(&mut rnd);
+        let dir = std::env::temp_dir().join(format!("kerosene-tls-test-{}", hex(&rnd)));
+        generate(&dir, &["localhost".into(), "127.0.0.1".into()]).unwrap();
+        let paths = TlsPaths::new(&dir);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+
+        let leaf = cert_validity(&paths.server_cert).unwrap();
+        assert!(leaf.not_before_unix < now);
+        let leaf_days = (leaf.not_after_unix - now) / 86_400;
+        assert!((798..=801).contains(&leaf_days), "leaf days={leaf_days}");
+        assert_eq!(leaf.not_after_date.len(), 10);
+
+        let ca = cert_validity(&paths.ca_cert).unwrap();
+        assert!(ca.not_before_unix < now);
+        let ca_days = (ca.not_after_unix - now) / 86_400;
+        assert!((3648..=3651).contains(&ca_days), "ca days={ca_days}");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
