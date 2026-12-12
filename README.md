@@ -23,7 +23,7 @@ curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.1.0/SHA256
 curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.1.0/SHA256SUMS.sig
 ```
 
-**Upgrading an existing install (strong check):** use your already-installed `kerosene` binary before unpacking anything from the download. It checks all three signatures (Ed25519, ML-DSA-65, and ML-DSA-87) against the release public keys compiled into it, then checks the tarball's SHA-256:
+**Upgrading from 1.2.0 or later (strong check):** use your already-installed `kerosene` binary before unpacking anything from the download. It checks all three signatures (Ed25519, ML-DSA-65, and ML-DSA-87) against the release public keys compiled into it, then checks the tarball's SHA-256 (upgrades from `1.1.0` must use the OpenSSL check below, because `1.1.0` does not have `verify-release`):
 
 ```sh
 kerosene verify-release SHA256SUMS SHA256SUMS.sig kerosene-v1.1.0-linux-x86_64.tar.gz
@@ -52,7 +52,9 @@ sha256sum ed25519.pem ml-dsa-65.pem ml-dsa-87.pem
 sed -n 's/.*"ed25519"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' SHA256SUMS.sig | base64 -d > ed25519.sig
 sed -n 's/.*"ml_dsa_65"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' SHA256SUMS.sig | base64 -d > ml-dsa-65.sig
 sed -n 's/.*"ml_dsa_87"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' SHA256SUMS.sig | base64 -d > ml-dsa-87.sig
-test -s ed25519.sig && test -s ml-dsa-65.sig && test -s ml-dsa-87.sig
+test -s ed25519.sig
+test -s ml-dsa-65.sig
+test -s ml-dsa-87.sig
 openssl pkeyutl -verify -pubin -inkey ed25519.pem -rawin -in SHA256SUMS.msg -sigfile ed25519.sig
 openssl pkeyutl -verify -pubin -inkey ml-dsa-65.pem -rawin -in SHA256SUMS.msg -sigfile ml-dsa-65.sig
 openssl pkeyutl -verify -pubin -inkey ml-dsa-87.pem -rawin -in SHA256SUMS.msg -sigfile ml-dsa-87.sig

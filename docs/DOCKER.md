@@ -96,9 +96,12 @@ gh attestation verify oci://ghcr.io/kerosenehq/kerosene:1.1.0 -R kerosenehq/kero
 The image adds nothing of its own to Kerosene: it repackages the official
 Linux release tarball, verifying `SHA256SUMS.sig` (Ed25519, ML-DSA-65, and
 ML-DSA-87) against `docs/release-keys/` and checking `SHA256SUMS` before
-unpacking it. If you already have Kerosene installed and download release
+unpacking it. If you already have Kerosene 1.2.0 or later installed and download release
 files yourself, verify them first with
-`kerosene verify-release SHA256SUMS SHA256SUMS.sig <file>` before unpacking.
+`kerosene verify-release SHA256SUMS SHA256SUMS.sig <file>` before unpacking
+(upgrades from 1.1.0 use the OpenSSL check in
+[docs/release-keys/README.md](release-keys/README.md), because 1.1.0 does not
+have `verify-release`).
 The web app it serves is still checked by the **Kerosene Verify** extension
 against the signed release manifest, as with any other install (see
 [README.md](../README.md#verifying-the-web-app)).

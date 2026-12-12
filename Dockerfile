@@ -30,7 +30,9 @@ RUN set -eu; \
     sed -n 's/.*"ed25519"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' SHA256SUMS.sig | base64 -d > ed25519.sig; \
     sed -n 's/.*"ml_dsa_65"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' SHA256SUMS.sig | base64 -d > ml-dsa-65.sig; \
     sed -n 's/.*"ml_dsa_87"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' SHA256SUMS.sig | base64 -d > ml-dsa-87.sig; \
-    test -s ed25519.sig && test -s ml-dsa-65.sig && test -s ml-dsa-87.sig; \
+    test -s ed25519.sig; \
+    test -s ml-dsa-65.sig; \
+    test -s ml-dsa-87.sig; \
     openssl pkeyutl -verify -pubin -inkey /tmp/release-keys/ed25519.pem -rawin -in SHA256SUMS.msg -sigfile ed25519.sig; \
     openssl pkeyutl -verify -pubin -inkey /tmp/release-keys/ml-dsa-65.pem -rawin -in SHA256SUMS.msg -sigfile ml-dsa-65.sig; \
     openssl pkeyutl -verify -pubin -inkey /tmp/release-keys/ml-dsa-87.pem -rawin -in SHA256SUMS.msg -sigfile ml-dsa-87.sig; \

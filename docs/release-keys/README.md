@@ -17,8 +17,10 @@ downloaded release matches the keys committed in this repository, not that the
 keys are independent of GitHub. Compare the SHA-256 fingerprints above against
 an out-of-band copy if you have one.
 
-The strong check is on **upgrades**, where your already-installed `kerosene`
-binary verifies the new release using the keys compiled into it:
+The strong check is on **upgrades from 1.2.0 or later**, where your
+already-installed `kerosene` binary verifies the new release using the keys
+compiled into it (upgrades from 1.1.0 use the OpenSSL check below, because
+1.1.0 does not have `verify-release`):
 
 ```sh
 kerosene verify-release SHA256SUMS SHA256SUMS.sig kerosene-v1.2.0-linux-x86_64.tar.gz
