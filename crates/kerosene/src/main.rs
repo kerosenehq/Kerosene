@@ -1,6 +1,7 @@
 //! The `kerosene` command.
 
 mod device;
+mod doctor;
 mod media;
 mod memlock;
 mod mount;
@@ -29,8 +30,12 @@ use secrets::{Source, is_tty, say};
     about = "A self-hosted encrypted drive for files and photos."
 )]
 struct Cli {
-    /// The vault directory.
-    #[arg(long, global = true, env = "KEROSENE_DATA", default_value = "kerosene-data")]
+    /// The vault directory (default: /var/lib/kerosene for `doctor`,
+    /// kerosene-data for other commands).
+    #[arg(long = "data", global = true, env = "KEROSENE_DATA")]
+    data_arg: Option<PathBuf>,
+
+    #[arg(skip)]
     data: PathBuf,
 
     /// Read the vault password (or recovery phrase) from this file
@@ -160,6 +165,20 @@ enum Command {
         /// Print the paths of damaged files (only to a terminal).
         #[arg(long)]
         show_names: bool,
+    },
+    /// Check a server installation without needing the vault password.
+    /// Exits 1 if any check fails.
+    Doctor {
+        /// Output the report as JSON for scripts.
+        #[arg(long)]
+        json: bool,
+        /// Server URL to query for /api/status (default: from kerosene.service
+        /// or KEROSENE_LISTEN).
+        #[arg(long)]
+        url: Option<String>,
+        /// Backup directory to check (default: from kerosene.service --backup-dir).
+        #[arg(long, value_name = "DIR")]
+        backup_dir: Option<PathBuf>,
     },
     /// Verify a downloaded release's SHA256SUMS.sig (Ed25519, ML-DSA-65 and
     /// ML-DSA-87) against this binary's compiled-in release keys, then check
@@ -487,7 +506,14 @@ fn harden_process() {
 
 fn main() -> ExitCode {
     harden_process();
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    cli.data = cli.data_arg.clone().unwrap_or_else(|| {
+        if matches!(cli.command, Command::Doctor { .. }) {
+            PathBuf::from("/var/lib/kerosene")
+        } else {
+            PathBuf::from("kerosene-data")
+        }
+    });
     if cli.allow_unlocked_memory {
         set_lock_policy(LockPolicy::BestEffort);
     }
@@ -496,6 +522,7 @@ fn main() -> ExitCode {
         cli.command,
         Command::Panic { local: true, .. }
             | Command::Tls { .. }
+            | Command::Doctor { .. }
             | Command::VerifyRelease { .. }
             | Command::Device {
                 action: DeviceAction::Show { .. } | DeviceAction::Anchor { token: Some(_), .. }
@@ -690,6 +717,16 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             workers,
             show_names,
         } => verify(cli, *quick, *workers, *show_names),
+        Command::Doctor {
+            json,
+            url,
+            backup_dir,
+        } => Ok(doctor::run(&doctor::DoctorOptions {
+            explicit_data_dir: cli.data_arg.clone(),
+            json: *json,
+            url: url.clone(),
+            backup_dir: backup_dir.clone(),
+        })),
         Command::VerifyRelease { sums, sig, files } => {
             verify_release::run(sums, sig, files)?;
             Ok(ExitCode::SUCCESS)
