@@ -43,12 +43,40 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "== Packaging local tarball and SHA256SUMS"
+echo "== Packaging local tarball, SHA256SUMS and ephemeral SHA256SUMS.sig"
 PKG="kerosene-v${VERSION}-linux-${ARCH}"
-mkdir -p "$TMP/dist/$PKG" "$TMP/serve"
+mkdir -p "$TMP/dist/$PKG" "$TMP/serve" "$TMP/ctx/docs/release-keys"
 install -m 0755 "$BIN" "$TMP/dist/$PKG/kerosene"
 tar --owner=0 --group=0 --numeric-owner -C "$TMP/dist" -czf "$TMP/serve/${PKG}.tar.gz" "$PKG"
 (cd "$TMP/serve" && sha256sum "${PKG}.tar.gz" > SHA256SUMS)
+
+# Generate ephemeral Ed25519 + ML-DSA-65 + ML-DSA-87 keys and sign SHA256SUMS
+# inside debian:trixie-slim (OpenSSL 3.5), so this test needs neither the real
+# release key nor a host Rust/OpenSSL 3.5 toolchain.
+docker run --rm \
+  -v "$TMP/serve:/serve" \
+  -v "$TMP/ctx/docs/release-keys:/keys" \
+  debian:trixie-slim sh -eu -c '
+    apt-get update -qq >/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssl >/dev/null
+    openssl genpkey -algorithm ED25519 -out /tmp/ed.key
+    openssl genpkey -algorithm ML-DSA-65 -out /tmp/ml65.key
+    openssl genpkey -algorithm ML-DSA-87 -out /tmp/ml87.key
+    openssl pkey -in /tmp/ed.key -pubout -out /keys/ed25519.pem
+    openssl pkey -in /tmp/ml65.key -pubout -out /keys/ml-dsa-65.pem
+    openssl pkey -in /tmp/ml87.key -pubout -out /keys/ml-dsa-87.pem
+    { printf "kerosene release checksums v1\0"; cat /serve/SHA256SUMS; } > /tmp/msg
+    openssl pkeyutl -sign -inkey /tmp/ed.key -rawin -in /tmp/msg -out /tmp/ed.sig
+    openssl pkeyutl -sign -inkey /tmp/ml65.key -rawin -in /tmp/msg -out /tmp/ml65.sig
+    openssl pkeyutl -sign -inkey /tmp/ml87.key -rawin -in /tmp/msg -out /tmp/ml87.sig
+    ed_b64="$(base64 -w0 /tmp/ed.sig)"
+    ml65_b64="$(base64 -w0 /tmp/ml65.sig)"
+    ml87_b64="$(base64 -w0 /tmp/ml87.sig)"
+    printf "{\n  \"kerosene_checksums\": 1,\n  \"ed25519\": \"%s\",\n  \"ml_dsa_65\": \"%s\",\n  \"ml_dsa_87\": \"%s\"\n}\n" \
+      "$ed_b64" "$ml65_b64" "$ml87_b64" > /serve/SHA256SUMS.sig
+  '
+
+cp "$ROOT/Dockerfile" "$ROOT/.dockerignore" "$TMP/ctx/"
 
 HTTP_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 TLS_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
@@ -56,7 +84,7 @@ TLS_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)
 python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 --directory "$TMP/serve" >/dev/null 2>&1 &
 HTTP_PID=$!
 for _ in $(seq 1 30); do
-  curl -fsS "http://127.0.0.1:${HTTP_PORT}/SHA256SUMS" >/dev/null 2>&1 && break
+  curl -fsS "http://127.0.0.1:${HTTP_PORT}/SHA256SUMS.sig" >/dev/null 2>&1 && break
   sleep 0.1
 done
 
@@ -66,7 +94,7 @@ docker build \
   --build-arg "KEROSENE_VERSION=${VERSION}" \
   --build-arg "KEROSENE_RELEASE_URL=http://127.0.0.1:${HTTP_PORT}" \
   -t "$TAG" \
-  "$ROOT"
+  "$TMP/ctx"
 
 DOCKER_HARDENED=(
   --network=host

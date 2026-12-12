@@ -9,11 +9,15 @@
 #     npm --prefix web ci && npm --prefix web run build
 #     cargo run --release -p kerosene-release -- sign web/dist ~/kerosene-release.key <version>
 #   This script refuses to run unless web/dist/kerosene-manifest.json exists
-#   and cryptographically verifies against extension/release-public.json.
+#   and cryptographically verifies against extension/release-public.json, and
+#   refuses to finish until SHA256SUMS.sig exists and verifies against it.
+#   After building, sign SHA256SUMS offline and run --verify-only DIR:
+#     cargo run --release -p kerosene-release -- sign-sums <out>/SHA256SUMS ~/kerosene-release.key
+#     tools/build_release.sh --verify-only <out>
 #
 # Usage:
 #   tools/build_release.sh [--out DIR] [--timeout SECS] [--verify-keys PUBLIC.json] [--android-apk FILE]
-#                          [--firefox-xpi FILE]
+#                          [--firefox-xpi FILE] [--verify-only DIR]
 #
 # The builds run in containers (podman or docker; KEROSENE_CONTAINER_RT
 # overrides the choice).
@@ -21,12 +25,15 @@
 # Options:
 #   --out DIR           Output directory (default: target/release-dist/v<version>).
 #   --timeout SECS      Hard timeout for the two-arch build + test (default: 2400).
-#   --verify-keys FILE  Public keys JSON to verify web/dist against (default: extension/release-public.json).
+#   --verify-keys FILE  Public keys JSON to verify web/dist and SHA256SUMS.sig against
+#                       (default: extension/release-public.json).
 #   --android-apk FILE  Signed release APK to copy as kerosene-v<version>-android.apk and include in SHA256SUMS.
 #   --firefox-xpi FILE  Mozilla-signed Kerosene Verify .xpi (from AMO) to ship as kerosene-verify-firefox.xpi
 #                       in place of the unsigned Firefox zip. It must be signed, carry the version and
 #                       add-on ID of extension/manifest.json, and pin the same public keys as --verify-keys.
 #   --skip-extensions   Skip building Kerosene Verify browser extension zips.
+#   --verify-only DIR   Verify DIR/SHA256SUMS.sig (Ed25519 + ML-DSA-65 + ML-DSA-87) against --verify-keys
+#                       and every file listed in DIR/SHA256SUMS, without rebuilding.
 #   -h, --help          Show this help.
 set -euo pipefail
 
@@ -34,6 +41,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 OUT_DIR=""
+VERIFY_ONLY_DIR=""
 TIMEOUT_SECS="${KEROSENE_BUILD_TIMEOUT:-2400}"
 VERIFY_KEYS="extension/release-public.json"
 ANDROID_APK=""
@@ -43,7 +51,7 @@ IMAGE_TAG="kerosene-release-builder:ubuntu22.04"
 RUNTIME_IMAGE="ubuntu:22.04"
 
 usage() {
-  sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -64,6 +72,9 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "error: --firefox-xpi requires a file path" >&2; exit 2; }
       FIREFOX_XPI="$2"; shift 2 ;;
     --skip-extensions) SKIP_EXTENSIONS=1; shift ;;
+    --verify-only)
+      [[ $# -ge 2 ]] || { echo "error: --verify-only requires a directory" >&2; exit 2; }
+      VERIFY_ONLY_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *)
       echo "error: unknown option: $1" >&2
@@ -76,6 +87,31 @@ done
   echo "error: --timeout must be a positive integer (got: $TIMEOUT_SECS)" >&2
   exit 2
 }
+
+verify_release_dir() {
+  local dir="$1"
+  [[ -d "$dir" ]] || { echo "error: release directory not found: $dir" >&2; return 1; }
+  [[ -f "$dir/SHA256SUMS" ]] || { echo "error: $dir/SHA256SUMS not found" >&2; return 1; }
+  [[ -f "$VERIFY_KEYS" ]] || { echo "error: verify keys not found: $VERIFY_KEYS" >&2; return 1; }
+  if [[ ! -f "$dir/SHA256SUMS.sig" ]]; then
+    echo "error: $dir/SHA256SUMS.sig not found; refusing to finish an unsigned release." >&2
+    echo "Sign SHA256SUMS offline, then verify:" >&2
+    echo "  cargo run --release -p kerosene-release -- sign-sums $dir/SHA256SUMS ~/kerosene-release.key" >&2
+    echo "  tools/build_release.sh --verify-only $dir" >&2
+    return 1
+  fi
+  echo "== Verifying $dir/SHA256SUMS.sig against $VERIFY_KEYS"
+  cargo build --release -q -p kerosene-release
+  ./target/release/kerosene-release verify-sums "$dir/SHA256SUMS" "$dir/SHA256SUMS.sig" "$VERIFY_KEYS"
+  echo "== Checking every file in $dir/SHA256SUMS"
+  (cd "$dir" && sha256sum -c --strict SHA256SUMS)
+}
+
+if [[ -n "$VERIFY_ONLY_DIR" ]]; then
+  verify_release_dir "$VERIFY_ONLY_DIR"
+  echo "== Release directory $VERIFY_ONLY_DIR is signed and verified."
+  exit 0
+fi
 
 # 1. Hard gate: web/dist MUST already be built and validly signed offline.
 MANIFEST="web/dist/kerosene-manifest.json"
@@ -417,7 +453,9 @@ fi
 )
 
 echo
-echo "== Built and verified release artifacts in $OUT_DIR"
+echo "== Built release artifacts in $OUT_DIR"
 ls -lh "$OUT_DIR"
 echo
 cat "$OUT_DIR/SHA256SUMS"
+echo
+verify_release_dir "$OUT_DIR"

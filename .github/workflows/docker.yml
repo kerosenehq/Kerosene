@@ -55,7 +55,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           base="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
-          assets=(SHA256SUMS "kerosene-v$VERSION-linux-x86_64.tar.gz" "kerosene-v$VERSION-linux-arm64.tar.gz")
+          assets=(SHA256SUMS SHA256SUMS.sig "kerosene-v$VERSION-linux-x86_64.tar.gz" "kerosene-v$VERSION-linux-arm64.tar.gz")
           for _ in $(seq 1 60); do
             missing=0
             for asset in "${assets[@]}"; do
@@ -67,7 +67,7 @@ jobs:
             echo "release v$VERSION is not published with all assets yet; waiting"
             sleep 30
           done
-          echo "::error::release v$VERSION has no published tarballs and SHA256SUMS after 30 minutes"
+          echo "::error::release v$VERSION has no published tarballs, SHA256SUMS and SHA256SUMS.sig after 30 minutes"
           exit 1
 
       # :<version> always. :<major>.<minor> only if no newer patch of that

@@ -1,3 +1,7 @@
-# The Dockerfile fetches the release tarball and verifies SHA256SUMS, so no
-# repository files need to be sent in the Docker build context.
+# The Dockerfile fetches the release tarball and verifies SHA256SUMS.sig
+# against the committed release public keys, so only those PEM keys need to
+# be sent in the Docker build context.
 *
+!docs/release-keys/ed25519.pem
+!docs/release-keys/ml-dsa-65.pem
+!docs/release-keys/ml-dsa-87.pem
