@@ -58,8 +58,14 @@ if [[ -z "$DROP_CANARY_BIN" ]]; then
   cargo build --release -q -p kerosene --example drop_canary
   DROP_CANARY_BIN="$PWD/target/release/examples/drop_canary"
 fi
+SETUP_CANARY_BIN="${KEROSENE_SETUP_CANARY_BIN:-}"
+if [[ -z "$SETUP_CANARY_BIN" ]]; then
+  cargo build --release -q -p kerosene --example setup_canary
+  SETUP_CANARY_BIN="$PWD/target/release/examples/setup_canary"
+fi
 WORK="$PWD/target/canary"
 DATA="$WORK/data"
+SETUP_DATA="$WORK/setup-data"
 BACKUP="$WORK/backup"
 SRC="$WORK/src"          # plaintext inputs, not scanned
 EXPORT="$WORK/export"    # deliberate plaintext export, not scanned
@@ -83,11 +89,14 @@ trap cleanup EXIT
 rand() { od -An -N12 -tx1 /dev/urandom | tr -d ' \n'; }
 MARK="KCANARY$(rand)"
 PMARK="KPASSWD$(rand)"
+SMARK="KSETUPW$(rand)"
 DMARK="KDEVKEY$(rand)"
 PASS="pw-$PMARK-ğüş"
+SETUP_PASS="setup-$SMARK-ğüş"
 NEWPASS="new-$PMARK-2"
 DPASS="dev-$DMARK-ğ"
 ROTATED_PHRASE=""
+SETUP_CODE=""
 FAILED=0
 
 step() { printf '\n== %s\n' "$*"; }
@@ -113,7 +122,10 @@ fill() { yes "$1" | head -c "$2" > "$3" || true; } # yes dies of SIGPIPE by desi
 
 scan() { # scan LABEL: grep every scanned location for all markers and rotated recovery words
   local label="$1" hits=0 d
-  local -a grep_args=(-e "$MARK" -e "$PMARK" -e "$DMARK")
+  local -a grep_args=(-e "$MARK" -e "$PMARK" -e "$SMARK" -e "$DMARK")
+  if [[ -n "$SETUP_CODE" ]]; then
+    grep_args+=(-e "$SETUP_CODE")
+  fi
   if [[ -n "$ROTATED_PHRASE" ]]; then
     local -a rwords
     read -r -a rwords <<<"$ROTATED_PHRASE"
@@ -125,7 +137,7 @@ scan() { # scan LABEL: grep every scanned location for all markers and rotated r
       grep_args+=(-e "$((i + 1)). ${rwords[i]}")
     done
   fi
-  for d in "$DATA" "$BACKUP" /tmp /var/tmp /dev/shm "${TMPDIR:-/tmp}" "${XDG_RUNTIME_DIR:-/tmp}"; do
+  for d in "$DATA" "$SETUP_DATA" "$BACKUP" /tmp /var/tmp /dev/shm "${TMPDIR:-/tmp}" "${XDG_RUNTIME_DIR:-/tmp}"; do
     [[ -d "$d" ]] || continue
     local found
     found=$(grep -rlaF -D skip "${grep_args[@]}" "$d" 2>/dev/null | grep -v "^$SRC/" | grep -v "^$EXPORT/" || true)
@@ -386,6 +398,41 @@ if [[ "${CANARY_PLANT:-0}" == 1 && $memrc == 0 ]]; then
 fi
 rm -f "$EXPORT"/* "$WORK/client.json"
 kill "$SERVER"; wait "$SERVER" 2>/dev/null || true   # SIGTERM locks the vault
+
+step "browser setup mode: setup code and password never leak to logs, disk, server RAM or swap"
+SETUP_PORT=18446
+SETUP_URL="https://localhost:$SETUP_PORT"
+SETUP_LOG="$WORK/setup-serve.log"
+"$BIN" --data "$SETUP_DATA" "${LOCK[@]}" serve --listen 127.0.0.1:$SETUP_PORT > "$SETUP_LOG" 2>&1 &
+SERVER=$!
+for _ in $(seq 1 100); do
+  curl -s --cacert "$SETUP_DATA/tls/ca.crt" "$SETUP_URL/api/status" > /dev/null 2>&1 && break
+  sleep 0.1
+done
+SETUP_CODE=$(k "$SETUP_DATA" setup-code --url "$SETUP_URL" 2>/dev/null | awk '$1 == "Setup" && $2 == "code:" { print $3; exit }')
+[[ -n "$SETUP_CODE" ]] || fail "setup-code printed no code"
+if grep -qaF "$SETUP_CODE" "$SETUP_LOG"; then fail "setup code leaked into server log"; fi
+SETUP_HTTP=$("$SETUP_CANARY_BIN" --code-fd 3 --password-fd 4 3< <(line "$SETUP_CODE") 4< <(line "$SETUP_PASS") \
+  | curl -s -o /dev/null -w '%{http_code}' --cacert "$SETUP_DATA/tls/ca.crt" \
+      -H 'x-kerosene: 1' -H 'content-type: application/octet-stream' --data-binary @- "$SETUP_URL/api/setup")
+[[ "$SETUP_HTTP" == 200 ]] || fail "POST /api/setup answered $SETUP_HTTP"
+[[ ! -e "$SETUP_DATA/setup-code" ]] || fail "setup-code file was not removed after setup"
+AFTER_HTTP=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$SETUP_DATA/tls/ca.crt" \
+  -H 'x-kerosene: 1' -H 'content-type: application/octet-stream' --data-binary '0123456789abcdef' "$SETUP_URL/api/setup/check")
+[[ "$AFTER_HTTP" == 404 ]] || fail "POST /api/setup/check after setup answered $AFTER_HTTP (expected 404)"
+set +e
+setup_memout=$(MARKERS="$SMARK $SETUP_CODE" "$PY" -I tools/memscan.py "$SERVER")
+setup_memrc=$?
+set -e
+echo "setup server: $setup_memout"
+if [[ $setup_memrc -eq 1 ]]; then
+  fail "the server's memory holds the setup password or setup code after setup"
+fi
+kill "$SERVER"; wait "$SERVER" 2>/dev/null || true
+SERVER=""
+if grep -qaF -e "$SETUP_CODE" -e "$SMARK" "$SETUP_LOG"; then fail "setup server log holds code or password"; fi
+k "$SETUP_DATA" --password-fd 3 verify --quick 3< <(line "$SETUP_PASS") | tail -1 | grep -q OK || fail "CLI verify failed on browser-setup vault"
+scan "after browser setup"
 
 step "final scan"
 if [[ "${CANARY_PLANT:-0}" == 1 ]]; then

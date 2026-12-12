@@ -119,5 +119,8 @@ wait $SERVER $TAMPER $HWSRV 2>/dev/null || true
 # Signed online backups: 7-day stale banner, Back up now, delete+backup,
 # scheduled snapshot -> browser signing on unlock, verify --deep, restore + serve.
 node tools/ui/backups.mjs "$B" "$W/backups" "$PASS"
+# Browser vault setup: setup mode, setup-code, /setup -> /, recovery phrase check,
+# upload, lock, unlock, and CLI `kerosene verify`.
+node tools/ui/browser_setup.mjs "$B" "$W/browser-setup" "$PASS"
 tools/ui/albums.sh
 echo "screenshots in $W/shots and target/ui-albums/shots"
