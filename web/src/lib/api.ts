@@ -177,6 +177,27 @@ let roots: { files: Id; photos: Id } | null = null;
 export const api = {
   devices: () => server<DeviceSetup>('GET', '/api/devices'),
   status: () => server<Status>('GET', '/api/status'),
+  /** Signed web app version from `/kerosene-manifest.json`, or null if unsigned. */
+  manifestVersion: async (): Promise<string | null> => {
+    try {
+      const resp = await fetch('/kerosene-manifest.json', {
+        credentials: 'same-origin',
+        cache: 'no-cache',
+      });
+      if (!resp.ok) return null;
+      const ct = resp.headers.get('content-type') ?? '';
+      if (!ct.includes('json')) return null;
+      const env = (await resp.json()) as { body?: unknown };
+      if (typeof env.body !== 'string') return null;
+      const raw = atob(env.body);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      const body = JSON.parse(new TextDecoder().decode(bytes)) as { version?: unknown };
+      return typeof body.version === 'string' && body.version.trim() ? body.version.trim() : null;
+    } catch {
+      return null;
+    }
+  },
   storage: () => server<Storage>('GET', '/api/storage'),
 
   /** After a page load: true if this tab can carry on without the password. */

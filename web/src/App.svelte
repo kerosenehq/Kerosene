@@ -16,12 +16,14 @@
   let entering = $state(false);
   let notice = $state('');
   let version = $state('');
+  let appVersion = $state<string | null>(null);
   let params = $state<string | null>(null);
   let hwFactor = $state<HwFactorPublic | null>(null);
 
   async function refreshStatus() {
     try {
       const s = await api.status();
+      version = s.version;
       params = s.params;
       hwFactor = s.hw_factor ?? null;
     } catch {
@@ -58,6 +60,9 @@
   onMount(() => {
     if (setupPage) return;
     void start();
+    void api.manifestVersion().then((v) => {
+      appVersion = v;
+    });
     const offLocked = onLocked(() => {
       if (phase === 'unlocked' && !notice) notice = t.lockedOut;
       phase = 'locked';
@@ -124,6 +129,8 @@
   <Drive
     hw2faOn={!!hwFactor}
     {entering}
+    {version}
+    {appVersion}
     onStatusChange={() => void refreshStatus()}
     onLock={() => {
       phase = 'locked';

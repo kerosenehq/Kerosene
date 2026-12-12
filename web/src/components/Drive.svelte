@@ -48,11 +48,15 @@
   let {
     hw2faOn = false,
     entering = false,
+    version = '',
+    appVersion = null,
     onStatusChange,
     onLock,
   }: {
     hw2faOn?: boolean;
     entering?: boolean;
+    version?: string;
+    appVersion?: string | null;
     onStatusChange?: () => void;
     onLock: () => void;
   } = $props();
@@ -1107,6 +1111,17 @@
             >
               <Icon name="alert" size={20} />{t.lockEverything}
             </button>
+            <hr />
+            <div class="pop-version" data-testid="settings-version">
+              <div class="pop-version-row">
+                <span>{t.serverVersion}</span>
+                <span>{version ? `v${version}` : '—'}</span>
+              </div>
+              <div class="pop-version-row">
+                <span>{t.webAppVersion}</span>
+                <span>{appVersion ? `v${appVersion}` : t.unsignedBuild}</span>
+              </div>
+            </div>
           </div>
         {/if}
       </div>
@@ -2312,6 +2327,20 @@
 
   .panic-item {
     color: var(--danger, #e05252);
+  }
+  .pop-version {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px 10px 6px;
+    color: var(--ink-3);
+    font-size: 12px;
+  }
+  .pop-version-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    font-variant-numeric: tabular-nums;
   }
   .failed-banner {
     display: flex;
