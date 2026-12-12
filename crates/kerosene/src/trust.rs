@@ -6,8 +6,7 @@
 //! `update-ca-trust` (OS store); adds no NSS crate dependency.
 
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,6 +19,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use sha2::{Digest, Sha256};
 
+use crate::remote::Http;
 use crate::secrets::anyhow_lite::Result;
 
 const CERTUTIL_MISSING_MSG: &str = "certutil not found on PATH. Install the NSS tools package first \
@@ -62,11 +62,13 @@ pub fn run(opts: &TrustOptions) -> Result<()> {
         if opts.system {
             require_root()?;
         } else {
+            require_non_root()?;
             ensure_certutil()?;
         }
 
         let pem = fetch_ca_pem(url)?;
         verify_ca_pem_fingerprint(&pem, &expected_fp)?;
+        verify_server_chains_to_ca(url, &pem)?;
         let nick = nickname_for(&expected_fp);
 
         if opts.system {
@@ -191,106 +193,26 @@ impl ServerCertVerifier for BootstrapCaFetchVerifier {
     }
 }
 
-fn parse_https_host_port(url: &str) -> Result<(String, u16)> {
-    let rest = url
-        .strip_prefix("https://")
-        .ok_or("URL must start with https://")?
-        .trim_end_matches('/');
-    let host_port = rest.split('/').next().unwrap_or(rest);
-    if let Some(after_open) = host_port.strip_prefix('[') {
-        let (h, tail) = after_open.split_once(']').ok_or("malformed IPv6 host in URL")?;
-        let port = match tail.strip_prefix(':') {
-            Some(p) => p.parse::<u16>().map_err(|_| "bad port in URL")?,
-            None if tail.is_empty() => 443,
-            None => return Err("malformed URL".into()),
-        };
-        Ok((h.to_owned(), port))
-    } else if let Some((h, p)) = host_port.rsplit_once(':') {
-        Ok((h.to_owned(), p.parse::<u16>().map_err(|_| "bad port in URL")?))
-    } else {
-        Ok((host_port.to_owned(), 443))
-    }
-}
-
 fn fetch_ca_pem(url: &str) -> Result<Vec<u8>> {
-    let (host, port) = parse_https_host_port(url)?;
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let algs = provider.signature_verification_algorithms;
-    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(BootstrapCaFetchVerifier { algs }))
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-
-    let sni = ServerName::try_from(host.clone()).map_err(|_| "invalid server name in URL")?;
-    let addr = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|e| format!("could not resolve {host}:{port}: {e}"))?
-        .next()
-        .ok_or("could not resolve server address")?;
-    let timeout = Duration::from_secs(10);
-    let tcp = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("could not connect to {addr}: {e}"))?;
-    tcp.set_read_timeout(Some(timeout))?;
-    tcp.set_write_timeout(Some(timeout))?;
-
-    let conn = rustls::ClientConnection::new(Arc::new(cfg), sni)?;
-    let mut tls = rustls::StreamOwned::new(conn, tcp);
-    let host_header = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-    let req = format!("GET /ca.crt HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
-    tls.write_all(req.as_bytes())?;
-
-    // Limit to 64 KiB; a PEM CA cert is ~700 bytes.
-    let mut raw = Vec::new();
-    let mut limited = tls.take(64 * 1024);
-    let _ = limited.read_to_end(&mut raw);
-
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("incomplete HTTP response from /ca.crt")?;
-    let head = std::str::from_utf8(&raw[..sep]).map_err(|_| "invalid HTTP headers")?;
-    let status = head.lines().next().unwrap_or("");
-    if !status.contains(" 200 ") {
-        return Err(format!("GET /ca.crt failed: {status}").into());
-    }
-    let body = &raw[sep + 4..];
-    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        decode_chunked_bytes(body)
-    } else {
-        Ok(body.to_vec())
-    }
+    let algs = rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms;
+    let mut http = Http::new_bootstrap(url, Arc::new(BootstrapCaFetchVerifier { algs }))?
+        .with_timeout(Duration::from_secs(10));
+    http.request("GET", "/ca.crt", &[], None, &[])
 }
 
-fn decode_chunked_bytes(mut input: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    while !input.is_empty() {
-        let Some(pos) = input.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let len_str = std::str::from_utf8(&input[..pos])
-            .map_err(|_| "invalid chunk header")?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let len = usize::from_str_radix(len_str, 16).map_err(|_| "invalid chunk length")?;
-        if len == 0 {
-            break;
-        }
-        let rest = &input[pos + 2..];
-        if rest.len() < len {
-            return Err("truncated chunked body".into());
-        }
-        out.extend_from_slice(&rest[..len]);
-        input = rest[len..].strip_prefix(b"\r\n").unwrap_or(&rest[len..]);
-    }
-    Ok(out)
+/// Verifies that the server at `url` presents a TLS certificate chain signed by
+/// the fingerprint-checked CA and valid for `url`'s host/IP.
+fn verify_server_chains_to_ca(url: &str, ca_pem: &[u8]) -> Result<()> {
+    let cert_file = write_temp_cert(ca_pem)?;
+    let res = (|| -> Result<()> {
+        let mut http = Http::new(url, &cert_file)?.with_timeout(Duration::from_secs(10));
+        http.request("GET", "/ca.crt", &[], None, &[])?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(&cert_file);
+    res.map_err(|e| {
+        format!("the server certificate at {url} does not chain to the fetched CA (check --url): {e}").into()
+    })
 }
 
 fn require_root() -> Result<()> {
@@ -299,6 +221,18 @@ fn require_root() -> Result<()> {
         return Err("--system requires root privileges (re-run with sudo)".into());
     }
     Ok(())
+}
+
+pub(crate) fn check_user_mode_uid(euid: u32) -> Result<()> {
+    if euid == 0 {
+        return Err("run without sudo for your browsers, or add --system for the system store".into());
+    }
+    Ok(())
+}
+
+fn require_non_root() -> Result<()> {
+    // SAFETY: geteuid has no preconditions.
+    check_user_mode_uid(unsafe { libc::geteuid() })
 }
 
 fn command_exists(name: &str) -> bool {
@@ -478,6 +412,7 @@ fn install_nss(pem: &[u8], nick: &str) -> Result<()> {
 }
 
 fn remove_nss(fp_hex: Option<&str>) -> Result<()> {
+    require_non_root()?;
     ensure_certutil()?;
     let home = user_home()?;
     let mut stores = Vec::new();
@@ -642,6 +577,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kerosene-trust-test-{label}-{hex}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn user_mode_refuses_root_uid() {
+        let err = check_user_mode_uid(0).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "run without sudo for your browsers, or add --system for the system store"
+        );
+        check_user_mode_uid(1000).unwrap();
     }
 
     #[test]

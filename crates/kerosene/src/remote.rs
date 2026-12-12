@@ -80,18 +80,35 @@ impl Clone for Http {
 }
 
 impl Http {
-    /// `url` is `https://host:port`; `ca` the PEM CA certificate.
-    pub fn new(url: &str, ca: &Path) -> Result<Http> {
+    fn parse_url(url: &str) -> Result<(String, u16, ServerName<'static>)> {
         let rest = url
             .strip_prefix("https://")
             .ok_or_else(|| err("the URL must start with https://"))?
             .trim_end_matches('/');
-        let (host, port) = match rest.rsplit_once(':') {
-            Some((h, p)) if !h.ends_with(']') || h.starts_with('[') => {
-                (h.to_owned(), p.parse().map_err(|_| err("bad port"))?)
-            }
-            _ => (rest.to_owned(), 443),
+        let host_port = rest.split('/').next().unwrap_or(rest);
+        let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+            let (h, tail) = after_open
+                .split_once(']')
+                .ok_or_else(|| err("malformed IPv6 host"))?;
+            let p = match tail.strip_prefix(':') {
+                Some(ps) => ps.parse().map_err(|_| err("bad port"))?,
+                None if tail.is_empty() => 443,
+                None => return Err(err("malformed URL")),
+            };
+            (format!("[{h}]"), p)
+        } else if let Some((h, p)) = host_port.rsplit_once(':') {
+            (h.to_owned(), p.parse().map_err(|_| err("bad port"))?)
+        } else {
+            (host_port.to_owned(), 443)
         };
+        let name = ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']').to_owned())
+            .map_err(|_| err("bad host name"))?;
+        Ok((host, port, name))
+    }
+
+    /// `url` is `https://host:port`; `ca` the PEM CA certificate.
+    pub fn new(url: &str, ca: &Path) -> Result<Http> {
+        let (host, port, name) = Self::parse_url(url)?;
         let mut roots = rustls::RootCertStore::empty();
         for cert in CertificateDer::pem_file_iter(ca).map_err(|e| err(format!("{}: {e}", ca.display())))? {
             roots.add(cert.map_err(|e| err(format!("{}: {e}", ca.display())))?)?;
@@ -102,8 +119,33 @@ impl Http {
             .with_root_certificates(roots)
             .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let name = ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']').to_owned())
-            .map_err(|_| err("bad host name"))?;
+        Ok(Http {
+            host,
+            port,
+            name,
+            config: Arc::new(config),
+            connect_timeout: None,
+            read_timeout: Duration::from_secs(600),
+            cookie: None,
+            conn: None,
+        })
+    }
+
+    /// Bootstrap-only constructor using a custom certificate verifier. Used
+    /// ONLY by `kerosene trust` for the initial `/ca.crt` download before the
+    /// downloaded CA is verified against the user-supplied SHA-256 fingerprint.
+    pub fn new_bootstrap(
+        url: &str,
+        verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    ) -> Result<Http> {
+        let (host, port, name) = Self::parse_url(url)?;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Http {
             host,
             port,
