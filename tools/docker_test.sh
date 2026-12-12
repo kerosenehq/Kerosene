@@ -146,4 +146,23 @@ if ! echo "$LOGS" | grep -Eq '^sandbox: landlock (FullyEnforced|PartiallyEnforce
   exit 1
 fi
 
+echo "== Running kerosene doctor inside container"
+DOC_JSON="$(docker run --rm "${DOCKER_HARDENED[@]}" "$TAG" doctor --url "https://127.0.0.1:${TLS_PORT}" --json)"
+echo "$DOC_JSON"
+python3 -I - "$DOC_JSON" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1])
+assert r["ok"] is True, r
+assert r["docker"] is True, r
+ids = {c["id"]: c["status"] for c in r["checks"]}
+assert "service" not in ids and "unit_file" not in ids, f"systemd checks should be skipped in Docker: {ids}"
+assert ids["version"] == "OK", ids
+assert ids["addresses"] == "OK", ids
+assert ids["cert_expiry"] == "OK", ids
+assert ids["memlock"] == "OK", ids
+assert ids["landlock"] in ("OK", "WARN"), ids
+assert ids["disk_space"] in ("OK", "WARN"), ids
+assert ids["backups"] in ("OK", "WARN"), ids
+PY
+
 echo "== Docker test passed"

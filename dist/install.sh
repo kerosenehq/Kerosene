@@ -19,6 +19,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BINARY=""
 UNIT=""
 DATA_DIR="/var/lib/kerosene"
+DATA_DIR_EXPLICIT=0
 LISTENS=()
 USE_TAILSCALE=0
 UPGRADE=0
@@ -35,7 +36,7 @@ while [[ $# -gt 0 ]]; do
       BINARY="$2"; shift 2 ;;
     --data)
       [[ $# -ge 2 ]] || { echo "error: --data requires a directory" >&2; exit 2; }
-      DATA_DIR="$2"; shift 2 ;;
+      DATA_DIR="$2"; DATA_DIR_EXPLICIT=1; shift 2 ;;
     --listen)
       [[ $# -ge 2 ]] || { echo "error: --listen requires HOST:PORT" >&2; exit 2; }
       LISTENS+=("$2"); shift 2 ;;
@@ -359,6 +360,18 @@ wait_for_startup() {
   return 1
 }
 
+run_doctor() {
+  local args=()
+  if [[ "$DATA_DIR_EXPLICIT" -eq 1 || "$UPGRADE" -eq 0 ]]; then
+    args+=(--data "$DATA_DIR")
+  fi
+  echo
+  echo "== Running kerosene doctor"
+  if ! /usr/local/bin/kerosene "${args[@]}" doctor; then
+    echo "warning: kerosene doctor reported issues above" >&2
+  fi
+}
+
 DROPIN_DIR="/etc/systemd/system/kerosene.service.d"
 DROPIN="$DROPIN_DIR/10-install.conf"
 HAS_DROPIN=0
@@ -452,8 +465,10 @@ if [[ "$UPGRADE" -eq 1 ]]; then
     INVOCATION_ID="$(systemctl show -p InvocationID --value kerosene.service)"
     wait_for_startup "$INVOCATION_ID" "$(expected_listen_count)"
     echo "== Upgrade complete; kerosene.service is running."
+    run_doctor
   else
     echo "== Upgrade complete (kerosene.service was stopped; start it with: sudo systemctl start kerosene)"
+    run_doctor
   fi
   exit 0
 fi
@@ -567,3 +582,4 @@ echo
 echo "  Reminder: open your listening port (default 8443/tcp) on your LAN firewall"
 echo "  if enabled, and set a DHCP reservation on your router so this machine's LAN"
 echo "  IP stays fixed."
+run_doctor

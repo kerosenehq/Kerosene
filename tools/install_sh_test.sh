@@ -191,4 +191,8 @@ grep -q '^Add a device: scan this code' <<< "$QR"
 grep -q '████████' <<< "$QR"
 ! grep -q '^sandbox:' <<< "$QR"
 
+# 7. install.sh invokes `kerosene doctor` at the end of install and upgrade.
+grep -q '^run_doctor()' "$INSTALL_SH"
+[[ "$(grep -c '^[[:space:]]*run_doctor$' "$INSTALL_SH")" -ge 3 ]]
+
 echo "install_sh_test: all checks passed"
