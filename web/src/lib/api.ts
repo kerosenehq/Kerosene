@@ -121,6 +121,7 @@ async function server<T>(method: string, path: string): Promise<T> {
 export type DeviceSetup = { fingerprint: string; links: { address: string; url: string; qr: string | null }[] };
 
 export type Status = {
+  setup?: boolean;
   unlocked: boolean;
   session: boolean;
   version: string;
@@ -205,6 +206,16 @@ export const api = {
     const ok = await vault.resume(s.params, s.session);
     if (ok) roots = await vault.call('roots');
     return ok;
+  },
+  checkSetupCode: (code: string) => vault.checkSetupCode(code),
+  setupVault: async (code: string, password: string) => {
+    const r = await vault.setupVault(code, password);
+    roots = await vault.call('roots');
+    return r;
+  },
+  finishSetup: async () => {
+    await vault.finishSetup();
+    if (!roots) roots = await vault.call('roots');
   },
   unlock: async (password: string, params: string, hwSecret?: Uint8Array) => {
     await vault.unlock(password, params, hwSecret);

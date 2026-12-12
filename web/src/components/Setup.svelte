@@ -35,6 +35,7 @@
 
   const frag = new URLSearchParams(location.hash.slice(1));
   const expected = (frag.get('fp') ?? '').toLowerCase().replace(/[^0-9a-f]/g, '');
+  let setupCode = $state((frag.get('code') ?? '').trim());
   let check = $state<'checking' | 'match' | 'mismatch' | 'nocode' | 'failed'>('checking');
   let actual = $state('');
   let anchorPinned = $state(false);
@@ -43,6 +44,9 @@
 
   const pretty = (hex: string) => hex.toUpperCase().match(/../g)?.join(':') ?? '';
   let canDownload = $derived(check === 'match' || check === 'nocode');
+  let openHref = $derived(
+    check === 'match' && setupCode ? `/#fp=${actual}&code=${encodeURIComponent(setupCode)}` : '/'
+  );
   let trustCommand = $derived(
     actual ? `kerosene trust --url ${location.origin} --fingerprint ${pretty(actual)}` : ''
   );
@@ -52,11 +56,22 @@
       URL.revokeObjectURL(mobileconfigUrl);
       mobileconfigUrl = null;
     }
+    setupCode = '';
   }
 
   onDestroy(revokeMobileconfig);
 
   onMount(async () => {
+    // Scrub any one-time setup code from the URL fragment so it does not sit
+    // in the address bar or browser history.
+    if (setupCode) {
+      try {
+        const clean = expected ? `#fp=${expected}` : '';
+        history.replaceState(null, '', location.pathname + location.search + clean);
+      } catch {
+        /* ignore */
+      }
+    }
     try {
       const pem = await (await fetch('/ca.crt', { cache: 'no-store' })).text();
       const b64 = pem.replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
@@ -164,14 +179,14 @@
         <li>Tap <strong>{t.setupDownloadProfile}</strong> above and tap <strong>Allow</strong>.</li>
         <li>Open <strong>Settings → Profile Downloaded → Install</strong> (the profile is unsigned; it installs only this CA).</li>
         <li>Open <strong>Settings → General → About → Certificate Trust Settings</strong> and turn on full trust for <strong>Kerosene local CA</strong>.</li>
-        <li>Return here and <a href="/">open Kerosene</a>.</li>
+        <li>Return here and <a href={openHref}>open Kerosene</a>.</li>
       </ol>
     {:else if selectedOs === 'mac'}
       <ol class="steps">
         <li>Click <strong>{t.setupDownloadProfile}</strong> above and open <code>kerosene-ca.mobileconfig</code>.</li>
         <li>Open <strong>System Settings → General → Device Management</strong> (or <strong>Profiles</strong>) and install <strong>Kerosene</strong>.</li>
         <li>Open <strong>Keychain Access</strong>, double-click <strong>Kerosene local CA</strong>, and set SSL to <strong>Always Trust</strong>.</li>
-        <li>Restart your browser and <a href="/">open Kerosene</a>.</li>
+        <li>Restart your browser and <a href={openHref}>open Kerosene</a>.</li>
       </ol>
     {:else if selectedOs === 'linux'}
       <ol class="steps">
@@ -186,7 +201,7 @@
             </div>
           {/if}
         </li>
-        <li>Restart your browser and <a href="/">open Kerosene</a>.</li>
+        <li>Restart your browser and <a href={openHref}>open Kerosene</a>.</li>
         <li>
           Without the <code>kerosene</code> CLI, download
           <a class:disabled={!canDownload} href={canDownload ? '/ca.crt' : undefined} download="kerosene-ca.crt">kerosene-ca.crt</a>
@@ -201,7 +216,7 @@
           <a class="inline-btn" class:disabled={!canDownload} href={canDownload ? '/ca.crt' : undefined} download="kerosene-ca.crt">kerosene-ca.crt</a>.
         </li>
         <li>Open <strong>Settings → Security and privacy → More security settings → Encryption and credentials → Install a certificate → CA certificate</strong> and pick <code>kerosene-ca.crt</code>.</li>
-        <li>In Firefox, also enable <strong>Use third-party root certificates</strong>, then <a href="/">open Kerosene</a>.</li>
+        <li>In Firefox, also enable <strong>Use third-party root certificates</strong>, then <a href={openHref}>open Kerosene</a>.</li>
       </ol>
     {:else}
       <ol class="steps">
@@ -211,12 +226,12 @@
           and open it.
         </li>
         <li>Click <strong>Install Certificate → Local Machine → Trusted Root Certification Authorities</strong>.</li>
-        <li>Restart your browser and <a href="/">open Kerosene</a>.</li>
+        <li>Restart your browser and <a href={openHref}>open Kerosene</a>.</li>
       </ol>
     {/if}
 
     <div class="open-row">
-      <a class="btn" href="/">{t.setupOpen}</a>
+      <a class="btn" href={openHref}>{t.setupOpen}</a>
     </div>
   </div>
 </div>

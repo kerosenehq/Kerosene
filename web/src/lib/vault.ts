@@ -276,6 +276,20 @@ export const vault = {
     return true;
   },
 
+  async checkSetupCode(code: string): Promise<void> {
+    await call('checkSetupCode', { code });
+  },
+
+  async setupVault(code: string, password: string): Promise<{ words: string[] }> {
+    const r = await call<{ bundle: string; words: string[] }>('setupVault', { code, password });
+    store('session', BUNDLE, r.bundle);
+    return { words: r.words };
+  },
+
+  async finishSetup(): Promise<void> {
+    await startServiceWorker();
+  },
+
   async unlock(password: string, params: string, hwSecret?: Uint8Array): Promise<void> {
     const args: Record<string, unknown> = { password, params, seen: seenOf(vaultOf(params)) };
     const transfer: Transferable[] = [];

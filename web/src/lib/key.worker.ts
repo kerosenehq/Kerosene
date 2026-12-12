@@ -13,7 +13,19 @@
 // only their effect) and the session secret (from the server, to reopen
 // the reload bundle). The buffers that carried them are zeroed after use.
 
-import init, { Core, Media, Upload, Zip, blob_header_len, media_extensions, passphrase, password_bits, qr_svg } from '../wasm/kerosene_wasm.js';
+import init, {
+  Core,
+  Media,
+  Upload,
+  Zip,
+  blob_header_len,
+  build_setup,
+  media_extensions,
+  parse_setup_code,
+  passphrase,
+  password_bits,
+  qr_svg,
+} from '../wasm/kerosene_wasm.js';
 import wasmUrl from '../wasm/kerosene_wasm_bg.wasm?url';
 import { IntegrityError, verifiedWasm } from './wasm';
 
@@ -391,6 +403,42 @@ async function ingestDrop(): Promise<{ ingested: number; failedUnlocks: number }
     return await ingestDropInner();
   } finally {
     dropIngesting = false;
+  }
+}
+
+async function checkSetupCode(code: string): Promise<object> {
+  await ready;
+  const raw = parse_setup_code(code);
+  try {
+    await request('POST', '/api/setup/check', raw as BufferSource, 'application/octet-stream');
+    return {};
+  } finally {
+    raw.fill(0);
+  }
+}
+
+async function setupVault(code: string, password: string): Promise<{ bundle: string; words: string[] }> {
+  await ready;
+  const raw = parse_setup_code(code);
+  let built: { body: Uint8Array; words: string[] } | null = null;
+  try {
+    built = build_setup(raw, password, Date.now()) as { body: Uint8Array; words: string[] };
+    let params: string;
+    try {
+      const r = await request('POST', '/api/setup', built.body as BufferSource, 'application/octet-stream');
+      const data = (await r.json()) as { params?: string };
+      if (!data.params) throw new Failure(502, 'server did not return vault parameters');
+      params = data.params;
+    } finally {
+      built.body.fill(0);
+    }
+    const { bundle } = await unlock(password, params, null);
+    return { bundle, words: built.words };
+  } catch (e) {
+    built?.words?.fill('');
+    throw e;
+  } finally {
+    raw.fill(0);
   }
 }
 
@@ -1169,6 +1217,10 @@ async function handle(port: Port, m: Msg): Promise<unknown> {
     case 'state':
       await ready;
       return { unlocked: !!core?.unlocked && core.seq > 0 };
+    case 'checkSetupCode':
+      return checkSetupCode(a.code);
+    case 'setupVault':
+      return setupVault(a.code, a.password);
     case 'unlock':
     case 'unlockRecovery': {
       const r = m.op === 'unlock' ? await unlock(a.password, a.params, a.seen, a.hwSecret) : await unlockRecovery(a.phrase, a.params, a.seen);
@@ -1257,8 +1309,10 @@ async function handle(port: Port, m: Msg): Promise<unknown> {
       return write((c) => c.prune_versions(Date.now()));
     }
     case 'passphrase':
+      await ready;
       return { passphrase: passphrase() };
     case 'passwordBits': {
+      await ready;
       const [bits, weakBelow] = password_bits(a.password);
       return { bits, weakBelow };
     }

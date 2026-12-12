@@ -22,7 +22,7 @@ use kerosene_crypto::{
     BLOB_HEADER_LEN, BackupManifest, BlobDecryptor, BlobEncryptor, BlobId, CHUNK_SIZE, Ciphertext, DeviceId,
     DeviceRole, DeviceRoster, DropUpload, FileKey, HwFactorParams, KdfParams, LogEntry, LogEvent, NodeId,
     Password, PasswordKeys, PublicParams, RecoveryKey, RosterDigest, VaultHeader, VaultKeys, blob_file_len,
-    hash_blob_list,
+    create_vault, hash_blob_list,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1954,6 +1954,153 @@ impl Reader {
         out.fill(0);
         Ok(arr)
     }
+}
+
+/// Parses a formatted (or ungrouped, case-insensitive) 26-character RFC 4648
+/// base32 setup code into its 16 raw bytes. Rejects invalid characters, wrong
+/// length, or non-zero trailing padding bits.
+#[wasm_bindgen]
+pub fn parse_setup_code(text: &str) -> Result<Uint8Array, JsError> {
+    let mut vals = [0u8; 26];
+    let mut count = 0usize;
+    for ch in text.chars() {
+        if ch == '-' || ch.is_ascii_whitespace() {
+            continue;
+        }
+        if count >= 26 {
+            return Err(JsError::new("invalid setup code"));
+        }
+        let upper = ch.to_ascii_uppercase();
+        let v = match upper {
+            'A'..='Z' => (upper as u8) - b'A',
+            '2'..='7' => (upper as u8) - b'2' + 26,
+            _ => return Err(JsError::new("invalid setup code")),
+        };
+        vals[count] = v;
+        count += 1;
+    }
+    if count != 26 {
+        vals.fill(0);
+        return Err(JsError::new("invalid setup code"));
+    }
+    let mut out = [0u8; 16];
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut idx = 0usize;
+    for &v in &vals {
+        buf = (buf << 5) | u32::from(v);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out[idx] = ((buf >> bits) & 0xff) as u8;
+            idx += 1;
+        }
+    }
+    vals.fill(0);
+    if idx != 16 || (buf & ((1 << bits) - 1)) != 0 {
+        out.fill(0);
+        return Err(JsError::new("invalid setup code"));
+    }
+    let arr = Uint8Array::from(&out[..]);
+    out.fill(0);
+    Ok(arr)
+}
+
+/// Builds the complete length-prefixed binary `POST /api/setup` body inside
+/// WebAssembly memory:
+/// - calibrates Argon2id at 256 MiB and 1 lane targeting ~1 s (exact same
+///   `KdfParams::calibrate` floor as `kerosene init`, never lower),
+/// - creates the 6-slot vault header (password, recovery, both verifiers,
+///   drop key epoch 1, vault signing key epoch 1), matching `Vault::init`,
+/// - builds the initial root-folder write (`Files` + `Photos`, state counter 1),
+/// - frames `code(16) || server_key(32) || u32be(header_len) || header || u32be(write_len) || write`,
+/// - returns `{ body: Uint8Array, words: string[] }` (caller wipes `body`
+///   immediately after POST).
+#[wasm_bindgen]
+pub fn build_setup(code_bytes: &[u8], password: &str, now_ms: f64) -> Result<JsValue, JsError> {
+    if code_bytes.len() != 16 {
+        return Err(JsError::new("setup code must be 16 bytes"));
+    }
+    let now = whole(now_ms)? as i64;
+    let start_ms = js_sys::Date::now();
+    let params = KdfParams::calibrate(core::time::Duration::from_secs(1), || {
+        let elapsed = (js_sys::Date::now() - start_ms).max(0.0);
+        core::time::Duration::from_millis(elapsed as u64)
+    })
+    .map_err(js)?;
+
+    let pw = Password::new(password).map_err(js)?;
+    let new = create_vault(&mut rng(), &pw, params).map_err(js)?;
+    let mut header = new.header;
+    let pk = header
+        .public_params()
+        .ok_or_else(|| JsError::new("new header missing password slot"))?
+        .derive(&pw)
+        .map_err(js)?;
+    header
+        .set_verifiers(&new.keys, &pk, Some(&new.recovery))
+        .map_err(js)?;
+    header.set_drop_key(&new.keys, 1).map_err(js)?;
+    header.set_vault_sign_key(&new.keys, 1).map_err(js)?;
+
+    let tree = Tree::empty();
+    let mut edit = tree.edit(now);
+    edit.create_roots().map_err(js)?;
+    let prepared = edit.finish(&new.keys, &mut rng()).map_err(js)?;
+    let w = &prepared.write;
+    let write_json = json!({
+        "base_seq": w.base_seq,
+        "upserts": w.upserts.iter().map(|u| json!({
+            "id": hex(u.id.as_bytes()),
+            "tag": B64.encode(u.name_tag),
+            "record": B64.encode(&u.record),
+        })).collect::<Vec<_>>(),
+        "deletes": Vec::<String>::new(),
+        "state": B64.encode(&w.state),
+    })
+    .to_string();
+
+    let hdr_ct = header.to_bytes();
+    let hdr_bytes = hdr_ct.as_bytes();
+    let write_bytes = write_json.as_bytes();
+    let server_key = new.keys.server_key().map_err(js)?;
+    if server_key.as_slice().len() != 32 {
+        return Err(JsError::new("unexpected server key length"));
+    }
+
+    let total = 16 + 32 + 4 + hdr_bytes.len() + 4 + write_bytes.len();
+    let mut framed = vec![0u8; total];
+    let mut pos = 0usize;
+    framed[pos..pos + 16].copy_from_slice(code_bytes);
+    pos += 16;
+    framed[pos..pos + 32].copy_from_slice(server_key.as_slice());
+    pos += 32;
+    framed[pos..pos + 4].copy_from_slice(&(hdr_bytes.len() as u32).to_be_bytes());
+    pos += 4;
+    framed[pos..pos + hdr_bytes.len()].copy_from_slice(hdr_bytes);
+    pos += hdr_bytes.len();
+    framed[pos..pos + 4].copy_from_slice(&(write_bytes.len() as u32).to_be_bytes());
+    pos += 4;
+    framed[pos..pos + write_bytes.len()].copy_from_slice(write_bytes);
+
+    let body_arr = Uint8Array::from(&framed[..]);
+    framed.fill(0);
+
+    let phrase = new.recovery.phrase().map_err(js)?;
+    let words = js_sys::Array::new_with_length(24);
+    let mut word_buf = SecretBuf::new(32).map_err(js)?;
+    for (i, word) in phrase.words().enumerate() {
+        word_buf.resize(0).map_err(js)?;
+        word_buf.extend_from_slice(word.as_bytes()).map_err(js)?;
+        let s = core::str::from_utf8(word_buf.as_slice()).map_err(js)?;
+        words.set(i as u32, JsValue::from_str(s));
+    }
+
+    let obj = js_sys::Object::new();
+    js_sys::Reflect::set(&obj, &JsValue::from_str("body"), &body_arr)
+        .map_err(|_| JsError::new("set body"))?;
+    js_sys::Reflect::set(&obj, &JsValue::from_str("words"), &words).map_err(|_| JsError::new("set words"))?;
+    Ok(obj.into())
 }
 
 /// A new passphrase of seven words from the BIP-39 list (77 bits), for the

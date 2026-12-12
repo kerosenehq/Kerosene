@@ -8,11 +8,12 @@
   import Unlock from './components/Unlock.svelte';
   import Drive from './components/Drive.svelte';
   import Setup from './components/Setup.svelte';
+  import BrowserSetup from './components/BrowserSetup.svelte';
 
   // /setup is for a device being added: no vault, no session needed.
   const setupPage = location.pathname === '/setup';
 
-  let phase = $state<'loading' | 'locked' | 'unlocked'>('loading');
+  let phase = $state<'loading' | 'setup' | 'locked' | 'unlocked'>('loading');
   let entering = $state(false);
   let notice = $state('');
   let version = $state('');
@@ -42,6 +43,10 @@
     version = s.version;
     params = s.params;
     hwFactor = s.hw_factor ?? null;
+    if (s.setup) {
+      phase = 'setup';
+      return;
+    }
     try {
       phase = (await api.resume(s)) ? 'unlocked' : 'locked';
     } catch (e) {
@@ -105,6 +110,23 @@
     uploads.resumeLocked();
     setTimeout(() => (entering = false), 1000);
   }
+
+  async function setupComplete() {
+    try {
+      await api.finishSetup();
+      void refreshStatus();
+      unlocked();
+    } catch (e) {
+      notice =
+        e instanceof VaultError && e.status === 495
+          ? t.untrustedCertificate
+          : e instanceof Error && e.message.includes('service worker')
+            ? t.noServiceWorker
+            : t.unlockFailed;
+      phase = 'locked';
+      void refreshStatus();
+    }
+  }
 </script>
 
 <!-- Shared SVG gradients for obsidian folder glyphs -->
@@ -125,6 +147,8 @@
 
 {#if setupPage}
   <Setup />
+{:else if phase === 'setup'}
+  <BrowserSetup {version} onComplete={setupComplete} />
 {:else if phase === 'unlocked'}
   <Drive
     hw2faOn={!!hwFactor}
