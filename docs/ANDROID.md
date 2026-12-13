@@ -147,7 +147,7 @@ fingerprint:
 Check a downloaded APK before installing:
 
 ```sh
-apksigner verify --print-certs kerosene-v1.1.0-android.apk
+apksigner verify --print-certs kerosene-v1.2.0-android.apk
 ```
 
 ## Install and update with Obtainium

@@ -16,14 +16,14 @@ A self-hosted encrypted drive for files and photos: one Linux machine at home ho
 
 For a complete step-by-step walkthrough — verifying downloads, installing with systemd or Docker, creating your vault in the browser, trusting the local CA on each device, Android photo backup, backups, and troubleshooting — read **[docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)**.
 
-Download the Linux release tarball (`x86_64` or `arm64`), `SHA256SUMS`, and `SHA256SUMS.sig` from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0), verify before unpacking, and run `install.sh`:
+Download the Linux release tarball (`x86_64` or `arm64`), `SHA256SUMS`, and `SHA256SUMS.sig` from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.2.0), verify before unpacking, and run `install.sh`:
 
 - **Upgrading from 1.2.0 or later (strong check):** use your already-installed `kerosene` binary (which compiles in the Ed25519, ML-DSA-65, and ML-DSA-87 release keys) before unpacking anything:
 
   ```sh
-  kerosene verify-release SHA256SUMS SHA256SUMS.sig kerosene-v1.1.0-linux-x86_64.tar.gz
-  tar -xf kerosene-v1.1.0-linux-x86_64.tar.gz
-  cd kerosene-v1.1.0-linux-x86_64
+  kerosene verify-release SHA256SUMS SHA256SUMS.sig kerosene-v1.2.0-linux-x86_64.tar.gz
+  tar -xf kerosene-v1.2.0-linux-x86_64.tar.gz
+  cd kerosene-v1.2.0-linux-x86_64
   sudo ./install.sh --upgrade
   ```
 
@@ -43,7 +43,7 @@ Prefer Docker on Linux? Start in browser setup mode with [`compose.yaml`](compos
 
 1. **Create or unlock your vault:** if you used `--browser-setup` or Docker, open the link/QR from `kerosene setup-code` to create the vault in your browser and save your 24-word recovery phrase; otherwise open the URL printed by `install.sh` and unlock with your `init` password.
 2. **Trust the local CA on each device:** use the setup page's Apple `.mobileconfig` profile (iPhone/iPad/macOS), `kerosene trust` on Linux, or the native Android APK ([docs/ANDROID.md](docs/ANDROID.md), no OS CA setup needed). See [docs/DEVICES.md](docs/DEVICES.md).
-3. **Install Kerosene Verify** from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0) on desktop browsers (Firefox `.xpi` or Chromium unpacked `.zip`) to verify web app release signatures before code runs.
+3. **Install Kerosene Verify** from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.2.0) on desktop browsers (Firefox `.xpi` or Chromium unpacked `.zip`) to verify web app release signatures before code runs.
 4. **Configure backups and run `sudo kerosene doctor`** to verify your installation — full walkthrough in [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md).
 
 ## Away from home
@@ -159,7 +159,7 @@ Release signing (`kerosene-release`, in `crates/kerosene-release`):
 
     kerosene-release keygen release.key release-public.json   # once, offline; keep release.key secret
     npm --prefix web run build
-    kerosene-release sign web/dist release.key 1.1.0           # before building the server, which embeds web/dist
+    kerosene-release sign web/dist release.key 1.2.0           # before building the server, which embeds web/dist
     kerosene-release sign-sums SHA256SUMS release.key          # signs SHA256SUMS -> SHA256SUMS.sig (all three keys)
     tools/build_extension.sh release-public.json out/          # out/chromium, out/firefox
 

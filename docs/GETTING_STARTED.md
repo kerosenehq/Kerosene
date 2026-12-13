@@ -7,13 +7,13 @@ with your computers and phone backing up photos end to end.
 
 Download the Linux release tarball for your architecture (`x86_64` or `arm64`),
 `SHA256SUMS`, and `SHA256SUMS.sig` from
-[Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0):
+[Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.2.0):
 
 ```sh
 # x86_64 (replace x86_64 with arm64 on ARM64)
-curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.1.0/kerosene-v1.1.0-linux-x86_64.tar.gz
-curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.1.0/SHA256SUMS
-curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.1.0/SHA256SUMS.sig
+curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.2.0/kerosene-v1.2.0-linux-x86_64.tar.gz
+curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.2.0/SHA256SUMS
+curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.2.0/SHA256SUMS.sig
 ```
 
 ### First install (no trusted binary yet)
@@ -38,7 +38,7 @@ On **Debian 13** (or any system with OpenSSL 3.5+), check all three signatures
 
 ```sh
 for k in ed25519.pem ml-dsa-65.pem ml-dsa-87.pem; do
-  curl -fLO "https://raw.githubusercontent.com/kerosenehq/kerosene/main/docs/release-keys/$k"
+  curl -fLO "https://raw.githubusercontent.com/kerosenehq/kerosene/v1.2.0/docs/release-keys/$k"
 done
 sha256sum ed25519.pem ml-dsa-65.pem ml-dsa-87.pem
 
@@ -70,9 +70,9 @@ unpacking anything from the new release. It checks all three signatures against
 the release public keys compiled into it, then checks the tarball digest:
 
 ```sh
-kerosene verify-release SHA256SUMS SHA256SUMS.sig kerosene-v1.1.0-linux-x86_64.tar.gz
-tar -xf kerosene-v1.1.0-linux-x86_64.tar.gz
-cd kerosene-v1.1.0-linux-x86_64
+kerosene verify-release SHA256SUMS SHA256SUMS.sig kerosene-v1.2.0-linux-x86_64.tar.gz
+tar -xf kerosene-v1.2.0-linux-x86_64.tar.gz
+cd kerosene-v1.2.0-linux-x86_64
 sudo ./install.sh --upgrade
 ```
 
@@ -92,8 +92,8 @@ Unpack the verified tarball and run `install.sh`.
 To create your vault in the browser, pass `--browser-setup`:
 
 ```sh
-tar -xf kerosene-v1.1.0-linux-x86_64.tar.gz
-cd kerosene-v1.1.0-linux-x86_64
+tar -xf kerosene-v1.2.0-linux-x86_64.tar.gz
+cd kerosene-v1.2.0-linux-x86_64
 sudo ./install.sh --browser-setup
 ```
 
@@ -211,8 +211,8 @@ For manual certificate installation without helpers, see
 
 ## 5. Set up the Android app and phone photo backup
 
-1. Download `kerosene-android.apk` from
-   [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0) (or
+1. Download `kerosene-v1.2.0-android.apk` from
+   [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.2.0) (or
    configure automatic updates with Obtainium — see
    [docs/ANDROID.md](ANDROID.md#install-and-update-with-obtainium)).
 2. On your computer, unlock Kerosene and open **Settings → Add a device**.
@@ -228,7 +228,7 @@ For manual certificate installation without helpers, see
 
 Because a browser loads the web app from the server it protects you from,
 install the **Kerosene Verify** extension from
-[Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0) on your
+[Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.2.0) on your
 desktop browsers:
 
 - **Firefox**: open `kerosene-verify-firefox.xpi` (signed by Mozilla).
