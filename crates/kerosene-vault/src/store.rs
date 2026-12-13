@@ -187,9 +187,11 @@ impl Store {
                 _lock: lock,
             };
             store.apply(first_write)?;
-            // Close the SQLCipher handle first so WAL is checkpointed while we
-            // still hold `vault.lock`, then commit with atomic `vault.header`.
-            let Store { _lock: lock, .. } = store;
+            // Close the SQLCipher connection explicitly (checkpointing WAL)
+            // while still holding `vault.lock`, then commit with atomic
+            // `vault.header` and release the lock last.
+            let Store { db, _lock: lock, .. } = store;
+            db.close().map_err(|(_, e)| Error::from(e))?;
             write_atomic(dir, HEADER, &header.to_bytes())?;
             fsync_dir(dir)?;
             drop(lock);
