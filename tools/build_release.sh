@@ -7,12 +7,13 @@
 #   This script NEVER touches a private release signing key. Sign web/dist
 #   offline first:
 #     npm --prefix web ci && npm --prefix web run build
-#     cargo run --release -p kerosene-release -- sign web/dist ~/kerosene-release.key <version>
+#     cargo run --release -p kerosene-release -- sign [--v2] web/dist <keyfile> <version>
 #   This script refuses to run unless web/dist/kerosene-manifest.json exists
 #   and cryptographically verifies against extension/release-public.json, and
 #   refuses to finish until SHA256SUMS.sig exists and verifies against it.
 #   After building, sign SHA256SUMS offline and run --verify-only DIR:
-#     cargo run --release -p kerosene-release -- sign-sums <out>/SHA256SUMS ~/kerosene-release.key
+#     cargo run --release -p kerosene-release -- sign-sums <out>/SHA256SUMS <keyfile>
+#     (the keyfile must be the 96-byte one: Ed25519 + ML-DSA-65 + ML-DSA-87; a 64-byte keyfile is refused)
 #     tools/build_release.sh --verify-only <out>
 #
 # Usage:
@@ -51,7 +52,7 @@ IMAGE_TAG="kerosene-release-builder:ubuntu22.04"
 RUNTIME_IMAGE="ubuntu:22.04"
 
 usage() {
-  sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -96,7 +97,8 @@ verify_release_dir() {
   if [[ ! -f "$dir/SHA256SUMS.sig" ]]; then
     echo "error: $dir/SHA256SUMS.sig not found; refusing to finish an unsigned release." >&2
     echo "Sign SHA256SUMS offline, then verify:" >&2
-    echo "  cargo run --release -p kerosene-release -- sign-sums $dir/SHA256SUMS ~/kerosene-release.key" >&2
+    echo "  cargo run --release -p kerosene-release -- sign-sums $dir/SHA256SUMS <keyfile>" >&2
+    echo "  (the keyfile must be the 96-byte one: Ed25519 + ML-DSA-65 + ML-DSA-87; a 64-byte keyfile is refused)" >&2
     echo "  tools/build_release.sh --verify-only $dir" >&2
     return 1
   fi
@@ -119,7 +121,7 @@ if [[ ! -f "$MANIFEST" ]]; then
   echo "error: $MANIFEST not found." >&2
   echo "Build and sign web/dist offline first:" >&2
   echo "  npm --prefix web ci && npm --prefix web run build" >&2
-  echo "  cargo run --release -p kerosene-release -- sign web/dist ~/kerosene-release.key <version>" >&2
+  echo "  cargo run --release -p kerosene-release -- sign [--v2] web/dist <keyfile> <version>" >&2
   exit 1
 fi
 [[ -f "$VERIFY_KEYS" ]] || { echo "error: verify keys not found: $VERIFY_KEYS" >&2; exit 1; }
