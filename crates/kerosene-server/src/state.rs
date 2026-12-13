@@ -326,12 +326,13 @@ impl AppState {
         st.verify_code(candidate, Instant::now())
     }
 
-    /// Atomically verifies the setup code, creates the vault (`Store::create_in_setup_dir`),
-    /// applies the initial write (`Files` + `Photos` roots and state counter 1),
-    /// deletes `setup-code`, and leaves setup mode in the locked state.
+    /// Atomically verifies the setup code, creates the vault and applies the
+    /// initial write (`Store::create_setup_vault`, writing `vault.header` last
+    /// as the crash-safety commit point), deletes `setup-code`, and leaves
+    /// setup mode in the locked state.
     ///
-    /// If any step fails, removes all newly created vault artifacts so the
-    /// directory stays cleanly in setup mode.
+    /// If any step fails before commit, newly created vault artifacts are
+    /// rolled back so the directory stays cleanly in setup mode.
     pub async fn complete_setup(
         &self,
         candidate: &[u8; 16],
@@ -374,21 +375,8 @@ impl AppState {
             if dir.join("vault.header").exists() {
                 return Err(kerosene_vault::Error::NotEmpty);
             }
-            let store = match Store::create_in_setup_dir(&dir, &header, server_key.as_slice()) {
-                Ok(s) => s,
-                Err(kerosene_vault::Error::NotEmpty) => return Err(kerosene_vault::Error::NotEmpty),
-                Err(e) => {
-                    Store::rollback_setup_artifacts(&dir);
-                    return Err(e);
-                }
-            };
-            if let Err(e) = store.apply(&first_write) {
-                drop(store);
-                Store::rollback_setup_artifacts(&dir);
-                return Err(e);
-            }
+            Store::create_setup_vault(&dir, &header, server_key.as_slice(), &first_write)?;
             // Leave the server locked; the browser now unlocks via the normal two-step flow.
-            drop(store);
             remove_code_file(&dir);
             Ok(())
         })

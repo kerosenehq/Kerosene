@@ -1625,25 +1625,7 @@ fn serve(
         kerosene_server::setup::remove_code_file(&cli.data);
         None
     } else {
-        if cli.data.join("index.db").exists() || cli.data.join("blobs").exists() {
-            return Err(format!(
-                "vault.header is missing, but vault data already exists in {}; refusing to enter setup mode",
-                cli.data.display()
-            )
-            .into());
-        }
-        if !cli.data.exists() {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::create_dir_all(&cli.data)?;
-            std::fs::set_permissions(&cli.data, std::fs::Permissions::from_mode(0o700))?;
-        }
-        if !cli.data.join("tls/server.crt").exists() {
-            let fp = kerosene_server::tls::generate(&cli.data, &kerosene_server::tls::default_names())?;
-            eprintln!("created TLS certificates (CA fingerprint {fp})");
-        }
-        let code = kerosene_server::setup::generate_code();
-        kerosene_server::setup::write_code_file(&cli.data, &code)?;
-        Some(code)
+        Some(kerosene_server::setup::prepare_setup_dir(&cli.data)?)
     };
     if !cli.data.join("tls/server.crt").exists() {
         let fp = kerosene_server::tls::generate(&cli.data, &kerosene_server::tls::default_names())?;

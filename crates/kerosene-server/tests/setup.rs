@@ -264,3 +264,116 @@ async fn setup_framing_slowdown_rollback_and_cli_compat() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn interrupted_setup_crash_recovers_and_orphan_index_is_refused() {
+    set_lock_policy(LockPolicy::BestEffort);
+
+    // 1. Simulate a crash right before atomic `vault.header` commit:
+    //    `index.db` + applied roots + `blobs/` (empty subdirs) + `staging/` +
+    //    `vault.lock` + `setup-code` exist, but `vault.header` does not.
+    let dir = scratch("crash-recover");
+    kerosene_server::tls::generate(&dir, &["localhost".to_owned(), "127.0.0.1".to_owned()]).unwrap();
+    let old_code = kerosene_server::setup::prepare_setup_dir(&dir).unwrap();
+    let pw = Password::new("crash-recovery-test-password").unwrap();
+    let params = KdfParams::new(256 * 1024, 1, 1).unwrap();
+    let (hdr, sk, valid_write) = build_valid_setup_artifacts(&pw, params);
+
+    // Create full vault via Store::create_setup_vault, then remove ONLY
+    // `vault.header` while leaving `setup-code` in place to simulate power
+    // loss just before the atomic header rename.
+    let dummy_pw = Password::new("crash-recovery-dummy").unwrap();
+    let dummy_new = create_vault(&mut os_rng(), &dummy_pw, params).unwrap();
+    let tree = Tree::empty();
+    let mut edit = tree.edit(1_700_000_000_000);
+    edit.create_roots().unwrap();
+    let dummy_write = edit.finish(&dummy_new.keys, &mut os_rng()).unwrap().write;
+    kerosene_vault::Store::create_setup_vault(
+        &dir,
+        &kerosene_crypto::VaultHeader::parse(&hdr).unwrap(),
+        &sk,
+        &dummy_write,
+    )
+    .unwrap();
+    std::fs::remove_file(dir.join("vault.header")).unwrap();
+    assert!(dir.join("index.db").exists());
+    assert!(dir.join("blobs").is_dir());
+    assert!(dir.join(SETUP_CODE_FILE).exists());
+
+    // Restarting `serve` calls `prepare_setup_dir`: rolls back interrupted
+    // setup artifacts and writes a fresh setup code.
+    let fresh_code = kerosene_server::setup::prepare_setup_dir(&dir).unwrap();
+    assert_ne!(&*fresh_code, &*old_code);
+    assert!(!dir.join("index.db").exists());
+    assert!(!dir.join("blobs").exists());
+    assert!(dir.join("tls/ca.crt").exists());
+
+    // A second setup using the fresh code succeeds and opens with the CLI.
+    let fresh_raw = *fresh_code;
+    let app = kerosene_server::router(AppState::new_with_setup(
+        Config {
+            data_dir: dir.clone(),
+            allowed_hosts: ["localhost".to_owned()].into(),
+            idle_lock: Duration::from_secs(600),
+            listen: vec!["127.0.0.1:8443".parse().unwrap()],
+            backup_dir: None,
+            backup_every: None,
+            backup_keep: 7,
+            drop_quota: kerosene_vault::DEFAULT_DROP_QUOTA,
+        },
+        Some(fresh_code),
+    ));
+    let (st, _, _) = send(
+        &app,
+        "POST",
+        "/api/setup",
+        frame_setup(&fresh_raw, &sk, &hdr, &valid_write),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let vault = Vault::open(
+        &dir,
+        Unlock::Password(&pw),
+        &OpenOptions {
+            seen_dir: None,
+            enforce_kdf_floor: true,
+            accept_older_state: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(vault.tree().seq(), 1);
+    assert!(verify(&vault, false, 1, &mut |_, _| {}).unwrap().is_ok());
+
+    // 2. A directory with `index.db` and NO `setup-code` MUST still be refused.
+    let orphan_dir = scratch("orphan-index");
+    std::fs::write(orphan_dir.join("index.db"), b"partial").unwrap();
+    let err = kerosene_server::setup::prepare_setup_dir(&orphan_dir).unwrap_err();
+    assert!(
+        err.contains("refusing to enter setup mode"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        orphan_dir.join("index.db").exists(),
+        "orphan index.db must not be deleted"
+    );
+
+    // 3. A directory with `setup-code` AND an actual file inside `blobs/` MUST be refused.
+    let populated_dir = scratch("populated-blobs");
+    let _ = kerosene_server::setup::prepare_setup_dir(&populated_dir).unwrap();
+    std::fs::create_dir_all(populated_dir.join("blobs/00")).unwrap();
+    std::fs::write(populated_dir.join("blobs/00/deadbeef"), b"blob").unwrap();
+    std::fs::write(populated_dir.join("index.db"), b"idx").unwrap();
+    let err = kerosene_server::setup::prepare_setup_dir(&populated_dir).unwrap_err();
+    assert!(
+        err.contains("refusing to enter setup mode"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        populated_dir.join("blobs/00/deadbeef").exists(),
+        "real blob must never be deleted"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&orphan_dir);
+    let _ = std::fs::remove_dir_all(&populated_dir);
+}

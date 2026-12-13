@@ -170,6 +170,57 @@ pub fn remove_code_file(data_dir: &Path) {
     }
 }
 
+/// Prepares `data_dir` to enter setup mode when `vault.header` does not exist:
+/// - If `setup-code` is present and the directory holds only clean
+///   interrupted-setup artifacts (`index.db*`, `vault.lock`, `vault.header.tmp`,
+///   and empty-of-files `blobs/` + `staging/`), rolls those artifacts back so
+///   an interrupted setup recovers cleanly.
+/// - Otherwise, refuses if any vault data (`index.db`, `blobs`, `staging`,
+///   `vault.lock`, `vault.roster`, `drop`) already exists.
+/// - Creates `data_dir` (`0700`) if missing, generates a fresh 128-bit setup
+///   code, writes `DATA/setup-code` (`0600`), and returns the code.
+pub fn prepare_setup_dir(data_dir: &Path) -> Result<Zeroizing<[u8; 16]>, String> {
+    if data_dir.join("vault.header").exists() {
+        return Err(format!(
+            "vault.header already exists in {}; refusing to enter setup mode",
+            data_dir.display()
+        ));
+    }
+    if data_dir.join(SETUP_CODE_FILE).exists()
+        && kerosene_vault::Store::has_only_interrupted_setup_artifacts(data_dir)
+            .map_err(|e| format!("inspect {}: {e}", data_dir.display()))?
+    {
+        kerosene_vault::Store::rollback_setup_artifacts(data_dir);
+    }
+    let has_leftovers = [
+        "index.db",
+        "index.db-wal",
+        "index.db-shm",
+        "blobs",
+        "staging",
+        "vault.lock",
+        "vault.roster",
+        "drop",
+    ]
+    .iter()
+    .any(|name| data_dir.join(name).exists());
+    if has_leftovers {
+        return Err(format!(
+            "vault.header is missing, but vault data already exists in {}; refusing to enter setup mode",
+            data_dir.display()
+        ));
+    }
+    if !data_dir.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(data_dir).map_err(|e| format!("create {}: {e}", data_dir.display()))?;
+        fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod {}: {e}", data_dir.display()))?;
+    }
+    let code = generate_code();
+    write_code_file(data_dir, &code).map_err(|e| format!("write setup-code: {e}"))?;
+    Ok(code)
+}
+
 /// Outcome of checking a setup code against [`SetupState`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupCodeError {

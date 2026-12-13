@@ -95,6 +95,22 @@ fn upload_path(store: &BlobStore, id: &BlobId) -> PathBuf {
     store.staging_path(&format!("upload-{id}.part"))
 }
 
+fn dir_has_any_non_dir(dir: &Path) -> Result<bool> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        for entry in fs::read_dir(&cur).ctx("read setup artifact directory")? {
+            let entry = entry.ctx("read setup artifact entry")?;
+            let ft = entry.file_type().ctx("stat setup artifact entry")?;
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Checks a blob file's header and length before the index takes it in.
 fn check_blob_file(path: &Path, blob: &BlobId) -> Result<u64> {
     let file = File::open(path).ctx("open new blob")?;
@@ -118,10 +134,21 @@ impl Store {
         Self::create_unchecked(dir, header, server_key, true)
     }
 
-    /// Creates an empty E2EE vault in a setup-mode data directory that may
-    /// already hold `tls/`, `setup-code`, and `kerosene.pid` (and nothing else).
-    /// Refuses if any vault file or unknown entry is already present.
-    pub fn create_in_setup_dir(dir: &Path, header: &VaultHeader, server_key: &[u8]) -> Result<Store> {
+    /// Creates a new E2EE vault in a setup-mode data directory (which may
+    /// already hold `tls/`, `setup-code`, and `kerosene.pid`, and nothing else)
+    /// and applies `first_write` before writing `vault.header` atomically.
+    ///
+    /// `vault.header` is the crash-safety commit point: if the process fails or
+    /// loses power before `vault.header` is renamed into place, `vault.header`
+    /// is absent while `setup-code` remains, and the next `serve` startup can
+    /// safely roll back the interrupted setup artifacts and re-enter setup mode.
+    /// On any error before commit, newly created artifacts are rolled back.
+    pub fn create_setup_vault(
+        dir: &Path,
+        header: &VaultHeader,
+        server_key: &[u8],
+        first_write: &Write,
+    ) -> Result<()> {
         const ALLOWED: &[&str] = &["tls", "setup-code", "kerosene.pid"];
         match fs::read_dir(dir) {
             Ok(entries) => {
@@ -144,12 +171,39 @@ impl Store {
         }
         // In setup mode `dir` already exists and the server is already inside
         // its Landlock sandbox, which forbids touching `dir`'s parent.
-        Self::create_unchecked(dir, header, server_key, false)
+        let res = (|| -> Result<()> {
+            let lock = take_lock(dir)?;
+            let blob_store = BlobStore::new(dir);
+            blob_store.create_dirs()?;
+            let db = schema::open(&dir.join(INDEX), server_key, true)?;
+            let store = Store {
+                dir: dir.to_path_buf(),
+                header: header.clone(),
+                db,
+                store: blob_store,
+                server_key: SecretBuf::from_slice(server_key)?,
+                key_hash: Sha256::digest(server_key).into(),
+                cleanup: Cleanup::default(),
+                _lock: lock,
+            };
+            store.apply(first_write)?;
+            // Close the SQLCipher handle first so WAL is checkpointed while we
+            // still hold `vault.lock`, then commit with atomic `vault.header`.
+            let Store { _lock: lock, .. } = store;
+            write_atomic(dir, HEADER, &header.to_bytes())?;
+            fsync_dir(dir)?;
+            drop(lock);
+            Ok(())
+        })();
+        if res.is_err() {
+            Self::rollback_setup_artifacts(dir);
+        }
+        res
     }
 
-    /// Removes the vault artifacts created by [`Store::create_in_setup_dir`]
-    /// if the atomic initial write fails, leaving `tls/`, `setup-code`, and
-    /// `kerosene.pid` untouched so the server stays cleanly in setup mode.
+    /// Removes the vault artifacts created during an interrupted or failed
+    /// browser setup, leaving `tls/`, `setup-code`, and `kerosene.pid`
+    /// untouched so the server stays cleanly in setup mode.
     pub fn rollback_setup_artifacts(dir: &Path) {
         for name in [
             HEADER,
@@ -165,6 +219,56 @@ impl Store {
             let _ = fs::remove_dir_all(dir.join(sub));
         }
         let _ = fsync_dir(dir);
+    }
+
+    /// Checks whether a directory with no `vault.header` and a present
+    /// `setup-code` contains only clean interrupted-setup leftovers
+    /// (`index.db`, `index.db-wal`, `index.db-shm`, `vault.lock`,
+    /// `vault.header.tmp`, and `blobs/` + `staging/` containing no files).
+    /// Returns `Ok(true)` if only those artifacts (plus `tls/`, `setup-code`,
+    /// `kerosene.pid`) are present.
+    pub fn has_only_interrupted_setup_artifacts(dir: &Path) -> Result<bool> {
+        const ALLOWED_FILES: &[&str] = &[
+            "setup-code",
+            "kerosene.pid",
+            INDEX,
+            "index.db-wal",
+            "index.db-shm",
+            "vault.lock",
+            "vault.header.tmp",
+        ];
+        if dir.join(HEADER).exists() || !dir.join("setup-code").exists() {
+            return Ok(false);
+        }
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(Error::Io {
+                    context: "read vault directory",
+                    source: e,
+                });
+            }
+        };
+        for entry in entries {
+            let entry = entry.ctx("read vault directory")?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                return Ok(false);
+            };
+            let ft = entry.file_type().ctx("stat vault directory entry")?;
+            match name_str {
+                "tls" if ft.is_dir() => {}
+                "blobs" | "staging" if ft.is_dir() => {
+                    if dir_has_any_non_dir(&entry.path())? {
+                        return Ok(false);
+                    }
+                }
+                s if ALLOWED_FILES.contains(&s) && ft.is_file() => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     fn create_unchecked(

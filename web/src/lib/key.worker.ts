@@ -66,6 +66,7 @@ class Failure extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly retryAfter?: number,
   ) {
     super(message);
   }
@@ -109,7 +110,9 @@ async function request(
       /* not JSON */
     }
     if (r.status === 401 && core?.unlocked && !path.startsWith('/api/unlock')) wipe();
-    throw new Failure(r.status, msg);
+    const retryHeader = r.headers.get('Retry-After');
+    const retryAfter = retryHeader !== null ? Number(retryHeader) : undefined;
+    throw new Failure(r.status, msg, Number.isFinite(retryAfter) ? retryAfter : undefined);
   }
   return r;
 }
@@ -423,12 +426,25 @@ async function setupVault(code: string, password: string): Promise<{ bundle: str
   let built: { body: Uint8Array; words: string[] } | null = null;
   try {
     built = build_setup(raw, password, Date.now()) as { body: Uint8Array; words: string[] };
-    let params: string;
+    let params = '';
     try {
-      const r = await request('POST', '/api/setup', built.body as BufferSource, 'application/octet-stream');
-      const data = (await r.json()) as { params?: string };
-      if (!data.params) throw new Failure(502, 'server did not return vault parameters');
-      params = data.params;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const r = await request('POST', '/api/setup', built.body as BufferSource, 'application/octet-stream');
+          const data = (await r.json()) as { params?: string };
+          if (!data.params) throw new Failure(502, 'server did not return vault parameters');
+          params = data.params;
+          break;
+        } catch (e) {
+          if (e instanceof Failure && e.status === 429 && attempt < 3) {
+            const secs =
+              e.retryAfter !== undefined && e.retryAfter > 0 ? Math.min(e.retryAfter, 5) : 2;
+            await new Promise((resolve) => setTimeout(resolve, secs * 1000));
+            continue;
+          }
+          throw e;
+        }
+      }
     } finally {
       built.body.fill(0);
     }
