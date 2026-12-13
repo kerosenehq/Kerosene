@@ -1628,7 +1628,17 @@ fn serve(
         Some(kerosene_server::setup::prepare_setup_dir(&cli.data)?)
     };
     if !cli.data.join("tls/server.crt").exists() {
-        let fp = kerosene_server::tls::generate(&cli.data, &kerosene_server::tls::default_names())?;
+        let mut names = kerosene_server::tls::default_names();
+        // Inside systemd (`RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`),
+        // `getifaddrs()` cannot open AF_NETLINK; always include every `--listen`
+        // address so the generated server certificate covers them.
+        for addr in listen {
+            let ip = addr.ip().to_string();
+            if !names.contains(&ip) {
+                names.push(ip);
+            }
+        }
+        let fp = kerosene_server::tls::generate(&cli.data, &names)?;
         eprintln!("created TLS certificates (CA fingerprint {fp})");
     }
     let every = if backup_dir.is_some() {
