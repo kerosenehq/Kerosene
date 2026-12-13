@@ -15,7 +15,7 @@
 // 8. Stops the server and runs CLI `kerosene verify` on the browser-made vault
 //    (Tree::load unchanged).
 import { chromium } from 'playwright-core';
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import https from 'node:https';
 import assert from 'node:assert/strict';
@@ -235,13 +235,30 @@ try {
   assert.equal(ver.status, 0, `kerosene verify failed:\n${ver.stdout}\n${ver.stderr}`);
   assert.ok(ver.stdout.includes('OK'), `expected OK in verify output:\n${ver.stdout}`);
 
-  const ls = spawnSync(
+  const exportedPath = `${work}/exported-hello.txt`;
+  const exp = spawnSync(
     bin,
-    ['--data', dataDir, '--state-dir', stateDir, '--allow-unlocked-memory', '--password-fd', '0', 'ls'],
+    [
+      '--data',
+      dataDir,
+      '--state-dir',
+      stateDir,
+      '--allow-unlocked-memory',
+      '--password-fd',
+      '0',
+      'export',
+      exportedPath,
+      '--from',
+      '/browser-setup-hello.txt',
+    ],
     { input: `${password}\n`, encoding: 'utf8' },
   );
-  assert.equal(ls.status, 0, `kerosene ls failed:\n${ls.stdout}\n${ls.stderr}`);
-  assert.ok(ls.stdout.includes('browser-setup-hello.txt'), `uploaded file missing in CLI ls:\n${ls.stdout}`);
+  assert.equal(exp.status, 0, `kerosene export failed:\n${exp.stdout}\n${exp.stderr}`);
+  assert.equal(
+    readFileSync(exportedPath, 'utf8'),
+    'hello from a browser-created Kerosene vault\n',
+    'exported file contents must match uploaded file',
+  );
 
   console.log('browser_setup: PASS');
 } finally {
