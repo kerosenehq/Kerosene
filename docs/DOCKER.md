@@ -1,5 +1,9 @@
 # Running Kerosene in Docker
 
+For the full end-to-end walkthrough (including browser setup, trusting the CA
+on each device, Android photo backup, backups, and troubleshooting), see
+[docs/GETTING_STARTED.md](GETTING_STARTED.md).
+
 Kerosene publishes a server image for `linux/amd64` and `linux/arm64` at
 `ghcr.io/kerosenehq/kerosene`, and ships the `Dockerfile` and `compose.yaml`
 it is built from, so you can also build it yourself on Linux.

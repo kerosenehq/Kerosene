@@ -1,10 +1,13 @@
 # Using Kerosene from other devices on your network
 
+For the full walkthrough from download and install to phone backup and
+troubleshooting, start with [docs/GETTING_STARTED.md](GETTING_STARTED.md).
+
 Kerosene only speaks HTTPS, with a certificate from its own small certificate
-authority (CA), made by `kerosene init`. Each device that opens Kerosene has
-to trust that CA once. The CA's private key was deleted right after it signed
-the server certificate, so trusting it lets a device trust this server and
-nothing else.
+authority (CA), made by `kerosene init` or first-run setup mode. Each device
+that opens Kerosene has to trust that CA once. The CA's private key was
+deleted right after it signed the server certificate, so trusting it lets a
+device trust this server and nothing else.
 
 ## 1. Serve on the LAN address
 

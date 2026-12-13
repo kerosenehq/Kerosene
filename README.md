@@ -14,74 +14,37 @@ A self-hosted encrypted drive for files and photos: one Linux machine at home ho
 
 ## Install
 
-Download the release tarball for your architecture (`x86_64` or `arm64`), `SHA256SUMS`, and `SHA256SUMS.sig` from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0), verify the signature and checksum before unpacking, and run `install.sh`:
+For a complete step-by-step walkthrough — verifying downloads, installing with systemd or Docker, creating your vault in the browser, trusting the local CA on each device, Android photo backup, backups, and troubleshooting — read **[docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)**.
 
-```sh
-# x86_64 (replace x86_64 with arm64 on ARM64)
-curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.1.0/kerosene-v1.1.0-linux-x86_64.tar.gz
-curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.1.0/SHA256SUMS
-curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.1.0/SHA256SUMS.sig
-```
+Download the Linux release tarball (`x86_64` or `arm64`), `SHA256SUMS`, and `SHA256SUMS.sig` from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0), verify before unpacking, and run `install.sh`:
 
-**Upgrading from 1.2.0 or later (strong check):** use your already-installed `kerosene` binary before unpacking anything from the download. It checks all three signatures (Ed25519, ML-DSA-65, and ML-DSA-87) against the release public keys compiled into it, then checks the tarball's SHA-256 (upgrades from `1.1.0` must use the OpenSSL check below, because `1.1.0` does not have `verify-release`):
+- **Upgrading from 1.2.0 or later (strong check):** use your already-installed `kerosene` binary (which compiles in the Ed25519, ML-DSA-65, and ML-DSA-87 release keys) before unpacking anything:
 
-```sh
-kerosene verify-release SHA256SUMS SHA256SUMS.sig kerosene-v1.1.0-linux-x86_64.tar.gz
-tar -xf kerosene-v1.1.0-linux-x86_64.tar.gz
-cd kerosene-v1.1.0-linux-x86_64
-sudo ./install.sh --upgrade
-```
+  ```sh
+  kerosene verify-release SHA256SUMS SHA256SUMS.sig kerosene-v1.1.0-linux-x86_64.tar.gz
+  tar -xf kerosene-v1.1.0-linux-x86_64.tar.gz
+  cd kerosene-v1.1.0-linux-x86_64
+  sudo ./install.sh --upgrade
+  ```
 
-**First install (no trusted binary yet):** check `SHA256SUMS.sig` with stock OpenSSL against the PEM public keys in [`docs/release-keys/`](docs/release-keys/README.md), then check the tarball and install. On a first install, these PEM keys come from the same GitHub repository as the tarball, so this check proves the download matches the keys committed in this repository, not that it is independent of GitHub; the strong check is on upgrades via the installed `kerosene verify-release`. Compare the SHA-256 of each PEM file out of band if you have another copy:
+- **First install (and upgrades from 1.1.0):** verify `SHA256SUMS.sig` with stock OpenSSL against [`docs/release-keys/`](docs/release-keys/README.md) (see [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md#1-download-and-verify-a-release) for exact Debian 13 and Ubuntu 24.04 commands), then unpack and run `sudo ./install.sh` (terminal `init`) or `sudo ./install.sh --browser-setup` (create the vault in the browser). On a first install, these PEM keys come from the same GitHub repository as the tarball, so compare their SHA-256 fingerprints out of band if you have another copy:
 
-| Key file | SHA-256 |
-|---|---|
-| `docs/release-keys/ed25519.pem` | `be34298e8124a3b455f5d1bb2366a2b105548b726581eb782d0dd3c8adadc783` |
-| `docs/release-keys/ml-dsa-65.pem` | `ba000a1c9b52050bdcc39984a0d9b7369719b5e4261ec7069161496848f58543` |
-| `docs/release-keys/ml-dsa-87.pem` | `25a30183fac17e317974251c6619ba4a73a1886db9e8bc11acf239d9ca4d03ac` |
+  | Key file | SHA-256 |
+  |---|---|
+  | `docs/release-keys/ed25519.pem` | `be34298e8124a3b455f5d1bb2366a2b105548b726581eb782d0dd3c8adadc783` |
+  | `docs/release-keys/ml-dsa-65.pem` | `ba000a1c9b52050bdcc39984a0d9b7369719b5e4261ec7069161496848f58543` |
+  | `docs/release-keys/ml-dsa-87.pem` | `25a30183fac17e317974251c6619ba4a73a1886db9e8bc11acf239d9ca4d03ac` |
 
-On **Debian 13** (or any system with OpenSSL 3.5+), verify all three signatures (Ed25519, ML-DSA-65, and ML-DSA-87) before unpacking:
+Requires Linux with `systemd`, Landlock (kernel 5.13+; 6.7+ also restricts TCP), glibc 2.34+, and OpenSSL 3. Tested on x86-64 and ARM64 (CI runs ARM64 builds, Docker, and release tarball checks on real ARM64 hardware; `install.sh` is tested on x86-64). The release tarball does not include `kerosene-media-worker`; if you need `kerosene media`, [build from source](#build-from-source).
 
-```sh
-for k in ed25519.pem ml-dsa-65.pem ml-dsa-87.pem; do
-  curl -fLO "https://raw.githubusercontent.com/kerosenehq/kerosene/main/docs/release-keys/$k"
-done
-sha256sum ed25519.pem ml-dsa-65.pem ml-dsa-87.pem
-
-{ printf 'kerosene release checksums v1\0'; cat SHA256SUMS; } > SHA256SUMS.msg
-sed -n 's/.*"ed25519"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' SHA256SUMS.sig | base64 -d > ed25519.sig
-sed -n 's/.*"ml_dsa_65"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' SHA256SUMS.sig | base64 -d > ml-dsa-65.sig
-sed -n 's/.*"ml_dsa_87"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' SHA256SUMS.sig | base64 -d > ml-dsa-87.sig
-test -s ed25519.sig
-test -s ml-dsa-65.sig
-test -s ml-dsa-87.sig
-openssl pkeyutl -verify -pubin -inkey ed25519.pem -rawin -in SHA256SUMS.msg -sigfile ed25519.sig
-openssl pkeyutl -verify -pubin -inkey ml-dsa-65.pem -rawin -in SHA256SUMS.msg -sigfile ml-dsa-65.sig
-openssl pkeyutl -verify -pubin -inkey ml-dsa-87.pem -rawin -in SHA256SUMS.msg -sigfile ml-dsa-87.sig
-rm -f SHA256SUMS.msg ed25519.sig ml-dsa-65.sig ml-dsa-87.sig
-
-sha256sum -c SHA256SUMS --ignore-missing
-tar -xf kerosene-v1.1.0-linux-x86_64.tar.gz
-cd kerosene-v1.1.0-linux-x86_64
-sudo ./install.sh
-```
-
-On **Ubuntu 24.04**, stock OpenSSL (3.0) checks only Ed25519 (`openssl pkeyutl ... -inkey ed25519.pem`), so the post-quantum signatures (ML-DSA-65 and ML-DSA-87) are not checked. To verify all three signatures before installing on Ubuntu 24.04, run the commands above inside a `debian:trixie-slim` container (`docker run --rm -v "$PWD:/work:ro" debian:trixie-slim ...`), or run `kerosene verify-release` once Kerosene is installed.
-
-Requires Linux with `systemd`, Landlock (kernel 5.13 or later; 6.7 or later also restricts the network), glibc 2.34+, and OpenSSL 3. Tested on x86-64 and ARM64: CI runs every ARM64 build, the Docker image and the latest release's ARM64 tarball on real ARM64 hardware (`install.sh` itself is tested on x86-64). `install.sh` sets up the hardened `kerosene` service on your LAN IP (port 8443), initializes the vault (write down the 24-word recovery phrase), and prints the URL, CA fingerprint, and setup QR code. Pass `--upgrade` on later releases to update the binary and unit without touching your vault or configuration.
-
-The release tarball does not include `kerosene-media-worker`; if you need `kerosene media`, [build from source](#build-from-source).
-
-To run Kerosene in Docker on Linux instead (the `ghcr.io/kerosenehq/kerosene` image, or built locally from the release tarball with `Dockerfile` and `compose.yaml`), see [docs/DOCKER.md](docs/DOCKER.md).
+Prefer Docker on Linux? Start in browser setup mode with [`compose.yaml`](compose.yaml) — see [docs/DOCKER.md](docs/DOCKER.md).
 
 ## First steps
 
-1. Open the URL printed by `install.sh` in your browser and compare the CA fingerprint when asked.
-2. Unlock the vault with the password you chose during `init`.
-3. Add your phone: scan the printed QR code (or Settings → Add a device), or install the Android APK from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0) ([docs/ANDROID.md](docs/ANDROID.md)).
-   To get Android updates automatically with Obtainium, see [docs/ANDROID.md](docs/ANDROID.md#install-and-update-with-obtainium).
-4. On desktop browsers, install **Kerosene Verify** from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0) to check Ed25519 + ML-DSA-65/87 signatures (Firefox: open `kerosene-verify-firefox.xpi`, signed by Mozilla; Chromium: unzip `kerosene-verify-chromium.zip` and load it unpacked in Developer mode).
-5. For manual CA setup or other browsers, see [docs/DEVICES.md](docs/DEVICES.md).
+1. **Create or unlock your vault:** if you used `--browser-setup` or Docker, open the link/QR from `kerosene setup-code` to create the vault in your browser and save your 24-word recovery phrase; otherwise open the URL printed by `install.sh` and unlock with your `init` password.
+2. **Trust the local CA on each device:** use the setup page's Apple `.mobileconfig` profile (iPhone/iPad/macOS), `kerosene trust` on Linux, or the native Android APK ([docs/ANDROID.md](docs/ANDROID.md), no OS CA setup needed). See [docs/DEVICES.md](docs/DEVICES.md).
+3. **Install Kerosene Verify** from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.1.0) on desktop browsers (Firefox `.xpi` or Chromium unpacked `.zip`) to verify web app release signatures before code runs.
+4. **Configure backups and run `sudo kerosene doctor`** to verify your installation — full walkthrough in [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md).
 
 ## Away from home
 
@@ -153,8 +116,11 @@ Settings → Add a device.
 
 | Command | What it does |
 |---|---|
-| `init` | Create a vault; shows the recovery phrase once |
-| `serve` | The web app over HTTPS; starts locked |
+| `init` | Create a vault in the terminal; shows the recovery phrase once |
+| `serve` | Serve the web app over HTTPS; starts locked when a vault exists, or in browser setup mode on an empty data directory |
+| `setup-code` | Print the one-time setup code and QR code while the server is in browser setup mode |
+| `doctor [--json]` | Run non-secret health checks on a server install (service, version, addresses, cert expiry, memlock, Landlock, disk space, backups, unit file) |
+| `trust --url URL --fingerprint FP [--system] [--remove]` | Verify a server's CA fingerprint and install (or remove) it in Linux browser NSS stores or the system trust store |
 | `import <paths>` | Bring in files and folders; re-running resumes. `--photos`: into Photos, photos and videos only |
 | `export <dir>` | Write decrypted copies (a deliberate plaintext export): the whole vault as `<dir>/Files` and `<dir>/Photos`, or one part with `--from /path` or `--photos` |
 | `backup <dir>` | Incremental copy of the vault; stays encrypted |
