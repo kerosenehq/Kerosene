@@ -149,24 +149,40 @@ impl ServerCertVerifier for BootstrapVerifier {
     }
 }
 
+/// Result of trying to fetch and verify a server's CA during pairing.
+pub(crate) enum PairingFetchError {
+    /// DNS resolution or TCP connect failed before any TLS bytes were exchanged.
+    Connect(String),
+    /// Any TLS, certificate, fingerprint or HTTP failure; caller must abort
+    /// without trying fallback addresses.
+    Fatal(MobileError),
+}
+
 /// Downloads `/ca.crt`, verifies `SHA-256(DER) == expected_fp_hex` in constant
 /// time, then verifies a strict TLS 1.3 connection to `/api/status` succeeds
 /// using ONLY that pinned CA. Returns the verified CA PEM text.
-pub(crate) fn fetch_and_verify_ca(url: &str, expected_fp_hex: &str) -> Result<String> {
+pub(crate) fn fetch_and_verify_ca(
+    url: &str,
+    expected_fp_hex: &str,
+) -> std::result::Result<String, PairingFetchError> {
     let clean_fp: String = expected_fp_hex
         .chars()
         .filter(|c| c.is_ascii_hexdigit())
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    let expected = parse_hex32(&clean_fp).ok_or_else(|| MobileError::InvalidInput {
-        detail: "CA fingerprint must be 64 hex characters".into(),
+    let expected = parse_hex32(&clean_fp).ok_or_else(|| {
+        PairingFetchError::Fatal(MobileError::InvalidInput {
+            detail: "CA fingerprint must be 64 hex characters".into(),
+        })
     })?;
-    let (host, port, name) = parse_url(url)?;
+    let (host, port, name) = parse_url(url).map_err(PairingFetchError::Fatal)?;
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut boot_cfg = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| MobileError::Internal {
-            detail: e.to_string(),
+        .map_err(|e| {
+            PairingFetchError::Fatal(MobileError::Internal {
+                detail: e.to_string(),
+            })
         })?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(BootstrapVerifier(provider)))
@@ -183,31 +199,45 @@ pub(crate) fn fetch_and_verify_ca(url: &str, expected_fp_hex: &str) -> Result<St
         drop_token: None,
         conn: None,
     };
-    let pem_bytes = boot.request("GET", "/ca.crt", &[], None, &[])?;
-    let pem = String::from_utf8(pem_bytes).map_err(|_| MobileError::UntrustedCertificate {
-        detail: "/ca.crt is not valid UTF-8 PEM".into(),
+    // Perform TCP connect before TLS so we can distinguish resolve/connect
+    // failures (eligible for fallback) from TLS/cert/HTTP failures (fatal).
+    let tcp = boot.connect_tcp().map_err(PairingFetchError::Connect)?;
+    let conn = boot.handshake_tls(tcp).map_err(PairingFetchError::Fatal)?;
+    boot.conn = Some(conn);
+
+    let pem_bytes = boot
+        .request("GET", "/ca.crt", &[], None, &[])
+        .map_err(PairingFetchError::Fatal)?;
+    let pem = String::from_utf8(pem_bytes).map_err(|_| {
+        PairingFetchError::Fatal(MobileError::UntrustedCertificate {
+            detail: "/ca.crt is not valid UTF-8 PEM".into(),
+        })
     })?;
     let mut ders = Vec::new();
     for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-        ders.push(cert.map_err(|e| MobileError::UntrustedCertificate {
-            detail: format!("invalid /ca.crt PEM: {e}"),
+        ders.push(cert.map_err(|e| {
+            PairingFetchError::Fatal(MobileError::UntrustedCertificate {
+                detail: format!("invalid /ca.crt PEM: {e}"),
+            })
         })?);
     }
     if ders.len() != 1 {
-        return Err(MobileError::UntrustedCertificate {
+        return Err(PairingFetchError::Fatal(MobileError::UntrustedCertificate {
             detail: "/ca.crt must contain exactly one CA certificate".into(),
-        });
+        }));
     }
     let actual: [u8; 32] = Sha256::digest(ders[0].as_ref()).into();
     if !bool::from(actual.ct_eq(&expected)) {
-        return Err(MobileError::UntrustedCertificate {
+        return Err(PairingFetchError::Fatal(MobileError::UntrustedCertificate {
             detail: "downloaded CA certificate does NOT match the scanned QR fingerprint".into(),
-        });
+        }));
     }
 
     // Reconnect with strict pinning to prove the server certificate chains to this CA.
-    let mut pinned = HttpClient::new(url, pem.as_bytes())?;
-    let _ = pinned.json("GET", "/api/status", "")?;
+    let mut pinned = HttpClient::new(url, pem.as_bytes()).map_err(PairingFetchError::Fatal)?;
+    let _ = pinned
+        .json("GET", "/api/status", "")
+        .map_err(PairingFetchError::Fatal)?;
     Ok(pem)
 }
 
@@ -237,17 +267,13 @@ impl HttpClient {
         self.conn = None;
     }
 
-    fn connect(&self) -> Result<Box<Conn>> {
+    fn connect_tcp(&self) -> std::result::Result<TcpStream, String> {
         let bare = self.host.trim_start_matches('[').trim_end_matches(']');
         let addrs: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(&(bare, self.port))
-            .map_err(|e| MobileError::Network {
-                detail: format!("resolve {bare}: {e}"),
-            })?
+            .map_err(|e| format!("resolve failed ({e})"))?
             .collect();
         if addrs.is_empty() {
-            return Err(MobileError::Network {
-                detail: format!("could not resolve {bare}"),
-            });
+            return Err("resolve failed (no address)".into());
         }
         // A `.local` name can resolve to several addresses (an IPv6 link-local
         // one is often listed first) while the server listens on only one of
@@ -263,25 +289,43 @@ impl HttpClient {
                 Err(e) => last_err = Some(e),
             }
         }
-        let tcp = connected.ok_or_else(|| MobileError::Network {
-            detail: format!(
-                "connect failed: {}",
+        let tcp = connected.ok_or_else(|| {
+            format!(
+                "connect failed ({})",
                 last_err.map_or_else(|| "no address".to_string(), |e| e.to_string())
-            ),
+            )
         })?;
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(120)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(120)));
         let _ = tcp.set_nodelay(true);
-        let conn =
+        Ok(tcp)
+    }
+
+    fn handshake_tls(&self, mut tcp: TcpStream) -> Result<Box<Conn>> {
+        let mut conn =
             rustls::ClientConnection::new(Arc::clone(&self.config), self.name.clone()).map_err(|e| {
                 MobileError::UntrustedCertificate {
                     detail: format!("TLS setup failed: {e}"),
                 }
             })?;
+        while conn.is_handshaking() {
+            if let Err(e) = conn.complete_io(&mut tcp) {
+                return Err(MobileError::UntrustedCertificate {
+                    detail: format!("TLS handshake failed: {e}"),
+                });
+            }
+        }
         Ok(Box::new(BufReader::with_capacity(
             256 * 1024,
             rustls::StreamOwned::new(conn, tcp),
         )))
+    }
+
+    fn connect(&self) -> Result<Box<Conn>> {
+        let tcp = self
+            .connect_tcp()
+            .map_err(|detail| MobileError::Network { detail })?;
+        self.handshake_tls(tcp)
     }
 
     pub(crate) fn request(

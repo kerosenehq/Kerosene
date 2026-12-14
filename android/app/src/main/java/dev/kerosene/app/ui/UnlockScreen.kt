@@ -62,6 +62,7 @@ fun UnlockScreen(
     vault: MobileVault,
     paired: PairedServer,
     strongBox: StrongBoxKeyStore,
+    pairingNotice: String? = null,
     onUnlocked: (VaultRoots) -> Unit,
     onUnpair: () -> Unit,
     onPanic: () -> Unit = {},
@@ -196,6 +197,14 @@ fun UnlockScreen(
                 msg,
                 style = MaterialTheme.typography.labelSmall,
                 color = KeroseneDanger,
+            )
+        }
+        pairingNotice?.let { note ->
+            Spacer(Modifier.height(8.dp))
+            Text(
+                note,
+                style = MaterialTheme.typography.bodySmall,
+                color = KeroseneAmber,
             )
         }
 

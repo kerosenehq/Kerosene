@@ -30,6 +30,7 @@ class MainActivity : FragmentActivity() {
     private lateinit var app: KeroseneApp
 
     private var pairedServer by mutableStateOf<PairedServer?>(null)
+    private var pairingNotice by mutableStateOf<String?>(null)
     private var unlockedRoots by mutableStateOf<VaultRoots?>(null)
     private var lastActivityElapsedMs: Long = 0L
     private var panicOpen by mutableStateOf(false)
@@ -60,15 +61,20 @@ class MainActivity : FragmentActivity() {
                     when {
                         srv == null -> PairingScreen(
                             stateDir = app.stateDir,
-                            onPaired = { pairedServer = it },
+                            onPaired = { paired, notice ->
+                                pairedServer = paired
+                                pairingNotice = notice
+                            },
                         )
                         roots == null -> UnlockScreen(
                             activity = this@MainActivity,
                             vault = app.vault,
                             paired = srv,
                             strongBox = app.strongBox,
+                            pairingNotice = pairingNotice,
                             onUnlocked = { r ->
                                 lastActivityElapsedMs = SystemClock.elapsedRealtime()
+                                pairingNotice = null
                                 unlockedRoots = r
                             },
                             onUnpair = ::handleUnpair,
@@ -141,6 +147,7 @@ class MainActivity : FragmentActivity() {
         CameraBackupWorker.cancel(this)
         runCatching { unpairServer(app.stateDir) }
         unlockedRoots = null
+        pairingNotice = null
         pairedServer = null
     }
 }

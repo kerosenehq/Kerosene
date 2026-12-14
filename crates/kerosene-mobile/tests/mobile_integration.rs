@@ -101,7 +101,7 @@ async fn pairing_bad_fingerprint_refused_and_good_succeeds() {
     let err = tokio::task::spawn_blocking({
         let s = state_str.clone();
         let u = srv.url.clone();
-        move || pair_server(s, u, bad_fp, None)
+        move || pair_server(s, u, bad_fp, None, Vec::new())
     })
     .await
     .unwrap()
@@ -122,7 +122,7 @@ async fn pairing_bad_fingerprint_refused_and_good_succeeds() {
         let s = state_str.clone();
         let u = parsed.server_url.clone();
         let f = parsed.ca_fingerprint.clone();
-        move || pair_server(s, u, f, None)
+        move || pair_server(s, u, f, None, Vec::new())
     })
     .await
     .unwrap()
@@ -150,7 +150,7 @@ async fn full_mobile_lifecycle_files_photos_stream_pq_device_and_anchor() {
         let f = srv.ca_fp.clone();
         let pw = pw.to_owned();
         move || {
-            pair_server(s.clone(), u, f, None).unwrap();
+            pair_server(s.clone(), u, f, None, Vec::new()).unwrap();
             let v = MobileVault::new(s);
             let status = v.server_status().unwrap();
             assert!(status.e2ee);
@@ -317,7 +317,7 @@ async fn full_mobile_lifecycle_files_photos_stream_pq_device_and_anchor() {
             t_cost: anchor.t_cost,
         };
         move || {
-            pair_server(s.clone(), u, f, Some(bad_anchor)).unwrap();
+            pair_server(s.clone(), u, f, Some(bad_anchor), Vec::new()).unwrap();
             let v = MobileVault::new(s);
             let err = v.unlock_with_password(pw).unwrap_err();
             assert!(
@@ -346,7 +346,7 @@ async fn full_mobile_lifecycle_files_photos_stream_pq_device_and_anchor() {
             t_cost: anchor.t_cost,
         };
         move || {
-            pair_server(s.clone(), u, f, Some(fork_anchor)).unwrap();
+            pair_server(s.clone(), u, f, Some(fork_anchor), Vec::new()).unwrap();
             let v = MobileVault::new(s);
             let err = v.unlock_with_password(pw).unwrap_err();
             assert!(
@@ -416,7 +416,7 @@ async fn mobile_recovery_rotation_and_recovery_unlock() {
         let old_phrase = srv.initial_recovery.clone();
         let pw = pw.to_owned();
         move || {
-            pair_server(s.clone(), u, f, None).unwrap();
+            pair_server(s.clone(), u, f, None, Vec::new()).unwrap();
             let v = MobileVault::new(s);
             let roots = v.unlock_with_password(pw.clone()).unwrap();
 
@@ -472,7 +472,7 @@ async fn locked_camera_backup_fifty_photos_and_refusals() {
         let f = srv.ca_fp.clone();
         let pw = pw.to_owned();
         move || {
-            pair_server(s.clone(), u, f, None).unwrap();
+            pair_server(s.clone(), u, f, None, Vec::new()).unwrap();
             let v = MobileVault::new(s);
             assert!(!v.has_pinned_drop_target());
             let _ = v.unlock_with_password(pw.clone()).unwrap();

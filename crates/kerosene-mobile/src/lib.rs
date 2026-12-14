@@ -45,8 +45,8 @@ pub use crate::error::{MobileError, Result};
 pub use crate::pairing::{AnchorInfo, PairingInfo};
 pub use crate::store::PairedServer;
 
-use crate::http::{HttpClient, fetch_and_verify_ca};
-use crate::pairing::{hex, parse_hex16};
+use crate::http::{HttpClient, PairingFetchError, fetch_and_verify_ca};
+use crate::pairing::{MAX_FALLBACK_URLS, hex, parse_hex16, validate_fallback_url};
 use crate::store::{
     PinnedDropTarget, SeenFile, clear_drop_target, clear_paired, load_dedup_hashes, load_drop_target,
     load_paired, mark_dedup_hash, pin_anchor, save_drop_target, save_paired,
@@ -292,14 +292,50 @@ pub fn parse_pairing_qr(raw: String) -> Result<PairingInfo> {
 /// fingerprint in constant time, verifying a strict TLS 1.3 handshake to
 /// `/api/status`, persisting the CA locally, and pinning any first-contact
 /// rollback anchor from the QR code.
+///
+/// When `fallback_urls` is non-empty (from a QR code's `&fb=` parameters),
+/// each entry is re-validated to be a literal `https://<private-ip>:<port>`
+/// (at most 2 kept; invalid entries dropped). Fallbacks are attempted ONLY
+/// when the primary URL fails to resolve or connect before any TLS bytes are
+/// verified. Any TLS, certificate or fingerprint error aborts immediately.
 #[uniffi::export]
 pub fn pair_server(
     state_dir: String,
     url: String,
     ca_fingerprint: String,
     anchor: Option<AnchorInfo>,
+    fallback_urls: Vec<String>,
 ) -> Result<PairedServer> {
     init_platform();
+    let clean_url = url.trim().trim_end_matches('/').to_owned();
+    let mut validated_fallbacks = Vec::new();
+    for raw in fallback_urls {
+        if validated_fallbacks.len() >= MAX_FALLBACK_URLS {
+            break;
+        }
+        if let Some(valid) = validate_fallback_url(&raw)
+            && valid != clean_url
+            && !validated_fallbacks.contains(&valid)
+        {
+            validated_fallbacks.push(valid);
+        }
+    }
+    pair_server_candidates(
+        &state_dir,
+        &clean_url,
+        &ca_fingerprint,
+        anchor,
+        &validated_fallbacks,
+    )
+}
+
+fn pair_server_candidates(
+    state_dir: &str,
+    primary_url: &str,
+    ca_fingerprint: &str,
+    anchor: Option<AnchorInfo>,
+    fallback_urls: &[String],
+) -> Result<PairedServer> {
     let clean_fp: String = ca_fingerprint
         .chars()
         .filter(|c| c.is_ascii_hexdigit())
@@ -310,13 +346,50 @@ pub fn pair_server(
             detail: "CA fingerprint must be 64 hex characters".into(),
         });
     }
-    let clean_url = url.trim().trim_end_matches('/').to_owned();
-    let pem = fetch_and_verify_ca(&clean_url, &clean_fp)?;
+    let clean_primary = primary_url.trim().trim_end_matches('/').to_owned();
+    let mut candidates: Vec<String> = Vec::with_capacity(1 + fallback_urls.len());
+    candidates.push(clean_primary);
+    for fb in fallback_urls {
+        let c = fb.trim().trim_end_matches('/').to_owned();
+        if !candidates.contains(&c) {
+            candidates.push(c);
+        }
+    }
+
+    let mut failures: Vec<(String, String)> = Vec::new();
+    let mut succeeded: Option<(String, String)> = None;
+    for candidate in &candidates {
+        match fetch_and_verify_ca(candidate, &clean_fp) {
+            Ok(pem) => {
+                succeeded = Some((candidate.clone(), pem));
+                break;
+            }
+            Err(PairingFetchError::Connect(reason)) => {
+                failures.push((candidate.clone(), reason));
+            }
+            Err(PairingFetchError::Fatal(err)) => {
+                // Never fall back on TLS failure, untrusted cert, fingerprint
+                // mismatch, or HTTP error.
+                return Err(err);
+            }
+        }
+    }
+    let Some((matched_url, pem)) = succeeded else {
+        let summary = failures
+            .iter()
+            .map(|(u, why)| format!("{u}: {why}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(MobileError::Network {
+            detail: format!("could not reach server (tried {summary})"),
+        });
+    };
+
     let server = PairedServer {
-        url: clean_url,
+        url: matched_url,
         ca_fingerprint: clean_fp,
     };
-    let dir = Path::new(&state_dir);
+    let dir = Path::new(state_dir);
     save_paired(dir, &server, &pem)?;
     if let Some(a) = anchor {
         pin_anchor(dir, &a)?;
@@ -3123,4 +3196,192 @@ fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use std::net::{SocketAddr, TcpListener};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use kerosene_crypto::{KdfParams, Password};
+    use kerosene_server::{ServeOptions, run, tls};
+    use kerosene_vault::{OpenOptions, Vault};
+
+    fn test_temp_dir(name: &str) -> PathBuf {
+        let n: u64 = rand_core::Rng::next_u64(&mut kerosene_client::os_rng());
+        let p = std::env::temp_dir().join(format!("kerosene-mobile-fb-{name}-{n:x}"));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    async fn spawn_local_server() -> (String, String, tokio::task::JoinHandle<()>) {
+        set_lock_policy(LockPolicy::BestEffort);
+        let dir = test_temp_dir("srv");
+        let pw = Password::new("correct horse battery staple").unwrap();
+        let params = KdfParams::read(262_144, 1, 1).unwrap();
+        let opts = OpenOptions {
+            seen_dir: None,
+            enforce_kdf_floor: true,
+            accept_older_state: false,
+        };
+        let (vault, _) = Vault::init(&dir, &pw, params, &opts).unwrap();
+        drop(vault);
+
+        let fp: String = tls::generate(&dir, &["127.0.0.1".to_owned(), "localhost".to_owned()])
+            .unwrap()
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        let dir_clone = dir.clone();
+        let handle = tokio::spawn(async move {
+            let _ = run(ServeOptions {
+                data_dir: dir_clone,
+                listen: vec![addr],
+                idle_lock: Duration::from_secs(600),
+                backup_dir: None,
+                backup_every: None,
+                backup_keep: kerosene_vault::DEFAULT_KEEP_GENERATIONS,
+                drop_quota: kerosene_vault::DEFAULT_DROP_QUOTA,
+                setup_code: None,
+            })
+            .await;
+        });
+
+        for _ in 0..80 {
+            if std::net::TcpStream::connect(addr).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        (format!("https://127.0.0.1:{port}"), fp, handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unresolvable_local_falls_back_to_ip_and_stores_it() {
+        let (fallback_url, fp, _handle) = spawn_local_server().await;
+        let state = test_temp_dir("ok");
+        let state_str = state.to_string_lossy().into_owned();
+        let primary = "https://kerosene-unresolvable-host.local:8443".to_owned();
+
+        let paired = tokio::task::spawn_blocking({
+            let s = state_str.clone();
+            let p = primary.clone();
+            let fb = fallback_url.clone();
+            let f = fp.clone();
+            move || pair_server_candidates(&s, &p, &f, None, &[fb])
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(paired.url, fallback_url);
+        assert_eq!(paired.ca_fingerprint, fp);
+        let loaded = load_paired_server(state_str).unwrap().unwrap();
+        assert_eq!(loaded.url, fallback_url);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fingerprint_mismatch_on_primary_never_tries_fallback() {
+        let (primary_url, _real_fp, _handle) = spawn_local_server().await;
+        let state = test_temp_dir("fp-mismatch");
+        let state_str = state.to_string_lossy().into_owned();
+
+        // Bind a sentinel TCP listener on the fallback port to verify 0
+        // connections are attempted after a fingerprint mismatch on primary.
+        let sentinel = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sentinel_port = sentinel.local_addr().unwrap().port();
+        sentinel.set_nonblocking(true).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let probe_thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                if sentinel.accept().is_ok() {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let bad_fp = "0".repeat(64);
+        let fb_url = format!("https://127.0.0.1:{sentinel_port}");
+        let err = tokio::task::spawn_blocking({
+            let s = state_str.clone();
+            let p = primary_url.clone();
+            let fb = fb_url.clone();
+            move || pair_server_candidates(&s, &p, &bad_fp, None, &[fb])
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = probe_thread.join();
+
+        assert!(
+            matches!(err, MobileError::UntrustedCertificate { .. }),
+            "expected UntrustedCertificate, got {err:?}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "fallback MUST NOT be contacted after a CA fingerprint mismatch"
+        );
+        assert!(load_paired_server(state_str).unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_address_down_lists_each_tried_address_without_secrets() {
+        // Reserve and immediately release two loopback ports so connecting fails promptly.
+        let p1 = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let p2 = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let state = test_temp_dir("all-down");
+        let state_str = state.to_string_lossy().into_owned();
+        let primary = "https://kerosene-missing-host.local:8443".to_owned();
+        let fb1 = format!("https://127.0.0.1:{p1}");
+        let fb2 = format!("https://127.0.0.1:{p2}");
+        let fp = "cd".repeat(32);
+
+        let err = tokio::task::spawn_blocking({
+            let s = state_str.clone();
+            let p = primary.clone();
+            let f1 = fb1.clone();
+            let f2 = fb2.clone();
+            let fp_clone = fp.clone();
+            move || pair_server_candidates(&s, &p, &fp_clone, None, &[f1, f2])
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+
+        let msg = match err {
+            MobileError::Network { detail } => detail,
+            other => panic!("expected MobileError::Network, got {other:?}"),
+        };
+        assert!(msg.contains(&primary), "missing primary in error: {msg}");
+        assert!(msg.contains(&fb1), "missing fb1 in error: {msg}");
+        assert!(msg.contains(&fb2), "missing fb2 in error: {msg}");
+        assert!(
+            !msg.contains(&fp),
+            "fingerprint must never appear in network error: {msg}"
+        );
+    }
 }

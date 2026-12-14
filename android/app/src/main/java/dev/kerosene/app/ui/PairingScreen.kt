@@ -62,7 +62,7 @@ import uniffi.kerosene_mobile.parsePairingQr
 @Composable
 fun PairingScreen(
     stateDir: String,
-    onPaired: (PairedServer) -> Unit,
+    onPaired: (PairedServer, String?) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -89,15 +89,34 @@ fun PairingScreen(
         scanning = false
     }
 
-    fun doPair(url: String, fp: String, anc: AnchorInfo?) {
+    fun extractLocalHost(url: String): String? {
+        val rest = url.trim().removePrefix("https://").substringBefore('/')
+        val host = if (rest.startsWith("[")) {
+            rest.substringAfter('[').substringBefore(']')
+        } else {
+            rest.substringBeforeLast(':')
+        }
+        return host.takeIf { it.endsWith(".local", ignoreCase = true) }
+    }
+
+    fun doPair(url: String, fp: String, anc: AnchorInfo?, fallbacks: List<String>) {
+        val primary = url.trim().trimEnd('/')
         scope.launch {
             busy = true
             error = null
             val res = withContext(Dispatchers.IO) {
-                runCatching { pairServer(stateDir, url.trim(), fp.trim(), anc) }
+                runCatching { pairServer(stateDir, primary, fp.trim(), anc, fallbacks) }
             }
             busy = false
-            res.onSuccess(onPaired)
+            res.onSuccess { paired ->
+                val localHost = extractLocalHost(primary)
+                val notice = if (localHost != null && paired.url != primary) {
+                    "Paired by IP address. If the router gives the server a new address, pair again, or make $localHost work on this network."
+                } else {
+                    null
+                }
+                onPaired(paired, notice)
+            }
                 .onFailure { e -> error = e.message ?: "Pairing failed" }
         }
     }
@@ -109,7 +128,7 @@ fun PairingScreen(
                 serverUrl = info.serverUrl
                 caFingerprint = info.caFingerprint
                 anchor = info.anchor
-                doPair(info.serverUrl, info.caFingerprint, info.anchor)
+                doPair(info.serverUrl, info.caFingerprint, info.anchor, info.fallbackUrls)
             }
             .onFailure { e ->
                 error = e.message ?: "Not a valid Kerosene pairing QR code"
@@ -211,7 +230,7 @@ fun PairingScreen(
                         }
                     },
                     label = { Text("Server URL or full setup link") },
-                    placeholder = { Text("https://192.168.1.20:8443") },
+                    placeholder = { Text("https://server.local:8443") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -236,7 +255,7 @@ fun PairingScreen(
                     }
                 }
                 Button(
-                    onClick = { doPair(serverUrl, caFingerprint, anchor) },
+                    onClick = { doPair(serverUrl, caFingerprint, anchor, emptyList()) },
                     enabled = !busy && serverUrl.isNotBlank() && caFingerprint.isNotBlank(),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
