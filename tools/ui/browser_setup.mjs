@@ -33,8 +33,9 @@ writeFileSync(sampleFile, 'hello from a browser-created Kerosene vault\n');
 const step = (s) => console.log(`- ${s}`);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const port = 18499;
-const base = `https://localhost:${port}`;
+const port = Number(process.env.KEROSENE_SETUP_PORT || 18499);
+const listenAddr = process.env.KEROSENE_SETUP_LISTEN || `127.0.0.1:${port}`;
+const base = process.env.KEROSENE_SETUP_BASE || `https://localhost:${port}`;
 let serverLogs = '';
 let child = null;
 
@@ -75,8 +76,8 @@ page.on('console', (m) => {
 });
 
 try {
-  step('start kerosene serve on an empty data directory (setup mode)');
-  child = spawn(bin, ['--data', dataDir, '--allow-unlocked-memory', 'serve', '--listen', `127.0.0.1:${port}`], {
+  step(`start kerosene serve on an empty data directory (setup mode, listen ${listenAddr}, base ${base})`);
+  child = spawn(bin, ['--data', dataDir, '--allow-unlocked-memory', 'serve', '--listen', listenAddr], {
     stdio: 'pipe',
   });
   child.stderr.on('data', (d) => (serverLogs += d.toString()));

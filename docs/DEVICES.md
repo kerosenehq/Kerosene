@@ -9,28 +9,74 @@ that opens Kerosene has to trust that CA once. The CA's private key was
 deleted right after it signed the server certificate, so trusting it lets a
 device trust this server and nothing else.
 
-## 1. Serve on the LAN address
+## 1. Serve on the LAN with a stable `.local` address
 
-By default Kerosene listens on 127.0.0.1 only. Find the server's address
-(`ip -4 addr`, for example `192.168.1.20`) and start it there:
+With the systemd service installed by `dist/install.sh`, devices reach Kerosene
+at `https://<hostname>.local:8443` (with the current LAN IP shown as a fallback
+line). Because the server's certificate already covers `<hostname>.local`, a
+DHCP address change does not require renewing the certificate or re-trusting
+the CA on every device:
+
+- **Bind at start:** `kerosene.service` runs `kerosene detect-listen --port 8443`
+  outside its sandbox (`ExecStartPre=+`) and reads the resulting
+  `KEROSENE_LISTEN` from `/run/kerosene/listen.env`, binding `127.0.0.1:8443`
+  plus the host's current private LAN address(es) (never `0.0.0.0`, skipping
+  Docker, bridge, container and VPN interfaces).
+- **Address changes while running:** `kerosene-listen-check.timer` runs every
+  60 seconds outside the sandbox and restarts `kerosene.service` only when the
+  host's detected private addresses differ from the bound ones (restarting locks
+  the vault; it never restarts when addresses are unchanged or when detection
+  finds none).
+- **mDNS responder on the host:** Kerosene itself sends no UDP packets. For
+  `<hostname>.local` to resolve on your LAN, run an mDNS responder on the
+  server host — either `avahi-daemon` (recommended, with `libnss-mdns` /
+  `nss-mdns` if you also want the host itself to resolve `.local`) or
+  `systemd-resolved` with `MulticastDNS=yes`. If the host also runs Docker or a
+  VPN, restrict Avahi with `allow-interfaces=<lan-iface>` in
+  `/etc/avahi/avahi-daemon.conf` (which `install.sh` offers to set after
+  backing up the file, and `--uninstall` restores).
+
+If you run `kerosene serve` by hand (or pin explicit addresses with
+`install.sh --listen`), pass the LAN address directly:
 
     kerosene serve --listen 192.168.1.20:8443
 
 Connections from addresses outside your private network are dropped before
-the TLS handshake. Give the server a DHCP reservation (static lease) in
-your router so its LAN address does not change after a reboot. If the
-address does change and is not in the certificate yet, renew it:
+the TLS handshake. If you change the server's **hostname** after `init`,
+`kerosene doctor` warns that the certificate's `.local` name no longer matches;
+either change the hostname back or renew the certificate (every device must
+trust the new CA):
 
-    kerosene tls renew --name 192.168.1.20
+    kerosene tls renew --name <hostname>.local
 
 ## 2. Scan the setup code
 
-When Kerosene listens on a LAN address, `kerosene serve` prints a QR code,
-and the web app shows a QR code under Settings → Add a device. The web
-app builds its code locally in the already-trusted browser so the URL
-fragment carries both the CA fingerprint and the vault's verified
-first-contact rollback anchor (change counter, state digest and Argon2id
-cost). Scan it with the new device: the setup page checks the downloaded
+When Kerosene listens on a LAN address, `kerosene serve`, `kerosene setup-code`,
+and the web app under Settings → Add a device lead with a QR code for
+`https://<hostname>.local:8443/setup` and print the LAN IP link below it as a
+fallback for networks without mDNS.
+
+The web app builds its code locally in the already-trusted browser so the URL
+fragment carries the CA fingerprint (`fp`), the vault's verified first-contact
+rollback anchor (`v`, `c`, `d`, `m`, `t`), and up to two private-IP fallback
+addresses (`fb`):
+
+```text
+https://<hostname>.local:8443/setup#fp=<64-hex>&v=...&c=...&d=...&m=...&t=...&fb=192.168.1.20:8443
+```
+
+- Each `fb` entry is a literal `IP:port` (or `[IPv6]:port`) in RFC 1918 IPv4 or
+  IPv6 ULA (`fc00::/7`); loopback, link-local, unspecified, multicast, public
+  addresses and hostnames are ignored.
+- Browsers open `https://<hostname>.local:8443/setup` and ignore `fb`.
+- The Android app tries `https://<hostname>.local:8443` first and stores it
+  when it resolves. Only if the `.local` name fails to resolve or connect
+  before TLS begins does the app try each `fb` address, using the exact same CA
+  fingerprint and strict TLS 1.3 checks. A CA mismatch or TLS error aborts
+  immediately without trying fallbacks. QR codes from 1.2.x (without `fb`)
+  continue to pair as before.
+
+Scan the code with the new device: the setup page checks the downloaded
 certificate against the fingerprint, pins the rollback anchor for the
 first unlock, and shows how to install the certificate on that device. If
 the check fails, do not install the certificate: something on the network
@@ -74,7 +120,7 @@ its SHA-256 fingerprint, and install it into Chrome/Chromium (`~/.pki/nssdb`,
 created if missing) and every Firefox profile automatically via `certutil`:
 
 ```sh
-kerosene trust --url https://192.168.1.20:8443 --fingerprint AA:BB:...
+kerosene trust --url https://<hostname>.local:8443 --fingerprint AA:BB:...
 ```
 
 If `certutil` is not installed yet, install the NSS tools package first
@@ -86,7 +132,7 @@ To also add the CA to the system-wide OS trust store (`update-ca-certificates`
 on Debian/Ubuntu, `update-ca-trust` on Fedora/RHEL/Arch):
 
 ```sh
-sudo kerosene trust --system --url https://192.168.1.20:8443 --fingerprint AA:BB:...
+sudo kerosene trust --system --url https://<hostname>.local:8443 --fingerprint AA:BB:...
 ```
 
 To undo either later (removing all Kerosene CAs, or one specific fingerprint):
@@ -162,6 +208,12 @@ file.
   runs on a trusted connection. Fix the trust first, then reload.
 - **After `kerosene tls renew`, every device warns again.** Renewing makes a
   new CA, so install the new CA on each device.
+- **`https://<hostname>.local:8443` does not resolve.** Check that an mDNS
+  responder (`avahi-daemon`, or `systemd-resolved` with `MulticastDNS=yes`) is
+  running on the server, and run `sudo kerosene doctor` to inspect the `mdns`
+  check. On Linux clients, install `libnss-mdns` (`nss-mdns`). If your network
+  blocks multicast (for example some guest Wi-Fi networks), use the fallback IP
+  address printed under the QR code.
 - **Retiring a device.** Remove the CA from that device's store (on Linux:
   `kerosene trust --remove` and, if installed system-wide,
   `sudo kerosene trust --remove --system`; on Apple/Windows/Android: remove the
@@ -170,7 +222,8 @@ file.
 
 ## 5. Open it
 
-Browse to `https://192.168.1.20:8443` and unlock with the vault password.
+Browse to `https://<hostname>.local:8443` (or the fallback LAN IP if mDNS is
+unavailable) and unlock with the vault password.
 The vault locks itself after 15 minutes without activity, when you press
 Lock, and when the server stops.
 

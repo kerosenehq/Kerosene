@@ -101,17 +101,34 @@ If you prefer to create the vault directly in the terminal instead, omit
 `--browser-setup` (`sudo ./install.sh` runs `kerosene init`, prints the 24-word
 recovery phrase once, starts the service, and finishes with `kerosene doctor`).
 
-`install.sh` creates the `kerosene` system user, installs the binary and
-hardened systemd unit, detects your LAN IP on port `8443` (or use
-`--listen 192.168.1.20:8443`), enables and starts `kerosene.service`, prints
-the setup code and QR code, and runs `kerosene doctor`.
+`install.sh` creates the `kerosene` system user, installs the binary, hardened
+systemd service, and `kerosene-listen-check.timer`, binds `127.0.0.1:8443` plus
+your detected private LAN address(es) at each start via
+`kerosene detect-listen` (or pin explicit addresses with
+`--listen 192.168.1.20:8443`), checks for a host mDNS responder, enables and
+starts `kerosene.service`, prints the `https://<hostname>.local:8443` setup
+link and QR code (with the LAN IP as a fallback), and runs `kerosene doctor`.
 
+- **mDNS responder for `.local`:** Kerosene stays free of UDP, so the host
+  needs `avahi-daemon` (or `systemd-resolved` with `MulticastDNS=yes`) for
+  `https://<hostname>.local:8443` to resolve on your LAN. `install.sh` checks
+  for one and prints the install/enable command if missing (it never installs
+  packages itself). When `avahi-daemon` is active, `install.sh` asks to set
+  `allow-interfaces=<lan-iface>` (or pass `--configure-avahi` /
+  `--no-configure-avahi`) after backing up `/etc/avahi/avahi-daemon.conf`, so
+  Docker or VPN addresses are not published for the `.local` name.
+- **Surviving DHCP IP changes:** `kerosene-listen-check.timer` runs every 60 s
+  outside the sandbox and restarts `kerosene.service` only when the host's
+  private IP changes (which locks the vault). Devices using
+  `https://<hostname>.local:8443` keep connecting without re-trusting the CA.
+  If your network blocks mDNS, use the fallback IP line shown under the QR code
+  (and set a DHCP reservation on your router).
 - Allow `8443/tcp` from your LAN on the host firewall (for example
   `sudo ufw allow from 192.168.1.0/24 to any port 8443 proto tcp`).
-- Set a **DHCP reservation** (static lease) on your router so this server's LAN
-  IP does not change after a reboot.
 - To remove Kerosene later without deleting your vault:
-  `sudo ./install.sh --uninstall` (add `--purge` to delete the data directory
+  `sudo ./install.sh --uninstall` (stops/disables the service and timer,
+  removes the binary and units, and restores any backed-up
+  `/etc/avahi/avahi-daemon.conf`; add `--purge` to delete the data directory
   and `kerosene` user as well, after confirming the path).
 
 ### Option B: Docker (Linux)
@@ -197,7 +214,7 @@ QR code and shows short numbered steps for your device:
   the CA to Chrome/Chromium (`~/.pki/nssdb`) and every Firefox profile:
 
   ```sh
-  kerosene trust --url https://192.168.1.20:8443 --fingerprint AA:BB:...
+  kerosene trust --url https://<hostname>.local:8443 --fingerprint AA:BB:...
   ```
 
   Add `--system` with `sudo` to also update the OS trust store; pass `--remove`
@@ -274,8 +291,9 @@ docker compose run --rm cli doctor
 ```
 
 It checks the service state, binary vs running version, listen addresses
-against live interfaces and the TLS certificate, certificate expiry, locked
-memory (`RLIMIT_MEMLOCK`), kernel Landlock ABI, free disk space, backup
+against live interfaces and the TLS certificate, whether the certificate's
+`.local` name matches the host, `.local` mDNS resolution, certificate expiry,
+locked memory (`RLIMIT_MEMLOCK`), kernel Landlock ABI, free disk space, backup
 freshness/signatures, and whether the installed systemd unit matches the
 release.
 
@@ -310,12 +328,28 @@ Each entry below corresponds to a check reported by `kerosene doctor`:
   `sudo systemctl restart kerosene` (or `docker compose up -d`). If `/api/status`
   is unreachable, check that the server is listening on the expected address
   and that `DATA/tls/ca.crt` exists.
-- **`addresses` (`FAIL`)** — A configured `--listen` address is no longer on a
+- **`addresses` (`FAIL`)** — A configured listen address is no longer on a
   local network interface, or is missing from the server's TLS certificate
-  names. Usually this means the host's LAN IP changed via DHCP. Prefer setting
-  a DHCP reservation on your router back to the original IP; otherwise update
-  the `--listen` address and run `sudo kerosene --data /var/lib/kerosene tls renew`
-  (note: renewing creates a new CA, so **every device must trust the new CA**).
+  without a matching `<hostname>.local` name. On a default systemd install,
+  `kerosene-listen-check.timer` rebinds automatically within about a minute of
+  a DHCP change; restart manually with `sudo systemctl restart kerosene` if
+  needed. If you pinned `--listen` by hand without `.local`, either restore the
+  IP via a DHCP reservation or update `--listen` and run
+  `sudo kerosene --data /var/lib/kerosene tls renew` (note: renewing creates a
+  new CA, so **every device must trust the new CA**).
+- **`cert_hostname` (`WARN`)** — The machine's hostname changed since `init`,
+  so the server certificate's `.local` name no longer matches
+  `<hostname>.local`. Either change the hostname back, or run
+  `sudo kerosene --data /var/lib/kerosene tls renew` (every device must trust
+  the new CA afterwards).
+- **`mdns` (`WARN`)** — `<hostname>.local` did not resolve on this host, or
+  resolved to an extra address Kerosene does not listen on (such as an IPv6
+  link-local or `docker0` address). Install/enable `avahi-daemon` (plus
+  `libnss-mdns` / `nss-mdns` so this host can resolve `.local` itself) or
+  enable `MulticastDNS=yes` in `systemd-resolved`, and set
+  `allow-interfaces=<lan-iface>` under `[server]` in
+  `/etc/avahi/avahi-daemon.conf`. Devices on networks without mDNS can still
+  use the IP fallback line shown under the setup QR code.
 - **`cert_expiry` (`WARN` / `FAIL`)** — The server certificate or local CA is
   expiring within 30 days or has expired. Run
   `sudo kerosene --data /var/lib/kerosene tls renew`, restart the service, and
