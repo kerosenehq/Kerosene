@@ -290,6 +290,22 @@ grep -q "no vault.header" "$UNINSTALL_MOCK/nonvault.err"
 [[ -f "$FAKE_NONVAULT/kerosene" ]]
 [[ ! -s "$UNINSTALL_MOCK/state/calls.log" ]]
 
+# 8c2. A browser-setup data dir (setup-code, tls/, no vault.header yet) is purgeable;
+# the same dir with any other file in it is not.
+SETUP_DIR="$UNINSTALL_MOCK/case_setup_data"
+mkdir -p "$SETUP_DIR/tls" "$SETUP_DIR/blobs/ab"
+printf 'x' > "$SETUP_DIR/setup-code"
+printf 'x' > "$SETUP_DIR/tls/ca.crt"
+is_kerosene_or_empty_dir "$SETUP_DIR"
+printf 'x' > "$SETUP_DIR/blobs/ab/leftover"
+if is_kerosene_or_empty_dir "$SETUP_DIR"; then echo "FAIL: setup-mode purge check accepted $SETUP_DIR" >&2; exit 1; fi
+rm "$SETUP_DIR/blobs/ab/leftover"
+printf 'important' > "$SETUP_DIR/notes.txt"
+if is_kerosene_or_empty_dir "$SETUP_DIR"; then echo "FAIL: setup-mode purge check accepted $SETUP_DIR" >&2; exit 1; fi
+rm "$SETUP_DIR/notes.txt"
+rm "$SETUP_DIR/setup-code"
+if is_kerosene_or_empty_dir "$SETUP_DIR"; then echo "FAIL: setup-mode purge check accepted $SETUP_DIR" >&2; exit 1; fi
+
 # 8d. --uninstall --purge with vault.header and exact path confirmation: removes everything including data and user/group.
 FAKE_C="$UNINSTALL_MOCK/case_c"
 setup_fake_install "$FAKE_C"

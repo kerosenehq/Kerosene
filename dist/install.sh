@@ -433,7 +433,34 @@ is_kerosene_or_empty_dir() {
   if [[ -z "$(ls -A -- "$dir" 2>/dev/null)" ]]; then
     return 0
   fi
-  return 1
+  is_setup_mode_dir "$dir"
+}
+
+# A browser-setup install whose vault was never created has no vault.header
+# yet. Accept it only if it holds nothing but what setup mode writes, the
+# same set Store::has_only_interrupted_setup_artifacts accepts.
+is_setup_mode_dir() {
+  local dir="$1" entry name
+  [[ -f "$dir/setup-code" && ! -e "$dir/vault.header" ]] || return 1
+  for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    name="${entry##*/}"
+    if [[ -L "$entry" ]]; then
+      return 1
+    fi
+    case "$name" in
+      tls)
+        [[ -d "$entry" ]] || return 1 ;;
+      blobs|staging)
+        [[ -d "$entry" ]] || return 1
+        [[ -z "$(find "$entry" ! -type d -print -quit 2>/dev/null)" ]] || return 1 ;;
+      setup-code|kerosene.pid|index.db|index.db-wal|index.db-shm|vault.lock|vault.header.tmp)
+        [[ -f "$entry" ]] || return 1 ;;
+      *)
+        return 1 ;;
+    esac
+  done
+  return 0
 }
 
 detect_installed_data_dir() {
