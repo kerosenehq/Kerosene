@@ -4,7 +4,7 @@ Kerosene keeps a sealed history of what happens to your vault: unlocks (by
 password, recovery phrase, device, or password + hardware 2FA), failed unlock
 attempts, locks (manual, idle, system sleep, or panic), password changes,
 recovery phrase rotations, device enrollments and revocations, backups, and
-server restarts. The binary format is specified in [FORMAT.md](FORMAT.md) §16.
+server restarts. The binary format is specified in [FORMAT.md](FORMAT.md) section 16.
 
 ## Where to see it
 

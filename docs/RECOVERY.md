@@ -3,7 +3,7 @@
 When you create a vault (`kerosene init`), Kerosene generates a random 256-bit
 recovery key and prints it once as a 24-word BIP-39 phrase. It opens the
 recovery keyslot independently of your vault password and any hardware 2FA
-security key (`docs/FORMAT.md` §5.3, §11.3, §14).
+security key (`docs/FORMAT.md` sections 5.3, 11.3 and 14).
 
 ## When to rotate your recovery phrase
 
@@ -48,7 +48,7 @@ is saved. Destroy the old written copy only after confirming the new 24 words.
 ## Concurrency safety
 
 Online header updates (`PUT /api/header`) include `base = SHA-256` of the
-header the client started from (`docs/FORMAT.md` §11.3). If another device is
+header the client started from (`docs/FORMAT.md` section 11.3). If another device is
 enrolled or revoked while you are rotating the recovery phrase, the server
 returns `409 Conflict` and the client automatically reloads the latest header,
 re-applies the rotation, and retries once — preserving all enrolled devices.

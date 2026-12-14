@@ -6,7 +6,7 @@
 //!   `build.rs` with clang (portable C, volatile zeroize, no randomized API).
 //! - ML-DSA-65 / ML-DSA-87: vendored `mldsa-native` v2.0.0 compiled by
 //!   `build.rs` with clang (portable C, volatile zeroize, deterministic signing
-//!   with `rnd = 0^32` and empty context matching FIPS 204 §5.2).
+//!   with `rnd = 0^32` and empty context matching FIPS 204 section 5.2).
 //! - X25519 / Ed25519: `x25519-dalek` and `ed25519-dalek`.
 
 use core::ffi::c_int;
@@ -42,7 +42,7 @@ const ML_DSA_87_SK_LEN: usize = 4896;
 
 /// Pure ML-DSA empty-context domain prefix (`0x00 || ctxlen=0x00`, FIPS 204 Algorithm 2).
 const PURE_EMPTY_CTX_PREFIX: [u8; 2] = [0x00, 0x00];
-/// Deterministic signing randomness (`rnd = 0^32`, FIPS 204 §5.2).
+/// Deterministic signing randomness (`rnd = 0^32`, FIPS 204 section 5.2).
 const DETERMINISTIC_RND: [u8; 32] = [0u8; 32];
 
 // SAFETY: these declarations match the kerosene_pq_-namespaced mlkem-native
@@ -186,10 +186,10 @@ pub(crate) fn ed25519_sign(seed: &[u8; 32], msg: &[u8]) -> Result<[u8; ED25519_S
     Ok(signing.sign(msg).to_bytes())
 }
 
-/// Returns true iff `pk` is a canonical RFC 8032 §5.1.3 point encoding:
+/// Returns true iff `pk` is a canonical RFC 8032 section 5.1.3 point encoding:
 /// `y < 2^255 - 19`, and not either negative-zero (`x = 0, sign = 1`) encoding.
 /// `ed25519-dalek`'s `VerifyingKey::from_bytes` follows ZIP-215 (accepting
-/// non-canonical encodings), whereas AWS-LC enforces RFC 8032 §5.1.3.
+/// non-canonical encodings), whereas AWS-LC enforces RFC 8032 section 5.1.3.
 fn ed25519_pk_is_canonical(pk: &[u8; ED25519_PK_LEN]) -> bool {
     const NEG_ZERO_ONE: [u8; 32] = [
         0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80,

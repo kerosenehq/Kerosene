@@ -2,7 +2,7 @@
 //!
 //! Owns all cryptography, post-quantum TLS 1.3 (`X25519MLKEM768`) with strict
 //! in-app CA pinning, first-contact rollback anchoring, E2EE tree verification,
-//! PQ device keys (`FORMAT.md` §13), random-access STREAM decryption, and
+//! PQ device keys (`FORMAT.md` section 13), random-access STREAM decryption, and
 //! chunked padded uploads.
 //!
 //! Raw vault keys and decrypted plaintext never persist to flash; Kotlin is a
@@ -80,7 +80,7 @@ pub struct GeneratedDevice {
     pub device_id: String,
     /// Short out-of-band confirmation fingerprint (`XXXX-XXXX-...`).
     pub fingerprint_short: String,
-    /// 3,218-byte wire public key bundle (`FORMAT.md` §13.2).
+    /// 3,218-byte wire public key bundle (`FORMAT.md` section 13.2).
     pub public_bundle: Vec<u8>,
     /// 160-byte canonical private seeds (`sk_x || seed_ml || seed_ed || seed_mldsa`).
     pub seeds_160: Vec<u8>,
@@ -235,7 +235,7 @@ pub struct DeviceInfo {
     pub created_ms: i64,
 }
 
-/// One entry of the sealed activity log (FORMAT.md §16.4), newest first.
+/// One entry of the sealed activity log (FORMAT.md section 16.4), newest first.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct ActivityEntry {
     /// Position in the log (oldest = 0); stable across reloads for a page set.
@@ -770,7 +770,7 @@ impl MobileVault {
         Ok(())
     }
 
-    /// Unlocks the vault using the vault password (FORMAT.md §11.3).
+    /// Unlocks the vault using the vault password (FORMAT.md section 11.3).
     pub fn unlock_with_password(&self, mut password: String) -> Result<VaultRoots> {
         let pw = Password::new(&password);
         password.zeroize();
@@ -857,7 +857,7 @@ impl MobileVault {
         Ok(roots)
     }
 
-    /// Unlocks the vault using the 24-word recovery phrase (FORMAT.md §11.3).
+    /// Unlocks the vault using the 24-word recovery phrase (FORMAT.md section 11.3).
     pub fn unlock_with_recovery(&self, mut phrase: String) -> Result<VaultRoots> {
         let rk = RecoveryKey::from_phrase(&phrase);
         phrase.zeroize();
@@ -942,7 +942,7 @@ impl MobileVault {
         Ok(roots)
     }
 
-    /// Panic lock (FORMAT.md §13.6) with this phone's hardware-unwrapped
+    /// Panic lock (FORMAT.md section 13.6) with this phone's hardware-unwrapped
     /// device seeds: locks the server, even a locked one, and with `block`
     /// (32 hex) also blocks that device. Needs no password. Drops this
     /// phone's own session too.
@@ -1036,7 +1036,7 @@ impl MobileVault {
     }
 
     /// Unlocks the vault using a hardware-unwrapped PQ device keypair's 160-byte
-    /// canonical seeds (FORMAT.md §13.4–13.6).
+    /// canonical seeds (FORMAT.md sections 13.4–13.6).
     pub fn unlock_with_device_seeds(&self, device_id: String, mut seeds_160: Vec<u8>) -> Result<VaultRoots> {
         let secret = SecretBuf::from_slice(&seeds_160);
         seeds_160.zeroize();
@@ -1224,7 +1224,7 @@ impl MobileVault {
         Ok(out)
     }
 
-    // --- Device enrollment & management (FORMAT.md §13) --------------------
+    // --- Device enrollment & management (FORMAT.md section 13) --------------------
 
     /// Enrolls a device's public bundle on the server (requires the vault
     /// password to authorize replacing `vault.header`).
@@ -1308,7 +1308,7 @@ impl MobileVault {
     }
 
     /// Enrolls a `role = 3` (`Uploader`, `can_unlock = false`) device keypair
-    /// for locked background camera-roll uploads (`FORMAT.md` §16.5).
+    /// for locked background camera-roll uploads (`FORMAT.md` section 16.5).
     ///
     /// Ensures header slot 7 (drop public key) is installed, pins the verified
     /// `(vault_id, drop_public_key)` locally so background work never trusts an
@@ -1434,7 +1434,7 @@ impl MobileVault {
     /// Opens a locked background drop-upload session (`POST /api/drop/challenge`
     /// -> `POST /api/drop/session`) using the phone's `role = 3` uploader seeds
     /// (unwrapped from StrongBox without biometric presence). Works while the
-    /// vault is completely locked everywhere (`FORMAT.md` §16.5).
+    /// vault is completely locked everywhere (`FORMAT.md` section 16.5).
     ///
     /// Copies `seeds_160` into locked memory and zeroes the caller's vector.
     pub fn open_drop_session(
@@ -1685,7 +1685,7 @@ impl MobileVault {
         })
     }
 
-    // --- Drop box & activity log (FORMAT.md §16) ---------------------------
+    // --- Drop box & activity log (FORMAT.md section 16) ---------------------------
 
     /// Fetches pending drop items, opens server events under the vault's drop
     /// key, appends them to the sealed activity log and deletes the consumed
@@ -2760,7 +2760,7 @@ impl MobileUploader {
 }
 
 // ---------------------------------------------------------------------------
-// Locked background drop-upload session & streaming uploader (FORMAT.md §16.5)
+// Locked background drop-upload session & streaming uploader (FORMAT.md section 16.5)
 
 struct DropSessionInner {
     http: Mutex<HttpClient>,

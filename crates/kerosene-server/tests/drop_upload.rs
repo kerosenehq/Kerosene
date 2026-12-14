@@ -1,4 +1,4 @@
-//! Locked background camera-roll uploads through the server (FORMAT.md §16.5):
+//! Locked background camera-roll uploads through the server (FORMAT.md section 16.5):
 //! role-3 uploader auth, 1-hour drop-only token isolation, resumable drop blob
 //! uploads, quota enforcement, panic lock-all pause, panic block, revocation,
 //! and atomic `adopt_drop_blob` via `POST /api/write`.

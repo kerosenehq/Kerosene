@@ -6,7 +6,7 @@
 //!   `x25519-dalek` + `ed25519-dalek` ([`crate::pq_wasm`]), cross-verified
 //!   against AWS-LC in tests.
 //!
-//! Both §13 device unlock slots and §16 drop items share the single
+//! Both the device unlock slots (section 13) and the drop items (section 16) share the single
 //! [`hybrid_kem_combine`] IND-CCA2 combiner — never forked.
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -439,7 +439,7 @@ pub(crate) fn kem_decaps(
     )
 }
 
-// --- §13 Device unlock slot wrappers ---------------------------------------
+// --- Device unlock slot wrappers (section 13) -------------------------------
 
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),

@@ -1,6 +1,6 @@
 <script lang="ts">
   // Settings → Activity: shows the vault's sealed device activity log
-  // (FORMAT.md §16), newest first, with device names resolved from the
+  // (FORMAT.md section 16), newest first, with device names resolved from the
   // opened roster.
   import { onMount } from 'svelte';
   import { api, type ActivityEntry } from '../lib/api';

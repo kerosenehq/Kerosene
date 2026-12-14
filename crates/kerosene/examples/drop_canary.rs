@@ -1,4 +1,4 @@
-//! Canary helper for locked camera-roll drop uploads (`FORMAT.md` §16.5).
+//! Canary helper for locked camera-roll drop uploads (`FORMAT.md` section 16.5).
 //!
 //! Opens an enrolled `role = 3` uploader keyfile, authenticates a locked drop
 //! session against `kerosene serve`, uploads a padded STREAM photo and

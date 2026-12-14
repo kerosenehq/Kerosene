@@ -294,7 +294,7 @@ Instead, join your home network over a VPN:
   add `--listen '[fd7a:...]:8443'` and order the unit after
   `tailscaled.service`).
 
-Full VPN instructions are in [docs/DEVICES.md §7](DEVICES.md#7-away-from-home).
+Full VPN instructions are in [section 7 of docs/DEVICES.md](DEVICES.md#7-away-from-home).
 
 ## Troubleshooting
 

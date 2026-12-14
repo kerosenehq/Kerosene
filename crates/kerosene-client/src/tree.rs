@@ -24,7 +24,7 @@ use kerosene_crypto::{
 };
 use rand_core::CryptoRng;
 
-/// Maximum log entries stored in a single kind-6 log page (FORMAT.md §16.4).
+/// Maximum log entries stored in a single kind-6 log page (FORMAT.md section 16.4).
 pub const MAX_LOG_PAGE_ENTRIES: usize = 100;
 /// Maximum number of log pages retained in the vault (~5,000 events).
 pub const MAX_LOG_PAGES: usize = 50;
@@ -112,7 +112,7 @@ pub struct Tree {
     albums: HashSet<NodeId>,
     /// Album items by the photo they point at.
     items_by_target: HashMap<NodeId, HashSet<NodeId>>,
-    /// Sealed device activity log pages (kind 6, FORMAT.md §16.4).
+    /// Sealed device activity log pages (kind 6, FORMAT.md section 16.4).
     log_pages: HashSet<NodeId>,
     /// Versions (kind 5) by the file they belong to.
     versions: HashMap<NodeId, HashSet<NodeId>>,

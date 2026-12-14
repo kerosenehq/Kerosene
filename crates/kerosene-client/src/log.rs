@@ -1,4 +1,4 @@
-//! Drop box ingestion helpers (FORMAT.md §16).
+//! Drop box ingestion helpers (FORMAT.md section 16).
 //!
 //! Shared by the browser WASM worker, the CLI (`Vault` and `remote.rs`), and
 //! the Android UniFFI bindings so every client opens sealed drop items and
@@ -34,7 +34,7 @@ pub struct DropIngest {
 }
 
 /// One cryptographically verified kind-2 locked background upload waiting for
-/// blob-head verification and atomic adoption into Photos (`FORMAT.md` §16.5).
+/// blob-head verification and atomic adoption into Photos (`FORMAT.md` section 16.5).
 pub struct VerifiedDropUpload {
     /// Drop item ID in `drop/` (deleted after the Photos write commits).
     pub item_id: BlobId,
@@ -115,7 +115,7 @@ pub fn open_drop_items(keys: &VaultKeys, items: &[(BlobId, Vec<u8>)]) -> DropIng
 }
 
 /// Opens every raw drop item in `items` under `keys`, verifying kind-2 locked
-/// background uploads against the verified `roster` (`FORMAT.md` §16.5).
+/// background uploads against the verified `roster` (`FORMAT.md` section 16.5).
 ///
 /// Any bad, forged, non-uploader, or revoked kind-2 item is NEVER returned in
 /// `uploads`: instead it produces a `LogEvent::DropUploadRejected` entry and is
@@ -183,7 +183,7 @@ pub fn open_drop_items_with_roster(
 
 /// Checks a drop blob's 28-byte STREAM header and file length against its
 /// declared `blob` ID and exact plaintext `exact_size` (requiring Padmé
-/// padding, `FORMAT.md` §11.8 & §16.5).
+/// padding, `FORMAT.md` sections 11.8 and 16.5).
 pub fn verify_drop_blob_head(
     blob: &BlobId,
     exact_size: u64,
@@ -203,7 +203,7 @@ pub fn tree_has_blob(tree: &Tree, blob: &BlobId) -> bool {
 
 /// Wraps `upload`'s file key(s) under `keys` and adds the photo/video into
 /// `photos_root` (renaming on a name clash) with all verified metadata and
-/// optional WebP thumbnail (`FORMAT.md` §16.5).
+/// optional WebP thumbnail (`FORMAT.md` section 16.5).
 pub fn apply_drop_upload_to_edit<R: CryptoRng + ?Sized>(
     keys: &VaultKeys,
     rng: &mut R,

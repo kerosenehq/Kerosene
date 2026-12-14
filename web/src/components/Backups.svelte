@@ -1,7 +1,7 @@
 <script lang="ts">
   // Settings → Backups: shows the server's configured backup status,
   // snapshot generations (signed or pending signature), and "Back up now"
-  // (FORMAT.md §17).
+  // (FORMAT.md section 17).
   import { onMount } from 'svelte';
   import { api, type BackupStatus } from '../lib/api';
   import { t } from '../lib/strings';

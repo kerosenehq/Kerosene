@@ -174,7 +174,7 @@ pub struct Core {
     /// Enrolled device names keyed by 16-byte device ID, for the Activity view.
     device_names: std::collections::HashMap<[u8; 16], String>,
     /// Verified device roster (opened from `vault.roster` under `roster_digest`),
-    /// used to verify kind-2 locked drop uploads (FORMAT.md §16.5).
+    /// used to verify kind-2 locked drop uploads (FORMAT.md section 16.5).
     roster: Option<DeviceRoster>,
     /// Verified pending kind-2 drop uploads awaiting blob-head check & Photos write.
     /// Held inside WASM memory so file keys never cross into JavaScript.
@@ -329,7 +329,7 @@ impl Core {
     }
 
     /// Opens the sealed device roster (`vault.roster`) and caches it (plus
-    /// device names for the Activity view and uploader keys for §16.5 ingest).
+    /// device names for the Activity view and uploader keys for section 16.5 ingest).
     pub fn load_roster(&mut self, roster_bytes: &[u8]) -> Result<(), JsError> {
         let Some(digest) = self.roster_digest else {
             return Ok(());
@@ -1397,7 +1397,7 @@ impl Core {
     }
 
     // -----------------------------------------------------------------------
-    // Drop box & device activity log (FORMAT.md §16)
+    // Drop box & device activity log (FORMAT.md section 16)
 
     /// Opens a JSON list of `{id: hex, data: base64}` drop items under the
     /// vault's derived drop keypair. Returns
@@ -1443,7 +1443,7 @@ impl Core {
 
     /// Opens a JSON list of `{id: hex, data: base64}` drop items under the
     /// vault's drop keypair and verifies kind-2 locked background uploads
-    /// against the opened device roster (FORMAT.md §16.5).
+    /// against the opened device roster (FORMAT.md section 16.5).
     ///
     /// Verified uploads stay in WASM memory (file keys never enter JS); returns
     /// `{entries, deleteIds, deleteBlobs, uploads: [{itemId, deviceId, blob, size, thumbBlob?, thumbSize?}], failedUnlocks, skipped}`.
@@ -1641,7 +1641,7 @@ impl Core {
     }
 
     // -----------------------------------------------------------------------
-    // Signed online backups (FORMAT.md §17)
+    // Signed online backups (FORMAT.md section 17)
 
     /// Verifies an unsigned 177-byte backup manifest against the currently
     /// loaded tree (`manifest.state_counter == tree.seq()`), fills in the

@@ -18,7 +18,7 @@ import javax.crypto.spec.GCMParameterSpec
 
 /**
  * Hardware-backed wrapping for this device's 160-byte canonical post-quantum
- * seeds (`FORMAT.md` §13.2).
+ * seeds (`FORMAT.md` section 13.2).
  *
  * The AES-256-GCM wrapping key lives non-extractably inside Android StrongBox
  * (or TEE if StrongBox is unavailable) and requires a fresh strong biometric

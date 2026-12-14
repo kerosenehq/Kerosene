@@ -565,7 +565,7 @@ pub async fn put_header(
 }
 
 // ---------------------------------------------------------------------------
-// Drop box (FORMAT.md §16)
+// Drop box (FORMAT.md section 16)
 
 #[derive(Deserialize)]
 pub struct DeleteDropBody {
@@ -891,7 +891,7 @@ pub async fn post_drop(
 }
 
 // ---------------------------------------------------------------------------
-// Signed online backups (FORMAT.md §17)
+// Signed online backups (FORMAT.md section 17)
 
 #[derive(Deserialize)]
 pub struct BackupSignBody {

@@ -310,7 +310,7 @@ fun SettingsScreen(
             }
         }
 
-        // Sealed activity log (FORMAT.md §16)
+        // Sealed activity log (FORMAT.md section 16)
         Card(colors = CardDefaults.cardColors(containerColor = KeroseneSurface), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

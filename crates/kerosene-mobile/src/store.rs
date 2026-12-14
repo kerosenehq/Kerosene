@@ -93,7 +93,7 @@ pub(crate) fn clear_paired(state_dir: &Path) -> Result<()> {
 
 /// Pinned public drop-box target saved while the vault was unlocked so a
 /// locked background uploader never trusts an unverified drop public key from
-/// a locked server (`FORMAT.md` §16.2 & §16.5). Public material only.
+/// a locked server (`FORMAT.md` sections 16.2 and 16.5). Public material only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PinnedDropTarget {
     pub vault_id_hex: String,

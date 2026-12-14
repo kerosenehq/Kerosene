@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * WorkManager worker for camera-roll auto-upload while the vault and server
- * are locked (`FORMAT.md` §16.5).
+ * are locked (`FORMAT.md` section 16.5).
  *
  * Security model:
  * - Holds ONLY the phone's `role = 3` (upload-only) identity unwrapped from

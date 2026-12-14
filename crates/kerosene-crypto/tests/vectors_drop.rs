@@ -232,7 +232,8 @@ fn build() -> Value {
         })
     };
 
-    // §16.5: role-3 uploader, drop-auth challenge, kind-2 DropUpload body + signature + sealed drop item.
+    // Section 16.5: role-3 uploader, drop-auth challenge, kind-2 DropUpload body + signature +
+    // sealed drop item.
     let uploader_id = DeviceId::from_bytes(seq(0x21));
     let uploader_seeds: [u8; 160] = seq(0x33);
     let uploader = testing::device_keypair(uploader_id, &uploader_seeds).unwrap();
@@ -425,7 +426,7 @@ fn committed_drop_vectors_open() {
     let state = keys.open_state(&h(&v["state"]["state"])).unwrap();
     assert!(state.check(&digest, Some(3)).is_ok());
 
-    // §16.5: role-3 uploader, drop-auth challenge, and kind-2 drop upload item.
+    // Section 16.5: role-3 uploader, drop-auth challenge, and kind-2 drop upload item.
     let du = &v["drop_upload"];
     let roster_digest = kerosene_crypto::RosterDigest {
         version: du["roster_version"].as_u64().unwrap(),

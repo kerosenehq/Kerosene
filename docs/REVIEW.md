@@ -14,12 +14,12 @@ code lives, what the threat model covers, and the trade-offs worth scrutinizing.
 In rough order of priority:
 
 1. [`docs/FORMAT.md`](FORMAT.md): key hierarchy, vault header, STREAM chunked
-   blobs, SQLCipher index (§1–§8), end-to-end encryption records, name tags,
-   state digest, Padmé size padding, and reload bundle (§11), signed web-app
-   release manifests (§12), hybrid post-quantum device keys and panic lock
-   (§13), optional WebAuthn PRF / FIDO2 `hmac-secret` hardware second factor
-   (§14), albums, favorites, and file versions (§15), drop box and sealed
-   activity log (§16), and signed online backups (§17).
+   blobs, SQLCipher index (sections 1–8), end-to-end encryption records, name tags,
+   state digest, Padmé size padding, and reload bundle (section 11), signed web-app
+   release manifests (section 12), hybrid post-quantum device keys and panic lock
+   (section 13), optional WebAuthn PRF / FIDO2 `hmac-secret` hardware second factor
+   (section 14), albums, favorites, and file versions (section 15), drop box and sealed
+   activity log (section 16), and signed online backups (section 17).
 2. `crates/kerosene-crypto`: `header.rs`, `keys.rs`, `e2ee.rs`, `record.rs`,
    `stream.rs`, `kdf.rs`, `passphrase.rs`, `pq.rs`, `device.rs`, `drop.rs`,
    `backup.rs`.
@@ -52,15 +52,15 @@ CA), media parsers (fuzzed and run without keys), and UI styling.
 |---|---|
 | Stolen disk or backup (powered off) | Ciphertext only: Padmé-padded blob sizes, record count and sizes in 256-byte steps, write times, and keyslot count. No names, exact sizes, file types, folder tree, or contents. |
 | Root on the running, unlocked server | Holds `K_server`: sees node IDs, blob IDs, padded sizes, which nodes have blobs or thumbnails, name tags, and access times. Cannot read names, types, exact sizes, folder structure, or contents, and clients reject tampered records. |
-| Root on the server, also modifying the served web app | Caught wherever the Kerosene Verify extension runs (signed release manifest, §12) and on the native Android app. Browsers without the extension are not covered; use a desktop browser with the extension, Android, or the CLI when that matters. |
-| Server replaying old records, hiding files, or rolling back state | Rejected by any client that has seen a newer state (§11.7) or was enrolled with a first-contact anchor (QR code or `kerosene device anchor`). Header rollbacks attempting to un-revoke a device are rejected via `roster_version` (§13.5). |
+| Root on the server, also modifying the served web app | Caught wherever the Kerosene Verify extension runs (signed release manifest, section 12) and on the native Android app. Browsers without the extension are not covered; use a desktop browser with the extension, Android, or the CLI when that matters. |
+| Server replaying old records, hiding files, or rolling back state | Rejected by any client that has seen a newer state (section 11.7) or was enrolled with a first-contact anchor (QR code or `kerosene device anchor`). Header rollbacks attempting to un-revoke a device are rejected via `roster_version` (section 13.5). |
 | Attacker on the LAN without the password | TLS 1.3 only; the password slot is only sent after the client proves the password (slot type 3), preventing offline guessing over the LAN. Online guesses are rate-limited and logged into the drop box. |
 | Offline password guessing from a copied disk | Argon2id at 256 MiB and ~1 s per guess (never lowered). Setup and password changes offer a 7-word passphrase (77 bits) and warn before accepting a weak password. Optional WebAuthn PRF / FIDO2 `hmac-secret` mixes a 256-bit hardware secret into the password slot. |
 | Future quantum computer | Symmetric 256-bit keys at rest; hybrid post-quantum TLS (`X25519MLKEM768`); hybrid X25519 + ML-KEM-768 and Ed25519 + ML-DSA-65/87 for device keys, drop box, backups, and release manifests. |
 
 ## 4. Areas worth close scrutiny
 
-1. **First contact.** Rollback detection (§11.7) compares against what a client
+1. **First contact.** Rollback detection (section 11.7) compares against what a client
    has previously seen. Out-of-band pairing (the client-built Add-a-device QR
    code and `kerosene device anchor`) carries `(vault_id, counter,
    state_digest, m_cost, t_cost)` from an already-trusted device so
@@ -69,24 +69,24 @@ CA), media parsers (fuzzed and run without keys), and UI styling.
    trusts the first state it sees.
 2. **Web app integrity chain.** Without the extension, a browser executes
    whatever JavaScript the server delivers. Kerosene Verify closes that gap on
-   desktop browsers (§12). Because Chromium does not let extensions inspect
+   desktop browsers (section 12). Because Chromium does not let extensions inspect
    sub-fetches made inside dedicated/shared workers or service workers, the
    verified scripts carry pinned SHA-256 hashes for their WebAssembly modules
    and the service worker pins every file `pdf.js` loads (`/pdfjs/`). Is that
    chain airtight, and does anything slip past it?
 3. **Record and state sealing.** Records and the state record use
-   XChaCha20-Poly1305 with random 192-bit nonces (§11.2), and the state digest
-   is an XOR of keyed per-record HMAC tags (§11.7). Is the XOR combiner's
+   XChaCha20-Poly1305 with random 192-bit nonces (section 11.2), and the state digest
+   is an XOR of keyed per-record HMAC tags (section 11.7). Is the XOR combiner's
    algebraic structure any concern when every tag is keyed under `K_state_tag`?
-4. **Name tags.** Name tags (§11.6) let the server enforce unique names inside
+4. **Name tags.** Name tags (section 11.6) let the server enforce unique names inside
    a folder without knowing the names, and the unnamed form hides trash state.
    Is there any metadata leak we missed?
-5. **Size padding.** Padmé (§11.8) caps overhead at 12%. Thumbnails and
+5. **Size padding.** Padmé (section 11.8) caps overhead at 12%. Thumbnails and
    previews are padded too, though a photo still shows up as three blobs
    written around the same time.
 6. **Reload bundle.** To avoid running Argon2id again on page reload, a tab
    stores the master key in `sessionStorage` sealed under a per-session secret
-   kept only in server RAM (§11.10). A server compromised while a session is
+   kept only in server RAM (section 11.10). A server compromised while a session is
    live can unwrap it; locking wipes the secret immediately.
 7. **Browser memory.** Keys live inside WebAssembly linear memory and are wiped
    on lock, while decrypted file bytes pass through browser caches or GPU

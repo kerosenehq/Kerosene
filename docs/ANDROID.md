@@ -25,7 +25,7 @@ Rust core (`crates/kerosene-mobile` via UniFFI).
   Argon2id floor before its very first unlock.
 - **Post-quantum StrongBox / Biometric unlock (opt-in)**: enrolling the phone
   creates a hybrid `X25519 + ML-KEM-768` / `Ed25519 + ML-DSA-65` device
-  identity (`docs/FORMAT.md` §13), seals its 160-byte canonical seeds under
+  identity (`docs/FORMAT.md` section 13), seals its 160-byte canonical seeds under
   an Android Keystore AES-256-GCM key (`setIsStrongBoxBacked(true)` with
   TEE fallback, `BIOMETRIC_STRONG` required on every use, invalidated on new
   biometric enrollment), and adds a revocable slot 4 to `vault.header`.
@@ -53,7 +53,7 @@ Rust core (`crates/kerosene-mobile` via UniFFI).
   URIs, and explicit SAF exports.
 - **Photos**: timeline grouped by month and day with select-all checks on
   each, albums (create, add, remove, cover, rename, delete) and favorites
-  sealed like every other record (`docs/FORMAT.md` §15), quick filters
+  sealed like every other record (`docs/FORMAT.md` section 15), quick filters
   (favorites, videos, RAW, screenshots, panoramas), instant in-memory ThumbHash
   placeholders, RAM-only thumbnails, EXIF/GPS details sheet, and native
   on-device WebP thumbnail/preview generation (including HEIC and Android
@@ -70,7 +70,7 @@ Rust core (`crates/kerosene-mobile` via UniFFI).
   foreground service uploads new photos/videos with native WebP thumbnails
   into Photos (keys never touch disk). While the vault is locked, a
   WorkManager job uploads them to the vault's drop box instead
-  ([FORMAT.md](FORMAT.md) §16.5): it holds only the phone's upload-only
+  ([FORMAT.md](FORMAT.md) section 16.5): it holds only the phone's upload-only
   (`role = 3`) key, unwrapped from StrongBox/TEE for the run, and the drop
   public key pinned while the vault was unlocked, so it cannot read the
   vault. Both respect Wi-Fi-only mode and deduplicate locally via opaque

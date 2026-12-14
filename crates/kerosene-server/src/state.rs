@@ -1148,7 +1148,7 @@ impl AppState {
         self.lock_with_reason(lock_reason::MANUAL);
     }
 
-    /// Locks with an explicit reason code (`lock_reason::*` in FORMAT.md §16.4).
+    /// Locks with an explicit reason code (`lock_reason::*` in FORMAT.md section 16.4).
     pub fn lock_with_reason(&self, reason: u64) {
         self.0.sessions.lock().unwrap().clear();
         self.0.challenges.lock().unwrap().clear();

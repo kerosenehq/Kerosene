@@ -1,4 +1,4 @@
-//! Sealed drop box storage (`drop/` beside `blobs/`, FORMAT.md §16).
+//! Sealed drop box storage (`drop/` beside `blobs/`, FORMAT.md section 16).
 //!
 //! Each sealed item is a separate ciphertext file named by a random 16-byte
 //! lowercase hex ID, written atomically with [`write_atomic`]. The directory

@@ -2,7 +2,7 @@
 
 Whenever you replace a file in Kerosene, the previous encrypted blob stays put
 as a **version**, so you can download, restore, or delete earlier copies
-whenever you need to. The on-disk format is in [FORMAT.md](FORMAT.md) §15.4.
+whenever you need to. The on-disk format is in [FORMAT.md](FORMAT.md) section 15.4.
 
 ## When a version is created
 

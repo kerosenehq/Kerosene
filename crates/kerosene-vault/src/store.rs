@@ -947,7 +947,7 @@ impl Store {
         Ok(())
     }
 
-    /// Lists sealed drop items waiting in `drop/` (FORMAT.md §16).
+    /// Lists sealed drop items waiting in `drop/` (FORMAT.md section 16).
     pub fn list_drop(&self) -> Result<Vec<crate::drop::DropMeta>> {
         crate::drop::DropStore::new(&self.dir).list()
     }
@@ -963,12 +963,12 @@ impl Store {
     }
 
     /// Reads the 24-byte STREAM header and file length of a completed drop
-    /// blob in `drop/blobs/` (FORMAT.md §16.5).
+    /// blob in `drop/blobs/` (FORMAT.md section 16.5).
     pub fn drop_blob_head(&self, blob: &BlobId) -> Result<([u8; BLOB_HEADER_LEN], u64)> {
         crate::drop::DropBlobStore::new(&self.dir, crate::drop::DEFAULT_DROP_QUOTA).blob_head(blob)
     }
 
-    /// Deletes rejected drop blobs from `drop/blobs/` (FORMAT.md §16.5).
+    /// Deletes rejected drop blobs from `drop/blobs/` (FORMAT.md section 16.5).
     pub fn delete_drop_blobs(&self, blobs: &[BlobId]) -> Result<usize> {
         crate::drop::DropBlobStore::new(&self.dir, crate::drop::DEFAULT_DROP_QUOTA).delete_blobs(blobs)
     }

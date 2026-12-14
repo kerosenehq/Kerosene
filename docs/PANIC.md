@@ -3,7 +3,7 @@
 Any enrolled device can lock the server right away — even if the vault is
 already locked — and optionally block a lost or stolen device until you get a
 chance to revoke it. The signed message layout is in [FORMAT.md](FORMAT.md)
-§13.6.
+section 13.6.
 
 ## How to trigger a panic
 
