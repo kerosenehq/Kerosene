@@ -16,7 +16,11 @@ use serde_json::{Value, json};
 
 const BINARY_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SHIPPED_UNIT: &str = include_str!("../../../dist/kerosene.service");
-const UNIT_PATH: &str = "/etc/systemd/system/kerosene.service";
+const ETC_UNIT_PATH: &str = "/etc/systemd/system/kerosene.service";
+const PKG_UNIT_PATH: &str = "/usr/lib/systemd/system/kerosene.service";
+const LOCAL_BIN_PATH: &str = "/usr/local/bin/kerosene";
+const PKG_BIN_PATH: &str = "/usr/bin/kerosene";
+const DROPIN_DIR: &str = "/etc/systemd/system/kerosene.service.d";
 const MIN_MEMLOCK_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 const WARN_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024; // 5 GiB
 const WARN_FREE_PCT: f64 = 10.0;
@@ -183,9 +187,23 @@ pub fn run(opts: &DoctorOptions) -> ExitCode {
         .or_else(|| service_info.as_ref().and_then(|s| s.backup_dir.clone()));
     checks.push(check_backups(backup_dir.as_deref()));
 
-    // 10. Installed systemd unit matches the unit shipped by this release.
+    // 10. Installed systemd unit matches the unit shipped by this release
+    //     (packaged /usr/lib unit or install.sh /etc unit), plus dual-install
+    //     and stale drop-in warnings.
     if !in_docker {
-        checks.push(check_unit_file(Path::new(UNIT_PATH), SHIPPED_UNIT));
+        checks.push(check_unit_file(
+            Path::new(ETC_UNIT_PATH),
+            Path::new(PKG_UNIT_PATH),
+            Path::new(LOCAL_BIN_PATH),
+            Path::new(PKG_BIN_PATH),
+            SHIPPED_UNIT,
+        ));
+        if Path::new(PKG_UNIT_PATH).exists()
+            && !Path::new(ETC_UNIT_PATH).exists()
+            && let Some(warn) = check_packaged_dropins(Path::new(DROPIN_DIR))
+        {
+            checks.push(warn);
+        }
     }
 
     let failed = checks.iter().any(|c| c.status == Status::Fail);
@@ -420,7 +438,7 @@ fn check_service(info: &ServiceInfo) -> Check {
         return Check::fail(
             "service",
             "kerosene.service is not installed",
-            "Install the service with `sudo ./install.sh`.",
+            "Install the service with `sudo kerosene setup` or `sudo ./install.sh`.",
         );
     }
     if info.active_state == "active" {
@@ -824,7 +842,7 @@ fn evaluate_mdns(local_name: &str, listen_addrs: &[SocketAddr], resolved: Result
                 fmt_ips(&matched),
                 fmt_ips(&extra)
             ),
-            "Set `allow-interfaces=<lan-iface>` in /etc/avahi/avahi-daemon.conf (or re-run install.sh) so virtual/link-local addresses are not advertised.",
+            "Set `allow-interfaces=<lan-iface>` in /etc/avahi/avahi-daemon.conf (or run `sudo kerosene setup --configure-avahi`) so virtual/link-local addresses are not advertised.",
         );
     }
 
@@ -1168,34 +1186,150 @@ fn evaluate_backups(dir: &Path, gens: &[kerosene_vault::BackupGeneration], now_m
     )
 }
 
-fn check_unit_file(installed_path: &Path, shipped: &str) -> Check {
-    match fs::read_to_string(installed_path) {
-        Ok(installed) if installed == shipped => Check::ok(
+fn packaged_shipped_unit(shipped_etc: &str) -> String {
+    shipped_etc.replace(LOCAL_BIN_PATH, PKG_BIN_PATH)
+}
+
+fn check_unit_file(
+    etc_unit: &Path,
+    pkg_unit: &Path,
+    local_bin: &Path,
+    pkg_bin: &Path,
+    shipped_etc: &str,
+) -> Check {
+    let has_etc = etc_unit.exists();
+    let has_pkg = pkg_unit.exists();
+    let has_local_bin = local_bin.exists();
+    let has_pkg_bin = pkg_bin.exists();
+
+    if has_etc && has_pkg {
+        return Check::warn(
             "unit_file",
             format!(
-                "{} matches this release (v{BINARY_VERSION})",
-                installed_path.display()
+                "both {} (install.sh) and {} (package) exist; the /etc unit overrides the packaged unit",
+                etc_unit.display(),
+                pkg_unit.display()
             ),
-        ),
-        Ok(_) => Check::warn(
-            "unit_file",
-            format!(
-                "{} differs from the unit shipped with v{BINARY_VERSION}",
-                installed_path.display()
-            ),
-            "Update it with `sudo ./install.sh --upgrade` (keep custom flags in /etc/systemd/system/kerosene.service.d/).",
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Check::fail(
-            "unit_file",
-            format!("{} not found", installed_path.display()),
-            "Install the service unit with `sudo ./install.sh --upgrade`.",
-        ),
-        Err(e) => Check::fail(
-            "unit_file",
-            format!("cannot read {}: {e}", installed_path.display()),
-            "Run `sudo kerosene doctor`.",
-        ),
+            "Run `sudo install.sh --uninstall` (keeps your vault), then `sudo kerosene setup` to switch to the packaged service.",
+        );
     }
+
+    if has_pkg && has_local_bin {
+        return Check::warn(
+            "unit_file",
+            format!(
+                "packaged unit {} is installed, but {} still exists and shadows {} on PATH",
+                pkg_unit.display(),
+                local_bin.display(),
+                pkg_bin.display()
+            ),
+            "Run `sudo install.sh --uninstall` (keeps your vault), then `sudo kerosene setup`.",
+        );
+    }
+
+    if has_etc && has_pkg_bin {
+        return Check::warn(
+            "unit_file",
+            format!(
+                "{} (install.sh) exists alongside packaged binary {}",
+                etc_unit.display(),
+                pkg_bin.display()
+            ),
+            "Run `sudo install.sh --uninstall` (keeps your vault), then `sudo kerosene setup` to switch to the packaged service.",
+        );
+    }
+
+    if has_pkg {
+        let shipped_pkg = packaged_shipped_unit(shipped_etc);
+        return match fs::read_to_string(pkg_unit) {
+            Ok(installed) if installed == shipped_pkg => Check::ok(
+                "unit_file",
+                format!("{} matches this release (v{BINARY_VERSION})", pkg_unit.display()),
+            ),
+            Ok(_) => Check::warn(
+                "unit_file",
+                format!(
+                    "{} differs from the packaged unit shipped with v{BINARY_VERSION}",
+                    pkg_unit.display()
+                ),
+                "Reinstall the kerosene package to restore the unit (keep custom flags in /etc/systemd/system/kerosene.service.d/).",
+            ),
+            Err(e) => Check::fail(
+                "unit_file",
+                format!("cannot read {}: {e}", pkg_unit.display()),
+                "Run `sudo kerosene doctor`.",
+            ),
+        };
+    }
+
+    if has_etc {
+        return match fs::read_to_string(etc_unit) {
+            Ok(installed) if installed == shipped_etc => Check::ok(
+                "unit_file",
+                format!("{} matches this release (v{BINARY_VERSION})", etc_unit.display()),
+            ),
+            Ok(_) => Check::warn(
+                "unit_file",
+                format!(
+                    "{} differs from the unit shipped with v{BINARY_VERSION}",
+                    etc_unit.display()
+                ),
+                "Update it with `sudo ./install.sh --upgrade` (keep custom flags in /etc/systemd/system/kerosene.service.d/).",
+            ),
+            Err(e) => Check::fail(
+                "unit_file",
+                format!("cannot read {}: {e}", etc_unit.display()),
+                "Run `sudo kerosene doctor`.",
+            ),
+        };
+    }
+
+    Check::fail(
+        "unit_file",
+        format!(
+            "kerosene.service not found in {} or {}",
+            pkg_unit.display(),
+            etc_unit.display()
+        ),
+        "Install the service with `sudo kerosene setup` or `sudo ./install.sh --upgrade`.",
+    )
+}
+
+fn check_packaged_dropins(dropin_dir: &Path) -> Option<Check> {
+    let entries = fs::read_dir(dropin_dir).ok()?;
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("conf"))
+        .collect();
+    paths.sort();
+
+    let mut stale = Vec::new();
+    for path in paths {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let has_local = text.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && !trimmed.starts_with(';')
+                && trimmed.contains(LOCAL_BIN_PATH)
+        });
+        if has_local {
+            stale.push(path.display().to_string());
+        }
+    }
+    if stale.is_empty() {
+        return None;
+    }
+    Some(Check::warn(
+        "drop_ins",
+        format!(
+            "systemd drop-in(s) reference {LOCAL_BIN_PATH} instead of {PKG_BIN_PATH}: {}",
+            stale.join(", ")
+        ),
+        "Update those drop-in file(s) to use /usr/bin/kerosene (or remove stale ones) and run `sudo systemctl daemon-reload && sudo systemctl restart kerosene`.",
+    ))
 }
 
 fn now_secs() -> i64 {
@@ -1499,17 +1633,79 @@ mod tests {
     }
 
     #[test]
-    fn check_unit_file_compares_against_shipped() {
+    fn check_unit_file_handles_etc_packaged_and_dual_installs() {
         let mut rnd = [0u8; 8];
         getrandom::fill(&mut rnd).unwrap();
         let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("kerosene-doctor-unit-{hex}.service"));
+        let dir = std::env::temp_dir().join(format!("kerosene-doctor-unit-{hex}"));
+        fs::create_dir_all(&dir).unwrap();
 
-        assert_eq!(check_unit_file(&path, SHIPPED_UNIT).status, Status::Fail);
-        fs::write(&path, SHIPPED_UNIT).unwrap();
-        assert_eq!(check_unit_file(&path, SHIPPED_UNIT).status, Status::Ok);
-        fs::write(&path, "# modified\n").unwrap();
-        assert_eq!(check_unit_file(&path, SHIPPED_UNIT).status, Status::Warn);
-        fs::remove_file(&path).unwrap();
+        let etc_unit = dir.join("etc.service");
+        let pkg_unit = dir.join("pkg.service");
+        let local_bin = dir.join("local-kerosene");
+        let pkg_bin = dir.join("pkg-kerosene");
+        let shipped_pkg = packaged_shipped_unit(SHIPPED_UNIT);
+
+        // Neither installed -> FAIL.
+        assert_eq!(
+            check_unit_file(&etc_unit, &pkg_unit, &local_bin, &pkg_bin, SHIPPED_UNIT).status,
+            Status::Fail
+        );
+
+        // Pure install.sh unit -> OK when matching, WARN when modified.
+        fs::write(&etc_unit, SHIPPED_UNIT).unwrap();
+        assert_eq!(
+            check_unit_file(&etc_unit, &pkg_unit, &local_bin, &pkg_bin, SHIPPED_UNIT).status,
+            Status::Ok
+        );
+        fs::write(&etc_unit, "# modified\n").unwrap();
+        assert_eq!(
+            check_unit_file(&etc_unit, &pkg_unit, &local_bin, &pkg_bin, SHIPPED_UNIT).status,
+            Status::Warn
+        );
+
+        // Both units installed -> WARN with switch-over instructions.
+        fs::write(&etc_unit, SHIPPED_UNIT).unwrap();
+        fs::write(&pkg_unit, &shipped_pkg).unwrap();
+        let both = check_unit_file(&etc_unit, &pkg_unit, &local_bin, &pkg_bin, SHIPPED_UNIT);
+        assert_eq!(both.status, Status::Warn);
+        assert!(both.fix.as_deref().unwrap().contains("install.sh --uninstall"));
+        assert!(both.fix.as_deref().unwrap().contains("kerosene setup"));
+
+        // Pure packaged unit -> OK when matching, WARN when modified.
+        fs::remove_file(&etc_unit).unwrap();
+        assert_eq!(
+            check_unit_file(&etc_unit, &pkg_unit, &local_bin, &pkg_bin, SHIPPED_UNIT).status,
+            Status::Ok
+        );
+        fs::write(&pkg_unit, "# modified\n").unwrap();
+        assert_eq!(
+            check_unit_file(&etc_unit, &pkg_unit, &local_bin, &pkg_bin, SHIPPED_UNIT).status,
+            Status::Warn
+        );
+
+        // Packaged unit + leftover /usr/local/bin/kerosene -> WARN.
+        fs::write(&pkg_unit, &shipped_pkg).unwrap();
+        fs::write(&local_bin, "bin").unwrap();
+        let shadow = check_unit_file(&etc_unit, &pkg_unit, &local_bin, &pkg_bin, SHIPPED_UNIT);
+        assert_eq!(shadow.status, Status::Warn);
+        assert!(shadow.message.contains("shadows"));
+
+        // Drop-in referencing /usr/local/bin/kerosene -> WARN, never modifies file.
+        let dropin_dir = dir.join("dropins");
+        fs::create_dir_all(&dropin_dir).unwrap();
+        let ovr = dropin_dir.join("override.conf");
+        let ovr_text = "[Service]\nExecStart=\nExecStart=/usr/local/bin/kerosene serve\n";
+        fs::write(&ovr, ovr_text).unwrap();
+        let dropin_warn = check_packaged_dropins(&dropin_dir).unwrap();
+        assert_eq!(dropin_warn.status, Status::Warn);
+        assert!(dropin_warn.message.contains("override.conf"));
+        assert_eq!(fs::read_to_string(&ovr).unwrap(), ovr_text);
+
+        // Drop-in using /usr/bin/kerosene -> no warning.
+        fs::write(&ovr, "[Service]\nExecStart=/usr/bin/kerosene serve\n").unwrap();
+        assert!(check_packaged_dropins(&dropin_dir).is_none());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
