@@ -3,7 +3,81 @@
 This guide takes you from downloading a release to a running Kerosene server
 with your computers and phone backing up photos end to end.
 
-## 1. Download and verify a release
+## 1. Install Kerosene
+
+### Option A: Signed `apt` or `dnf` repository (recommended)
+
+Supported: **Debian 12+**, **Ubuntu 22.04+** (`amd64`, `arm64`), **Fedora 40+**,
+and **RHEL/Rocky 9+** (`x86_64`, `aarch64`). `apt` and `dnf` verify every
+download against Kerosene's offline Ed25519 OpenPGP repository key before
+installing:
+
+- Repository OpenPGP key fingerprint: `TODO_REPLACE_WITH_40_HEX_OPENPGP_FINGERPRINT`
+  (see [docs/release-keys/README.md](release-keys/README.md))
+
+#### Debian / Ubuntu (`apt`)
+
+```sh
+curl -fsSL https://kerosenehq.github.io/packages/kerosene-archive-keyring.gpg \
+  | sudo tee /usr/share/keyrings/kerosene-archive-keyring.gpg >/dev/null
+gpg --show-keys --with-fingerprint /usr/share/keyrings/kerosene-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/kerosene-archive-keyring.gpg] https://kerosenehq.github.io/packages/apt stable main" \
+  | sudo tee /etc/apt/sources.list.d/kerosene.list
+sudo apt update && sudo apt install kerosene
+```
+
+#### Fedora / RHEL / Rocky (`dnf`)
+
+```sh
+sudo tee /etc/yum.repos.d/kerosene.repo <<'EOF'
+[kerosene]
+name=Kerosene
+baseurl=https://kerosenehq.github.io/packages/rpm/$basearch
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://kerosenehq.github.io/packages/kerosene-archive-keyring.asc
+EOF
+sudo dnf install kerosene
+```
+
+Installing the package creates the `kerosene` system user (via `sysusers.d`)
+and installs `/usr/bin/kerosene` and the hardened systemd units in
+`/usr/lib/systemd/system/`. It does **not** start the service automatically.
+
+Next, run:
+
+```sh
+sudo kerosene setup
+```
+
+`kerosene setup` detects your private LAN address(es), checks for a host mDNS
+responder (offering to restrict `avahi-daemon`'s `allow-interfaces`), enables
+`kerosene.service` and `kerosene-listen-check.timer`, starts Kerosene in
+browser setup mode, prints the setup link, QR code, and one-time setup code,
+and finishes with `kerosene doctor`. Pass `--init` to create the vault in the
+terminal instead, `--listen HOST:PORT` to pin explicit addresses, or
+`--tailscale` to also bind your Tailscale IPv6 address.
+
+- **Upgrades:** `sudo apt upgrade` or `sudo dnf upgrade` reloads systemd,
+  restarts `kerosene.service` only if it was running, and runs
+  `kerosene doctor`. It never touches `/var/lib/kerosene`.
+- **Removal:** `sudo apt remove kerosene` stops and disables the service and
+  timer and keeps `/var/lib/kerosene`. `sudo apt purge kerosene` and
+  `sudo dnf remove kerosene` also keep `/var/lib/kerosene` whenever it holds a
+  vault (printing the exact `sudo rm -rf /var/lib/kerosene` command), and
+  remove `/var/lib/kerosene` automatically only if it is empty or still in
+  setup mode.
+- **Switching from an `install.sh` install:** `/etc/systemd/system/kerosene.service`
+  and `/usr/local/bin/kerosene` from `install.sh` override the packaged unit
+  and binary. Remove them without touching your vault, then run setup:
+
+  ```sh
+  sudo ./install.sh --uninstall   # keeps /var/lib/kerosene
+  sudo kerosene setup
+  ```
+
+### Option B: Download and verify a release tarball (`install.sh`)
 
 Download the Linux release tarball for your architecture (`x86_64` or `arm64`),
 `SHA256SUMS`, and `SHA256SUMS.sig` from
@@ -370,7 +444,16 @@ Each entry below corresponds to a check reported by `kerosene doctor`:
   signature. Add `--backup-dir DIR --backup-every 6h` to `kerosene serve` (with
   `ReadWritePaths=DIR` in systemd), unlock Kerosene in the browser to sign
   pending snapshots, or run `kerosene backup DIR`.
-- **`unit_file` (`WARN`)** — `/etc/systemd/system/kerosene.service` differs
-  from the unit shipped by this release. Re-run `sudo ./install.sh --upgrade`
-  (keep site-specific tweaks in a drop-in via `sudo systemctl edit kerosene`
-  rather than editing the unit file directly).
+- **`unit_file` (`WARN`)** — The installed `kerosene.service` (packaged
+  `/usr/lib/systemd/system/kerosene.service` or `install.sh`'s
+  `/etc/systemd/system/kerosene.service`) differs from this release, or both
+  an `install.sh` install and a package install are present at the same time.
+  To switch from `install.sh` to the package, run
+  `sudo ./install.sh --uninstall` (keeps `/var/lib/kerosene`), then
+  `sudo kerosene setup`. Keep site-specific tweaks in a drop-in via
+  `sudo systemctl edit kerosene`.
+- **`drop_ins` (`WARN`)** — A systemd drop-in under
+  `/etc/systemd/system/kerosene.service.d/` still references
+  `/usr/local/bin/kerosene` while using the packaged `/usr/bin/kerosene` unit.
+  Update the path in that drop-in (or remove the stale drop-in) and run
+  `sudo systemctl daemon-reload && sudo systemctl restart kerosene`.

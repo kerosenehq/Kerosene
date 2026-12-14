@@ -14,7 +14,43 @@ A self-hosted encrypted drive for files and photos: one Linux machine at home ho
 
 ## Install
 
-For a complete step-by-step walkthrough — verifying downloads, installing with systemd or Docker, creating your vault in the browser, trusting the local CA on each device, Android photo backup, backups, and troubleshooting — read **[docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)**.
+For a complete step-by-step walkthrough — signed `apt`/`dnf` repositories, verifying tarball downloads, systemd or Docker setup, creating your vault in the browser, trusting the local CA on each device, Android photo backup, backups, and troubleshooting — read **[docs/GETTING_STARTED.md](docs/GETTING_STARTED.md)**.
+
+### Debian / Ubuntu (`apt`)
+
+Supported: Debian 12+, Ubuntu 22.04+ (`amd64` and `arm64`). The package manager verifies every download against Kerosene's OpenPGP repository signing key (fingerprint: `TODO_REPLACE_WITH_40_HEX_OPENPGP_FINGERPRINT`, see [docs/release-keys/README.md](docs/release-keys/README.md)):
+
+```sh
+curl -fsSL https://kerosenehq.github.io/packages/kerosene-archive-keyring.gpg \
+  | sudo tee /usr/share/keyrings/kerosene-archive-keyring.gpg >/dev/null
+gpg --show-keys --with-fingerprint /usr/share/keyrings/kerosene-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/kerosene-archive-keyring.gpg] https://kerosenehq.github.io/packages/apt stable main" \
+  | sudo tee /etc/apt/sources.list.d/kerosene.list
+sudo apt update && sudo apt install kerosene
+sudo kerosene setup
+```
+
+### Fedora / RHEL / Rocky (`dnf`)
+
+Supported: Fedora 40+, RHEL/Rocky 9+ (`x86_64` and `aarch64`):
+
+```sh
+sudo tee /etc/yum.repos.d/kerosene.repo <<'EOF'
+[kerosene]
+name=Kerosene
+baseurl=https://kerosenehq.github.io/packages/rpm/$basearch
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://kerosenehq.github.io/packages/kerosene-archive-keyring.asc
+EOF
+sudo dnf install kerosene
+sudo kerosene setup
+```
+
+`apt upgrade` / `dnf upgrade` keeps Kerosene current without touching your vault. Switching from an existing `install.sh` install? Run `sudo ./install.sh --uninstall` (keeps `/var/lib/kerosene`), then `sudo kerosene setup`.
+
+### Tarball (`install.sh`) and other Linux distributions
 
 Download the Linux release tarball (`x86_64` or `arm64`), `SHA256SUMS`, and `SHA256SUMS.sig` from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.2.0), verify before unpacking, and run `install.sh`:
 
@@ -116,6 +152,7 @@ Settings → Add a device.
 
 | Command | What it does |
 |---|---|
+| `setup` | Configure and start the Kerosene systemd service as root (listen detection, mDNS/avahi check, browser setup mode by default, `kerosene-listen-check.timer`, and `doctor`) |
 | `init` | Create a vault in the terminal; shows the recovery phrase once |
 | `serve` | Serve the web app over HTTPS; starts locked when a vault exists, or in browser setup mode on an empty data directory |
 | `setup-code` | Print the one-time setup code and QR code while the server is in browser setup mode |

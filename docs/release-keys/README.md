@@ -54,3 +54,28 @@ post-quantum signatures (ML-DSA-65 and ML-DSA-87) are not checked. To check
 all three signatures on Ubuntu 24.04 before installing, run the OpenSSL
 commands inside a `debian:trixie-slim` container, or run `kerosene verify-release`
 once Kerosene is installed.
+
+## OpenPGP repository signing key (apt and dnf)
+
+`apt` and `dnf` / `rpm` verify OpenPGP signatures rather than raw SPKI
+signatures, so the signed package repositories use a separate offline Ed25519
+OpenPGP key with a two-year expiry and no encryption subkeys.
+
+| Artifact | Value |
+|---|---|
+| Public keyring (binary, for `apt`) | `docs/release-keys/kerosene-archive-keyring.gpg` |
+| Public keyring (armored, for `dnf`/`rpm`) | `docs/release-keys/kerosene-archive-keyring.asc` |
+| OpenPGP key fingerprint | `TODO_REPLACE_WITH_40_HEX_OPENPGP_FINGERPRINT` |
+| SHA-256 of `kerosene-archive-keyring.gpg` | `TODO_REPLACE_WITH_KEYRING_SHA256` |
+
+Both public keyring files also ship as release assets and are listed in
+`SHA256SUMS`, so they are covered by the Ed25519 + ML-DSA-65 + ML-DSA-87
+signatures in `SHA256SUMS.sig`.
+
+### Expiry and key changes
+
+The repository key expires on 2028-12-14. Before then it is either extended or
+replaced. Any change is announced in the release notes, and the new keyring
+ships in a signed release, covered by `SHA256SUMS.sig` as above. A planned
+replacement keeps both the old and the new key in the keyring for one release,
+so existing installations keep updating.
