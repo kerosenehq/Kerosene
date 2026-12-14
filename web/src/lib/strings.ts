@@ -278,6 +278,7 @@ export const t = {
     }
   },
   addDeviceHint: 'Scan the code with the phone or computer you want to add. It opens a page that installs and checks this server’s certificate.',
+  addDeviceFallback: 'Fallback (IP):',
   addDeviceLocalOnly: 'Kerosene only listens on this computer, so other devices cannot reach it. Restart it with your network address, for example kerosene serve --listen 192.168.1.20:8443.',
   copyLink: 'Copy link',
   copied: 'Copied',

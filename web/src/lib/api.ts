@@ -117,8 +117,15 @@ async function server<T>(method: string, path: string): Promise<T> {
   return data as T;
 }
 
-/** Setup links for other devices (one per LAN address) and the CA fingerprint. */
-export type DeviceSetup = { fingerprint: string; links: { address: string; url: string; qr: string | null }[] };
+/** Setup links for other devices (leading with .local plus IP fallbacks) and the CA fingerprint. */
+export type DeviceFallbackLink = { address: string; url: string };
+export type DeviceSetupLink = {
+  address: string;
+  url: string;
+  qr: string | null;
+  fallbacks?: DeviceFallbackLink[];
+};
+export type DeviceSetup = { fingerprint: string; links: DeviceSetupLink[] };
 
 export type Status = {
   setup?: boolean;

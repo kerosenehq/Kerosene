@@ -1726,11 +1726,16 @@ fn serve(
     } else {
         // Phones and other computers: scan to open the setup page, which
         // installs and checks the CA (see docs/DEVICES.md).
-        for addr in kerosene_server::devices::lan_addresses(listen) {
-            let url = kerosene_server::devices::setup_url(&addr, &fingerprint);
-            eprintln!("\nAdd a device: scan this code, or open {url}");
-            if let Some(qr) = kerosene_server::devices::terminal_qr(&url) {
+        let local_name = kerosene_server::tls::cert_local_name(&cli.data);
+        for link in kerosene_server::devices::primary_setup_links(listen, local_name.as_deref(), &fingerprint)
+        {
+            eprintln!("\nAdd a device: scan this code, or open {}", link.url);
+            if let Some(qr) = kerosene_server::devices::terminal_qr(&link.url) {
                 eprintln!("{qr}");
+            }
+            for fb in &link.fallbacks {
+                let fb_url = kerosene_server::devices::setup_url(fb, &fingerprint);
+                eprintln!("  Fallback (IP): {fb_url}");
             }
         }
     }
@@ -1791,20 +1796,10 @@ fn setup_code_cmd(cli: &Cli, url_override: Option<&str>) -> Result<ExitCode> {
         .map(|c| c.to_ascii_lowercase())
         .collect();
 
-    let urls: Vec<String> = if let Some(u) = url_override {
-        vec![u.trim().trim_end_matches('/').to_owned()]
-    } else {
-        let detected = doctor::detected_listen_addrs();
-        if !detected.is_empty() {
-            detected.into_iter().map(|a| format!("https://{a}")).collect()
-        } else {
-            vec!["https://127.0.0.1:8443".to_owned()]
-        }
-    };
-
     say(&format!("Setup code:     {}\n", formatted.as_str()));
     say(&format!("CA fingerprint: {fingerprint}\n"));
-    for base in &urls {
+    if let Some(u) = url_override {
+        let base = u.trim().trim_end_matches('/');
         let link = zeroize::Zeroizing::new(format!("{base}/setup#fp={fp_hex}&code={}", formatted.as_str()));
         say(&format!(
             "\nOpen in a browser or scan to set up:\n  {}\n",
@@ -1812,6 +1807,49 @@ fn setup_code_cmd(cli: &Cli, url_override: Option<&str>) -> Result<ExitCode> {
         ));
         if let Some(qr) = kerosene_server::devices::terminal_qr(link.as_str()) {
             say(&format!("{qr}\n"));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let detected = doctor::detected_listen_addrs();
+    let local_name = kerosene_server::tls::cert_local_name(&cli.data);
+    let primary =
+        kerosene_server::devices::primary_setup_links(&detected, local_name.as_deref(), &fingerprint);
+    if !primary.is_empty() {
+        for item in &primary {
+            let link = zeroize::Zeroizing::new(format!("{}&code={}", item.url, formatted.as_str()));
+            say(&format!(
+                "\nOpen in a browser or scan to set up:\n  {}\n",
+                link.as_str()
+            ));
+            if let Some(qr) = kerosene_server::devices::terminal_qr(link.as_str()) {
+                say(&format!("{qr}\n"));
+            }
+            for fb in &item.fallbacks {
+                let fb_link = zeroize::Zeroizing::new(format!(
+                    "{}&code={}",
+                    kerosene_server::devices::setup_url(fb, &fingerprint),
+                    formatted.as_str()
+                ));
+                say(&format!("  Fallback (IP): {}\n", fb_link.as_str()));
+            }
+        }
+    } else {
+        let fallback_bases: Vec<String> = if !detected.is_empty() {
+            detected.into_iter().map(|a| format!("https://{a}")).collect()
+        } else {
+            vec!["https://127.0.0.1:8443".to_owned()]
+        };
+        for base in &fallback_bases {
+            let link =
+                zeroize::Zeroizing::new(format!("{base}/setup#fp={fp_hex}&code={}", formatted.as_str()));
+            say(&format!(
+                "\nOpen in a browser or scan to set up:\n  {}\n",
+                link.as_str()
+            ));
+            if let Some(qr) = kerosene_server::devices::terminal_qr(link.as_str()) {
+                say(&format!("{qr}\n"));
+            }
         }
     }
     Ok(ExitCode::SUCCESS)

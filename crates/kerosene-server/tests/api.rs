@@ -821,6 +821,31 @@ async fn device_setup_links_and_ca_download() {
         fp.replace(':', "").to_lowercase()
     );
     assert_eq!(links[0]["url"], want);
+
+    // When the certificate includes <hostname>.local, /api/devices leads with
+    // .local + &fb=<ip>:<port> and exposes the IP fallback link.
+    let fp2 = kerosene_server::tls::generate(
+        &t.state.config().data_dir,
+        &["localhost".to_owned(), "vaultbox.local".to_owned()],
+    )
+    .unwrap();
+    let (s2, v2) = c.json("GET", "/api/devices", None).await;
+    assert_eq!(s2, StatusCode::OK);
+    let links2 = v2["links"].as_array().unwrap();
+    assert_eq!(links2.len(), 1);
+    assert_eq!(links2[0]["address"], "vaultbox.local:8443");
+    let fp2_hex = fp2.replace(':', "").to_lowercase();
+    assert_eq!(
+        links2[0]["url"],
+        format!("https://vaultbox.local:8443/setup#fp={fp2_hex}&fb=192.168.1.20:8443")
+    );
+    let fbs = links2[0]["fallbacks"].as_array().unwrap();
+    assert_eq!(fbs.len(), 1);
+    assert_eq!(fbs[0]["address"], "192.168.1.20:8443");
+    assert_eq!(
+        fbs[0]["url"],
+        format!("https://192.168.1.20:8443/setup#fp={fp2_hex}")
+    );
 }
 
 #[tokio::test]

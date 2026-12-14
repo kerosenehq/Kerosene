@@ -1368,7 +1368,13 @@ async function handle(port: Port, m: Msg): Promise<unknown> {
       const [m, t] = c.kdf_cost();
       const digest = c.state_digest();
       const v = c.vault_id();
-      const url = `https://${a.address}/setup#fp=${fp}&v=${v}&c=${c.seq}&d=${digest}&m=${m}&t=${t}`;
+      const fbs = Array.isArray(a.fallbacks)
+        ? (a.fallbacks as unknown[])
+            .filter((x): x is string => typeof x === 'string' && x.length > 0)
+            .slice(0, 2)
+        : [];
+      const fbSuffix = fbs.map((fb) => `&fb=${fb}`).join('');
+      const url = `https://${a.address}/setup#fp=${fp}&v=${v}&c=${c.seq}&d=${digest}&m=${m}&t=${t}${fbSuffix}`;
       return { url, qr: qr_svg(url) };
     }
     case 'mediaExtensions':

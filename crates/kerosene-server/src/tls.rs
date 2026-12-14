@@ -70,6 +70,59 @@ fn err(e: impl std::fmt::Display) -> TlsError {
     TlsError(e.to_string())
 }
 
+/// This machine's `.local` mDNS hostname (e.g. `nas.local`), read from
+/// `/proc/sys/kernel/hostname`, or `None` if unavailable or `localhost`.
+pub fn host_local_name() -> Option<String> {
+    let raw = fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    normalize_local_name(&raw)
+}
+
+/// Normalizes a hostname into `<host>.local`, returning `None` for empty or
+/// `localhost`.
+pub fn normalize_local_name(raw: &str) -> Option<String> {
+    let host = raw.trim().trim_end_matches('.');
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    if host.len() > 6 && host[host.len() - 6..].eq_ignore_ascii_case(".local") {
+        let base = &host[..host.len() - 6];
+        if base.is_empty() || base.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        Some(host.to_owned())
+    } else {
+        Some(format!("{host}.local"))
+    }
+}
+
+/// All `.local` hostnames listed in `tls/names.txt` (excluding `localhost.local`).
+pub fn cert_local_names(data_dir: &Path) -> Result<Vec<String>, TlsError> {
+    Ok(names(data_dir)?
+        .into_iter()
+        .filter(|n| {
+            let low = n.to_ascii_lowercase();
+            low.ends_with(".local") && low != "localhost.local" && low.len() > ".local".len()
+        })
+        .collect())
+}
+
+/// The `.local` hostname covered by this server's TLS certificate (`tls/names.txt`).
+/// Prefers the current host's `<hostname>.local` if readable and present in the
+/// certificate; otherwise returns the first `.local` name in `tls/names.txt`.
+/// Works inside the server Landlock sandbox (which allows reading `data_dir`).
+pub fn cert_local_name(data_dir: &Path) -> Option<String> {
+    let locals = cert_local_names(data_dir).ok()?;
+    if locals.is_empty() {
+        return None;
+    }
+    if let Some(current) = host_local_name()
+        && let Some(found) = locals.iter().find(|n| n.eq_ignore_ascii_case(&current))
+    {
+        return Some(found.clone());
+    }
+    locals.into_iter().next()
+}
+
 /// This machine's names and private addresses: `localhost`, the host name,
 /// `<hostname>.local`, loopback, and every private interface address.
 pub fn default_names() -> Vec<String> {
@@ -81,7 +134,9 @@ pub fn default_names() -> Vec<String> {
         let host = host.trim();
         if !host.is_empty() && host != "localhost" {
             names.insert(host.to_owned());
-            names.insert(format!("{host}.local"));
+            if let Some(local) = normalize_local_name(host) {
+                names.insert(local);
+            }
         }
     }
     for ip in interface_addresses() {

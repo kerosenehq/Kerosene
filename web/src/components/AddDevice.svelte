@@ -18,11 +18,22 @@
       const s = await api.devices();
       const links = await Promise.all(
         s.links.map(async (link) => {
+          const fallbackAddrs = (link.fallbacks ?? []).map((f) => f.address);
           const built = await vault.call<{ url: string; qr: string }>('setupQr', {
             address: link.address,
             fingerprint: s.fingerprint,
+            fallbacks: fallbackAddrs,
           });
-          return { address: link.address, url: built.url, qr: built.qr };
+          const fallbacks = await Promise.all(
+            fallbackAddrs.map(async (addr) => {
+              const fbBuilt = await vault.call<{ url: string; qr: string }>('setupQr', {
+                address: addr,
+                fingerprint: s.fingerprint,
+              });
+              return { address: addr, url: fbBuilt.url };
+            }),
+          );
+          return { address: link.address, url: built.url, qr: built.qr, fallbacks };
         }),
       );
       setup = { fingerprint: s.fingerprint, links };
@@ -57,6 +68,17 @@
         {/if}
         <code>{link.url.replace(/#.*/, '')}</code>
         <button class="btn" onclick={() => copy(link.url)}>{copied === link.url ? t.copied : t.copyLink}</button>
+        {#if link.fallbacks && link.fallbacks.length > 0}
+          <div class="fallbacks">
+            {#each link.fallbacks as fb (fb.url)}
+              <div class="fallback-row">
+                <span class="fallback-label">{t.addDeviceFallback}</span>
+                <code>{fb.url.replace(/#.*/, '')}</code>
+                <button class="btn btn-sm" onclick={() => copy(fb.url)}>{copied === fb.url ? t.copied : t.copyLink}</button>
+              </div>
+            {/each}
+          </div>
+        {/if}
       </div>
     {/each}
   {/if}
@@ -86,6 +108,28 @@
     height: 200px;
     border-radius: 8px;
     background: #fff;
+  }
+  .fallbacks {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 4px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .fallback-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+  .fallback-label {
+    color: var(--muted);
+  }
+  .btn-sm {
+    padding: 3px 8px;
+    font-size: 12px;
   }
   .fp {
     display: flex;
