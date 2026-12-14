@@ -155,29 +155,35 @@ pub fn run(opts: &DoctorOptions) -> ExitCode {
         in_docker,
     ));
 
-    // 2. Listen addresses still on a local interface AND in tls/names.txt.
+    // 2. Listen addresses still on a local interface AND covered by the TLS certificate.
     checks.push(check_addresses(&data_dir, &listen_addrs, in_docker));
 
-    // 3. Certificate expiry (server.crt and ca.crt).
+    // 3. Certificate .local hostname still matches this host's current hostname.
+    checks.push(check_cert_hostname(&data_dir));
+
+    // 4. mDNS resolution of <hostname>.local through the system resolver.
+    checks.push(check_mdns(&listen_addrs));
+
+    // 5. Certificate expiry (server.crt and ca.crt).
     checks.push(check_cert_expiry(&data_dir));
 
-    // 4. Locked-memory limit >= 1 GiB.
+    // 6. Locked-memory limit >= 1 GiB.
     checks.push(check_memlock(service_info.as_ref(), in_docker));
 
-    // 5. Kernel Landlock ABI (network rules need 6.7+ / ABI v4+).
+    // 7. Kernel Landlock ABI (network rules need 6.7+ / ABI v4+).
     checks.push(check_landlock());
 
-    // 6. Free space on data dir: WARN under 10% or 5 GiB.
+    // 8. Free space on data dir: WARN under 10% or 5 GiB.
     checks.push(check_disk_space(&data_dir));
 
-    // 7. Backups: configured or not, age of newest snapshot, pending signatures.
+    // 9. Backups: configured or not, age of newest snapshot, pending signatures.
     let backup_dir = opts
         .backup_dir
         .clone()
         .or_else(|| service_info.as_ref().and_then(|s| s.backup_dir.clone()));
     checks.push(check_backups(backup_dir.as_deref()));
 
-    // 8. Installed systemd unit matches the unit shipped by this release.
+    // 10. Installed systemd unit matches the unit shipped by this release.
     if !in_docker {
         checks.push(check_unit_file(Path::new(UNIT_PATH), SHIPPED_UNIT));
     }
@@ -452,6 +458,8 @@ fn check_version(
 ) -> Check {
     let target_url = if let Some(u) = &opts.url {
         Some(u.clone())
+    } else if let Some(loopback) = listen_addrs.iter().find(|a| a.ip().is_loopback()) {
+        Some(format!("https://{loopback}"))
     } else if let Some(first) = listen_addrs.first() {
         Some(format!("https://{first}"))
     } else if in_docker {
@@ -554,7 +562,15 @@ fn check_addresses(data_dir: &Path, listen_addrs: &[SocketAddr], in_docker: bool
         }
     };
     let live_ips: HashSet<IpAddr> = kerosene_server::tls::interface_addresses().into_iter().collect();
-    evaluate_addresses(data_dir, listen_addrs, &live_ips, &cert_names, in_docker)
+    let host_local = kerosene_server::tls::host_local_name();
+    evaluate_addresses(
+        data_dir,
+        listen_addrs,
+        &live_ips,
+        &cert_names,
+        host_local.as_deref(),
+        in_docker,
+    )
 }
 
 fn evaluate_addresses(
@@ -562,9 +578,13 @@ fn evaluate_addresses(
     listen_addrs: &[SocketAddr],
     live_ips: &HashSet<IpAddr>,
     cert_names: &[String],
+    host_local: Option<&str>,
     in_docker: bool,
 ) -> Check {
     let cert_set: HashSet<String> = cert_names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    let covered_by_local = host_local
+        .map(|h| cert_set.contains(&h.to_ascii_lowercase()))
+        .unwrap_or(false);
     let renew_fix = format!(
         "The machine's address changed: set a DHCP reservation on your router so your LAN IP stays fixed, or run `sudo kerosene --data {} tls renew` (warning: every device must trust the new CA afterwards).",
         data_dir.display()
@@ -579,11 +599,8 @@ fn evaluate_addresses(
                 .filter(|ip| !live_ips.contains(ip))
                 .map(|ip| ip.to_string())
                 .collect();
-            return if missing.is_empty() {
-                Check::ok(
-                    "addresses",
-                    "certificate IP addresses match active host interfaces",
-                )
+            return if missing.is_empty() || covered_by_local {
+                Check::ok("addresses", "certificate addresses match active host interfaces")
             } else {
                 Check::fail(
                     "addresses",
@@ -598,23 +615,28 @@ fn evaluate_addresses(
         return Check::warn(
             "addresses",
             "no --listen address found in service configuration",
-            "Pass --listen HOST:8443 in /etc/systemd/system/kerosene.service.d/.",
+            "Ensure kerosene-listen-check.timer is active or pass --listen HOST:8443 in /etc/systemd/system/kerosene.service.d/.",
         );
     }
 
     let mut problems = Vec::new();
+    let mut via_local_only = Vec::new();
     for addr in listen_addrs {
         let ip = addr.ip();
         let on_iface = live_ips.contains(&ip);
         let in_cert = cert_set.contains(&ip.to_string().to_ascii_lowercase());
-        if !on_iface && !in_cert {
+        if !on_iface && !in_cert && !covered_by_local {
             problems.push(format!(
                 "{addr} is neither on a local interface nor in the certificate"
             ));
         } else if !on_iface {
             problems.push(format!("{addr} is no longer assigned to any local interface"));
         } else if !in_cert {
-            problems.push(format!("{addr} is not covered by the TLS certificate"));
+            if covered_by_local {
+                via_local_only.push(addr.to_string());
+            } else {
+                problems.push(format!("{addr} is not covered by the TLS certificate"));
+            }
         }
     }
 
@@ -624,10 +646,21 @@ fn evaluate_addresses(
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        Check::ok(
-            "addresses",
-            format!("{list} present on interfaces and in TLS certificate"),
-        )
+        if via_local_only.is_empty() {
+            Check::ok(
+                "addresses",
+                format!("{list} present on interfaces and in TLS certificate"),
+            )
+        } else {
+            let local = host_local.unwrap_or("<hostname>.local");
+            Check::ok(
+                "addresses",
+                format!(
+                    "{list} present on interfaces ({} reached via {local} without regenerating CA)",
+                    via_local_only.join(", ")
+                ),
+            )
+        }
     } else {
         Check::fail(
             "addresses",
@@ -635,6 +668,172 @@ fn evaluate_addresses(
             renew_fix,
         )
     }
+}
+
+fn check_cert_hostname(data_dir: &Path) -> Check {
+    let cert_names = match kerosene_server::tls::names(data_dir) {
+        Ok(n) => n,
+        Err(_) => {
+            return Check::warn(
+                "cert_hostname",
+                "cannot read TLS certificate names",
+                "Initialize the vault or run `kerosene tls renew`.",
+            );
+        }
+    };
+    let host_local = kerosene_server::tls::host_local_name();
+    evaluate_cert_hostname(data_dir, host_local.as_deref(), &cert_names)
+}
+
+fn evaluate_cert_hostname(data_dir: &Path, host_local: Option<&str>, cert_names: &[String]) -> Check {
+    let Some(expected) = host_local else {
+        return Check::ok(
+            "cert_hostname",
+            "host name is localhost; no .local certificate name expected",
+        );
+    };
+    if cert_names.iter().any(|n| n.eq_ignore_ascii_case(expected)) {
+        return Check::ok("cert_hostname", format!("certificate covers {expected}"));
+    }
+    let existing_locals: Vec<&str> = cert_names
+        .iter()
+        .map(String::as_str)
+        .filter(|n| {
+            let low = n.to_ascii_lowercase();
+            low.ends_with(".local") && low != "localhost.local"
+        })
+        .collect();
+    let msg = if existing_locals.is_empty() {
+        format!("certificate has no .local name matching this host ({expected})")
+    } else {
+        format!(
+            "hostname changed since init: certificate covers {} instead of {expected}",
+            existing_locals.join(", ")
+        )
+    };
+    Check::warn(
+        "cert_hostname",
+        msg,
+        format!(
+            "Change the hostname back, or run `sudo kerosene --data {} tls renew` so the certificate covers {expected} (warning: every device must trust the new CA afterwards).",
+            data_dir.display()
+        ),
+    )
+}
+
+fn check_mdns(listen_addrs: &[SocketAddr]) -> Check {
+    let host_local = kerosene_server::tls::host_local_name();
+    let Some(name) = host_local else {
+        return Check::warn(
+            "mdns",
+            "host name is localhost; cannot resolve a .local mDNS name",
+            "Give this machine a non-localhost hostname (e.g. `sudo hostnamectl set-hostname myserver`).",
+        );
+    };
+    let resolved = resolve_system_ips(&name);
+    evaluate_mdns(&name, listen_addrs, resolved.as_deref().map_err(String::as_str))
+}
+
+fn resolve_system_ips(host: &str) -> Result<Vec<IpAddr>, String> {
+    use std::net::ToSocketAddrs;
+    let addrs = (host, 8443u16).to_socket_addrs().map_err(|e| e.to_string())?;
+    let mut ips = Vec::new();
+    for sa in addrs {
+        if !ips.contains(&sa.ip()) {
+            ips.push(sa.ip());
+        }
+    }
+    Ok(ips)
+}
+
+fn evaluate_mdns(local_name: &str, listen_addrs: &[SocketAddr], resolved: Result<&[IpAddr], &str>) -> Check {
+    let lan_listen_ips: HashSet<IpAddr> = listen_addrs
+        .iter()
+        .map(SocketAddr::ip)
+        .filter(|ip| !ip.is_loopback())
+        .collect();
+    let all_listen_ips: HashSet<IpAddr> = listen_addrs.iter().map(SocketAddr::ip).collect();
+
+    let ips = match resolved {
+        Ok(list) if !list.is_empty() => list,
+        Ok(_) => {
+            return Check::warn(
+                "mdns",
+                format!("{local_name} resolved to no addresses on this host"),
+                "Install/enable an mDNS responder (`avahi-daemon` or `systemd-resolved` with MulticastDNS=yes) and `libnss-mdns` so this host can resolve .local names.",
+            );
+        }
+        Err(err) => {
+            return Check::warn(
+                "mdns",
+                format!("this host cannot resolve {local_name} ({err})"),
+                "Ensure an mDNS responder (`avahi-daemon` or `systemd-resolved` with MulticastDNS=yes) is running; if phones can reach it but this host cannot, install `libnss-mdns` (nss-mdns).",
+            );
+        }
+    };
+
+    if all_listen_ips.is_empty() {
+        let list = ips.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+        return Check::warn(
+            "mdns",
+            format!("{local_name} resolves to {list}, but no listen addresses are configured"),
+            "Check kerosene.service listen configuration.",
+        );
+    }
+
+    let matched: Vec<IpAddr> = ips
+        .iter()
+        .copied()
+        .filter(|ip| all_listen_ips.contains(ip))
+        .collect();
+    let extra: Vec<IpAddr> = ips
+        .iter()
+        .copied()
+        .filter(|ip| !all_listen_ips.contains(ip))
+        .collect();
+
+    let fmt_ips = |list: &[IpAddr]| {
+        list.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    if matched.is_empty() {
+        return Check::warn(
+            "mdns",
+            format!(
+                "{local_name} resolves to {}, which Kerosene does not listen on",
+                fmt_ips(&extra)
+            ),
+            "Restrict avahi-daemon with `allow-interfaces=<lan-iface>` in /etc/avahi/avahi-daemon.conf (or check that kerosene.service is bound to the active LAN IP).",
+        );
+    }
+
+    if !extra.is_empty() {
+        return Check::warn(
+            "mdns",
+            format!(
+                "{local_name} resolves to {} (listening) and also {} (not listening)",
+                fmt_ips(&matched),
+                fmt_ips(&extra)
+            ),
+            "Set `allow-interfaces=<lan-iface>` in /etc/avahi/avahi-daemon.conf (or re-run install.sh) so virtual/link-local addresses are not advertised.",
+        );
+    }
+
+    if !lan_listen_ips.is_empty() && matched.iter().all(IpAddr::is_loopback) {
+        return Check::warn(
+            "mdns",
+            format!(
+                "{local_name} resolves only to loopback ({}) instead of LAN listen address",
+                fmt_ips(&matched)
+            ),
+            "Check /etc/hosts and avahi-daemon so other devices resolve the LAN IP.",
+        );
+    }
+
+    Check::ok("mdns", format!("{local_name} resolves to {}", fmt_ips(&matched)))
 }
 
 fn check_cert_expiry(data_dir: &Path) -> Check {
@@ -1097,12 +1296,12 @@ mod tests {
         live.insert("192.168.1.20".parse().unwrap());
         let cert = vec!["127.0.0.1".into(), "192.168.1.20".into()];
 
-        let ok = evaluate_addresses(dir, &[addr], &live, &cert, false);
+        let ok = evaluate_addresses(dir, &[addr], &live, &cert, None, false);
         assert_eq!(ok.status, Status::Ok);
 
-        // IP disappeared from interface (DHCP lease changed).
+        // IP disappeared from interface (DHCP lease changed without rebind).
         let empty_live = HashSet::new();
-        let moved = evaluate_addresses(dir, &[addr], &empty_live, &cert, false);
+        let moved = evaluate_addresses(dir, &[addr], &empty_live, &cert, None, false);
         assert_eq!(moved.status, Status::Fail);
         assert!(moved.message.contains("address changed"));
         assert!(moved.fix.as_deref().unwrap().contains("DHCP reservation"));
@@ -1115,11 +1314,64 @@ mod tests {
                 .contains("every device must trust the new CA")
         );
 
-        // IP on interface, not in certificate.
+        // IP on interface, not in certificate, and no matching .local name: FAIL.
         let cert_old = vec!["127.0.0.1".into(), "192.168.1.10".into()];
-        let not_in_cert = evaluate_addresses(dir, &[addr], &live, &cert_old, false);
+        let not_in_cert = evaluate_addresses(dir, &[addr], &live, &cert_old, None, false);
         assert_eq!(not_in_cert.status, Status::Fail);
         assert!(not_in_cert.message.contains("not covered by the TLS certificate"));
+
+        // New DHCP IP on interface, old IP in cert, but cert covers <hostname>.local: OK.
+        let cert_with_local = vec!["127.0.0.1".into(), "192.168.1.10".into(), "nas.local".into()];
+        let healed = evaluate_addresses(dir, &[addr], &live, &cert_with_local, Some("nas.local"), false);
+        assert_eq!(healed.status, Status::Ok);
+        assert!(healed.message.contains("nas.local"));
+    }
+
+    #[test]
+    fn evaluate_cert_hostname_warns_when_hostname_changed() {
+        let dir = Path::new("/var/lib/kerosene");
+        let cert = vec!["localhost".into(), "oldbox.local".into(), "127.0.0.1".into()];
+
+        let ok = evaluate_cert_hostname(dir, Some("oldbox.local"), &cert);
+        assert_eq!(ok.status, Status::Ok);
+
+        let renamed = evaluate_cert_hostname(dir, Some("newbox.local"), &cert);
+        assert_eq!(renamed.status, Status::Warn);
+        assert!(renamed.message.contains("oldbox.local"));
+        assert!(renamed.message.contains("newbox.local"));
+    }
+
+    #[test]
+    fn evaluate_mdns_pass_warn_extra_and_unresolved() {
+        let listen: Vec<SocketAddr> = vec![
+            "127.0.0.1:8443".parse().unwrap(),
+            "192.168.1.20:8443".parse().unwrap(),
+        ];
+        let lan_ip: IpAddr = "192.168.1.20".parse().unwrap();
+        let docker_ip: IpAddr = "172.17.0.1".parse().unwrap();
+        let ll6_ip: IpAddr = "fe80::1".parse().unwrap();
+
+        // PASS: resolves solely to a listen address.
+        let pass = evaluate_mdns("nas.local", &listen, Ok(&[lan_ip]));
+        assert_eq!(pass.status, Status::Ok);
+
+        // WARN: resolves to listen address AND an address Kerosene does not listen on.
+        let extra_v6 = evaluate_mdns("nas.local", &listen, Ok(&[ll6_ip, lan_ip]));
+        assert_eq!(extra_v6.status, Status::Warn);
+        assert!(extra_v6.message.contains("fe80::1"));
+
+        let extra_docker = evaluate_mdns("nas.local", &listen, Ok(&[lan_ip, docker_ip]));
+        assert_eq!(extra_docker.status, Status::Warn);
+        assert!(extra_docker.message.contains("172.17.0.1"));
+
+        // WARN: resolves only to non-listen address.
+        let wrong = evaluate_mdns("nas.local", &listen, Ok(&[docker_ip]));
+        assert_eq!(wrong.status, Status::Warn);
+
+        // WARN with nss-mdns hint when host cannot resolve .local itself.
+        let unres = evaluate_mdns("nas.local", &listen, Err("failed to lookup address"));
+        assert_eq!(unres.status, Status::Warn);
+        assert!(unres.fix.as_deref().unwrap().contains("nss-mdns"));
     }
 
     #[test]

@@ -169,11 +169,29 @@ impl Http {
     fn connect(&self) -> Result<Box<Conn>> {
         let bare = self.host.trim_start_matches('[').trim_end_matches(']');
         let tcp = if let Some(timeout) = self.connect_timeout {
-            let addr = (bare, self.port)
-                .to_socket_addrs()?
-                .next()
-                .ok_or_else(|| err("could not resolve server address"))?;
-            let stream = TcpStream::connect_timeout(&addr, timeout)?;
+            let addrs: Vec<_> = (bare, self.port).to_socket_addrs()?.collect();
+            if addrs.is_empty() {
+                return Err(err("could not resolve server address"));
+            }
+            let mut last_err = None;
+            let mut connected = None;
+            for addr in &addrs {
+                match TcpStream::connect_timeout(addr, timeout) {
+                    Ok(s) => {
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            let stream = match connected {
+                Some(s) => s,
+                None => {
+                    return Err(last_err
+                        .map(Into::into)
+                        .unwrap_or_else(|| err("could not connect to server address")));
+                }
+            };
             stream.set_write_timeout(Some(timeout))?;
             stream
         } else {
