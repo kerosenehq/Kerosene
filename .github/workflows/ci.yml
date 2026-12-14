@@ -381,7 +381,8 @@ jobs:
           path: target/aarch64-unknown-linux-gnu/release/kerosene
 
   # The arm64 job only cross-compiles. This one runs the result on real ARM64
-  # hardware: natively, in the Docker image, and the latest release's tarball.
+  # hardware: natively, as a systemd service installed by install.sh, in the
+  # Docker image, and the latest release's tarball.
   arm64-run:
     needs: arm64
     runs-on: ubuntu-24.04-arm
@@ -398,6 +399,8 @@ jobs:
           # Lock memory as the systemd unit does (LimitMEMLOCK=infinity).
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
           tools/binary_smoke_test.sh target/arm64/kerosene
+      - name: Install it as a systemd service with install.sh
+        run: tools/install_systemd_test.sh target/arm64/kerosene
       - name: Run the binary in the Docker image
         run: tools/docker_test.sh target/arm64/kerosene
       - name: Run the latest release's arm64 tarball
