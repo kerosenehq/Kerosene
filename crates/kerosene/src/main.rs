@@ -1,5 +1,6 @@
 //! The `kerosene` command.
 
+mod detect_listen;
 mod device;
 mod doctor;
 mod media;
@@ -277,7 +278,9 @@ enum Command {
     Serve {
         /// Address to listen on; repeat for several. Use the LAN address
         /// (for example 192.168.1.10:8443) to reach it from other devices.
-        #[arg(long, default_value = "127.0.0.1:8443")]
+        /// When omitted, reads KEROSENE_LISTEN (comma-separated) if set,
+        /// otherwise listens on 127.0.0.1:8443.
+        #[arg(long)]
         listen: Vec<std::net::SocketAddr>,
         /// Lock after this many minutes without activity.
         #[arg(long, default_value_t = 15)]
@@ -306,6 +309,32 @@ enum Command {
         /// kerosene.service or KEROSENE_LISTEN).
         #[arg(long)]
         url: Option<String>,
+    },
+    /// Detect private LAN listen addresses and write KEROSENE_LISTEN to an
+    /// environment file (default: /run/kerosene/listen.env).
+    DetectListen {
+        /// Port to bind on every detected address.
+        #[arg(long, default_value_t = 8443)]
+        port: u16,
+        /// Environment file to write (or read in --check mode).
+        #[arg(
+            long,
+            default_value = detect_listen::DEFAULT_LISTEN_ENV_PATH,
+            value_name = "FILE"
+        )]
+        out: PathBuf,
+        /// Extra listen address(es) to include alongside detected addresses
+        /// (for example a Tailscale IPv6 address); repeatable.
+        #[arg(long, value_name = "HOST:PORT")]
+        extra: Vec<std::net::SocketAddr>,
+        /// Print detected interface and addresses to stdout instead of writing
+        /// the environment file.
+        #[arg(long)]
+        print: bool,
+        /// Compare the host's detected private addresses with --out and restart
+        /// kerosene.service only when they differ.
+        #[arg(long, conflicts_with = "print")]
+        check: bool,
     },
     /// Enters the server's sandbox and reports what is still possible
     /// (for tests).
@@ -551,6 +580,7 @@ fn main() -> ExitCode {
             | Command::Tls { .. }
             | Command::Trust { .. }
             | Command::Doctor { .. }
+            | Command::DetectListen { .. }
             | Command::VerifyRelease { .. }
             | Command::Device {
                 action: DeviceAction::Show { .. } | DeviceAction::Anchor { token: Some(_), .. }
@@ -851,6 +881,13 @@ fn run(cli: &Cli) -> Result<ExitCode> {
         }
         Command::SandboxProbe { port } => sandbox_probe(cli, *port),
         Command::SetupCode { url } => setup_code_cmd(cli, url.as_deref()),
+        Command::DetectListen {
+            port,
+            out,
+            extra,
+            print,
+            check,
+        } => detect_listen::run(*port, out, extra, *print, *check),
         Command::Trust {
             url,
             fingerprint,
@@ -1602,6 +1639,28 @@ fn parse_size(s: &str) -> Result<u64> {
         .ok_or_else(|| format!("size '{s}' is too large").into())
 }
 
+fn resolve_serve_listen(
+    cli_listen: &[std::net::SocketAddr],
+    env_listen: Option<&str>,
+) -> Result<Vec<std::net::SocketAddr>> {
+    let addrs = if !cli_listen.is_empty() {
+        cli_listen.to_vec()
+    } else if let Some(raw) = env_listen.map(str::trim).filter(|s| !s.is_empty()) {
+        detect_listen::parse_listen_list(raw)?
+    } else {
+        vec!["127.0.0.1:8443".parse().expect("valid default socket addr")]
+    };
+    if addrs.is_empty() {
+        return Err("no listen address configured".into());
+    }
+    for addr in &addrs {
+        if addr.ip().is_unspecified() {
+            return Err("refusing to listen on all interfaces; give the LAN address instead".into());
+        }
+    }
+    Ok(addrs)
+}
+
 fn serve(
     cli: &Cli,
     listen: &[std::net::SocketAddr],
@@ -1612,11 +1671,9 @@ fn serve(
     drop_quota: &str,
 ) -> Result<ExitCode> {
     let drop_quota_bytes = parse_size(drop_quota)?;
-    for addr in listen {
-        if addr.ip().is_unspecified() {
-            return Err("refusing to listen on all interfaces; give the LAN address instead".into());
-        }
-    }
+    let env_listen = std::env::var("KEROSENE_LISTEN").ok();
+    let listen_addrs = resolve_serve_listen(listen, env_listen.as_deref())?;
+    let listen = listen_addrs.as_slice();
     let header_path = cli.data.join("vault.header");
     let setup_code = if header_path.exists() {
         if !kerosene_vault::read_header(&cli.data)?.has_verifier(AuthTarget::Password) {
@@ -2147,5 +2204,38 @@ fn log_cmd(cli: &Cli, url: Option<&str>, ca: Option<&Path>, limit: usize) -> Res
             ));
         }
         Ok(ExitCode::SUCCESS)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_serve_listen_precedence_and_validation() {
+        let a1: std::net::SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let a2: std::net::SocketAddr = "192.168.1.20:8443".parse().unwrap();
+        let a3: std::net::SocketAddr = "[fd00::20]:8443".parse().unwrap();
+
+        // No CLI flag, no env -> default 127.0.0.1:8443.
+        assert_eq!(resolve_serve_listen(&[], None).unwrap(), vec![a1]);
+        assert_eq!(resolve_serve_listen(&[], Some("   ")).unwrap(), vec![a1]);
+
+        // KEROSENE_LISTEN comma-separated list.
+        assert_eq!(
+            resolve_serve_listen(&[], Some("127.0.0.1:8443,192.168.1.20:8443,[fd00::20]:8443")).unwrap(),
+            vec![a1, a2, a3]
+        );
+
+        // Explicit --listen overrides KEROSENE_LISTEN.
+        assert_eq!(
+            resolve_serve_listen(&[a2], Some("127.0.0.1:8443,10.0.0.5:8443")).unwrap(),
+            vec![a2]
+        );
+
+        // Never 0.0.0.0 or ::.
+        assert!(resolve_serve_listen(&[], Some("0.0.0.0:8443")).is_err());
+        assert!(resolve_serve_listen(&[], Some("[::]:8443")).is_err());
+        assert!(resolve_serve_listen(&["0.0.0.0:8443".parse().unwrap()], None).is_err());
     }
 }

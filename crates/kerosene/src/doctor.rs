@@ -215,7 +215,8 @@ fn is_container_or_no_systemd() -> bool {
 }
 
 /// Resolves configured listen addresses from `kerosene.service` (when systemd
-/// is running) or `KEROSENE_LISTEN`. Used by both `doctor` and `setup-code`.
+/// is running), `KEROSENE_LISTEN`, or `/run/kerosene/listen.env`. Used by both
+/// `doctor` and `setup-code`.
 pub(crate) fn detected_listen_addrs() -> Vec<SocketAddr> {
     if !is_container_or_no_systemd() {
         let svc = query_systemd_service();
@@ -224,9 +225,16 @@ pub(crate) fn detected_listen_addrs() -> Vec<SocketAddr> {
         }
     }
     if let Ok(env_listen) = std::env::var("KEROSENE_LISTEN")
-        && let Ok(addr) = env_listen.trim().parse::<SocketAddr>()
+        && let Ok(addrs) = crate::detect_listen::parse_listen_list(&env_listen)
+        && !addrs.is_empty()
     {
-        return vec![addr];
+        return addrs;
+    }
+    if let Some(env) =
+        crate::detect_listen::read_listen_env(Path::new(crate::detect_listen::DEFAULT_LISTEN_ENV_PATH))
+        && !env.listen.is_empty()
+    {
+        return env.listen;
     }
     Vec::new()
 }
@@ -243,9 +251,10 @@ fn resolve_listen_addrs(opts: &DoctorOptions, svc: Option<&ServiceInfo>) -> Vec<
         return info.listen_addrs.clone();
     }
     if let Ok(env_listen) = std::env::var("KEROSENE_LISTEN")
-        && let Ok(addr) = env_listen.trim().parse::<SocketAddr>()
+        && let Ok(addrs) = crate::detect_listen::parse_listen_list(&env_listen)
+        && !addrs.is_empty()
     {
-        return vec![addr];
+        return addrs;
     }
     Vec::new()
 }
@@ -298,7 +307,13 @@ fn query_systemd_service() -> ServiceInfo {
     }
     let parsed = parse_exec_start(&exec_raw);
     info.data_dir = parsed.data_dir;
-    info.listen_addrs = parsed.listen_addrs;
+    info.listen_addrs = if !parsed.listen_addrs.is_empty() {
+        parsed.listen_addrs
+    } else {
+        crate::detect_listen::read_listen_env(Path::new(crate::detect_listen::DEFAULT_LISTEN_ENV_PATH))
+            .map(|e| e.listen)
+            .unwrap_or_default()
+    };
     info.backup_dir = parsed.backup_dir;
     info
 }
