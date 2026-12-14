@@ -23,7 +23,11 @@
 #   --configure-avahi      Restrict avahi-daemon allow-interfaces to the listen interface without prompting
 #                          (backs up /etc/avahi/avahi-daemon.conf; --uninstall restores it)
 #   --no-configure-avahi   Do not modify /etc/avahi/avahi-daemon.conf and do not prompt
-#   --upgrade              Upgrade binary and units only; keep existing config and vault untouched
+#   --upgrade              Upgrade binary and units (keeps vault; offers to switch a matching
+#                          10-install.conf to automatic addresses and checks mDNS)
+#   --auto-listen          With --upgrade: switch a matching 10-install.conf to automatic detect-listen
+#                          and enable kerosene-listen-check.timer without prompting
+#   --keep-listen          With --upgrade: keep existing --listen lines in 10-install.conf without prompting
 #   --browser-setup        Start in setup mode and create the vault in the browser instead of `kerosene init`
 #   --no-init              Skip interactive `kerosene init` (for scripted installs or restored vaults)
 #   --uninstall            Stop/disable service and timer, remove binary/units/override, and restore any
@@ -43,6 +47,7 @@ LISTENS=()
 EXPLICIT_LISTENS=0
 USE_TAILSCALE=0
 AVAHI_CONFIGURE="ask"
+AUTO_LISTEN="ask"
 UPGRADE=0
 BROWSER_SETUP=0
 NO_INIT=0
@@ -50,7 +55,7 @@ UNINSTALL=0
 PURGE=0
 
 usage() {
-  sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -82,6 +87,20 @@ while [[ $# -gt 0 ]]; do
       AVAHI_CONFIGURE="no"; shift ;;
     --upgrade)
       UPGRADE=1; shift ;;
+    --auto-listen)
+      if [[ "$AUTO_LISTEN" == "no" ]]; then
+        echo "error: --auto-listen cannot be combined with --keep-listen" >&2
+        usage >&2
+        exit 2
+      fi
+      AUTO_LISTEN="yes"; shift ;;
+    --keep-listen)
+      if [[ "$AUTO_LISTEN" == "yes" ]]; then
+        echo "error: --keep-listen cannot be combined with --auto-listen" >&2
+        usage >&2
+        exit 2
+      fi
+      AUTO_LISTEN="no"; shift ;;
     --browser-setup)
       BROWSER_SETUP=1; shift ;;
     --no-init)
@@ -111,6 +130,11 @@ if [[ "$UNINSTALL" -eq 1 && "$UPGRADE" -eq 1 ]]; then
 fi
 if [[ "$BROWSER_SETUP" -eq 1 && ( "$UPGRADE" -eq 1 || "$UNINSTALL" -eq 1 || "$NO_INIT" -eq 1 ) ]]; then
   echo "error: --browser-setup cannot be combined with --upgrade, --uninstall, or --no-init" >&2
+  usage >&2
+  exit 2
+fi
+if [[ "$AUTO_LISTEN" != "ask" && ( "$EXPLICIT_LISTENS" -eq 1 || "$UNINSTALL" -eq 1 ) ]]; then
+  echo "error: --auto-listen / --keep-listen cannot be combined with --listen or --uninstall" >&2
   usage >&2
   exit 2
 fi
@@ -496,6 +520,266 @@ restore_avahi_config() {
   fi
 }
 
+# Check for a host mDNS responder and optionally restrict avahi-daemon's
+# allow-interfaces. Used by both fresh installs and --upgrade.
+check_and_configure_mdns() {
+  local iface="${1:-}"
+  local avahi_mode="${2:-ask}"
+  local avahi_conf="${3:-/etc/avahi/avahi-daemon.conf}"
+  local avahi_backup="${4:-${avahi_conf}.kerosene-bak}"
+  local host_file="${5:-/proc/sys/kernel/hostname}"
+
+  local responder local_host
+  responder="$(detect_mdns_responder || true)"
+  local_host="$(local_mdns_hostname "$host_file" || true)"
+  LOCAL_HOST="$local_host"
+
+  if [[ "$responder" == "avahi" ]]; then
+    echo "== mDNS responder: avahi-daemon is active"
+    if [[ -n "$iface" && -f "$avahi_conf" ]] && ! avahi_has_allow_interface "$iface" "$avahi_conf"; then
+      local do_avahi=0
+      case "$avahi_mode" in
+        yes) do_avahi=1 ;;
+        no)  do_avahi=0 ;;
+        ask)
+          if [[ -t 0 ]]; then
+            printf "Restrict avahi-daemon to interface '%s' so Docker/VPN addresses are not advertised for %s? (backs up %s) [y/N]: " \
+              "$iface" "${local_host:-<hostname>.local}" "$avahi_conf"
+            local avahi_ans=""
+            IFS= read -r avahi_ans || avahi_ans=""
+            if [[ "${avahi_ans,,}" == "y" || "${avahi_ans,,}" == "yes" ]]; then
+              do_avahi=1
+            fi
+          else
+            echo "  Note: pass --configure-avahi to restrict avahi-daemon to $iface (or set allow-interfaces=$iface in $avahi_conf)."
+          fi
+          ;;
+      esac
+      if [[ "$do_avahi" -eq 1 ]]; then
+        configure_avahi_allow_interfaces "$iface" "$avahi_conf" "$avahi_backup"
+        echo "== Configured avahi-daemon allow-interfaces=$iface (backup: $avahi_backup)"
+      fi
+    fi
+  elif [[ "$responder" == "resolved" ]]; then
+    echo "== mDNS responder: systemd-resolved (MulticastDNS enabled)"
+  else
+    echo "== Note: no active mDNS responder found (needed for https://${local_host:-<hostname>.local}:8443)"
+    echo "   To enable .local names on your LAN, run:"
+    print_mdns_hint
+  fi
+}
+
+# On --upgrade, inspect 10-install.conf (and never touch any other drop-in).
+# If 10-install.conf has the exact shape written by install.sh and its
+# non-loopback listen set matches what `detect-listen --print` detects now
+# (with or without 127.0.0.1:8443, and optional Tailscale IPv6 when tailscaled
+# ordering is present), offer to switch it to automatic address detection.
+maybe_migrate_install_dropin() {
+  local dropin_dir="$1"
+  local auto_mode="${2:-ask}"
+  local bin="${3:-/usr/local/bin/kerosene}"
+  local dropin="$dropin_dir/10-install.conf"
+  local backup="${dropin}.kerosene-bak"
+  local switch_cmd="sudo systemctl daemon-reload && sudo systemctl enable --now kerosene-listen-check.timer && sudo systemctl restart kerosene"
+
+  # Never touch any drop-in other than 10-install.conf (e.g. override.conf from systemctl edit).
+  local f
+  if [[ -d "$dropin_dir" ]]; then
+    for f in "$dropin_dir"/*.conf; do
+      [[ -e "$f" ]] || continue
+      if [[ "$(basename "$f")" != "10-install.conf" ]]; then
+        if grep -q -- '--listen' "$f" 2>/dev/null; then
+          echo "== Note: leaving custom drop-in $f untouched (not written by install.sh); to switch to automatic addresses, remove --listen from $f and run: $switch_cmd"
+        fi
+      fi
+    done
+  fi
+
+  [[ -f "$dropin" ]] || return 0
+
+  # Validate that 10-install.conf only contains directives written by install.sh.
+  local section="" line trimmed
+  local has_tailscaled=0
+  local exec_cmd=""
+  local exec_count=0
+  local rw_paths=()
+  while IFS= read -r line; do
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    [[ -z "$trimmed" || "$trimmed" == \#* || "$trimmed" == \;* ]] && continue
+    if [[ "$trimmed" =~ ^\[.*\]$ ]]; then
+      case "$trimmed" in
+        "[Unit]"|"[Service]") section="$trimmed" ;;
+        *)
+          echo "== Note: leaving $dropin untouched (contains custom section $trimmed not written by install.sh); to switch to automatic addresses, edit $dropin and run: $switch_cmd"
+          return 0 ;;
+      esac
+      continue
+    fi
+    case "$section:$trimmed" in
+      "[Unit]:After=tailscaled.service"|"[Unit]:Wants=tailscaled.service")
+        has_tailscaled=1 ;;
+      "[Service]:ExecStart="|"[Service]:ExecStartPre=")
+        ;;
+      "[Service]:ExecStart="*)
+        exec_cmd="${trimmed#ExecStart=}"
+        exec_count=$((exec_count + 1)) ;;
+      "[Service]:ReadWritePaths="*)
+        rw_paths+=("${trimmed#ReadWritePaths=}") ;;
+      *)
+        echo "== Note: leaving $dropin untouched (contains custom directive not written by install.sh); to switch to automatic addresses, edit $dropin and run: $switch_cmd"
+        return 0 ;;
+    esac
+  done < "$dropin"
+
+  if [[ "$exec_count" -ne 1 || -z "$exec_cmd" ]]; then
+    return 0
+  fi
+
+  # Parse ExecStart tokens; accept only install.sh's exact `kerosene [--data DIR] serve --listen ...` shape.
+  local tokens=()
+  read -r -a tokens <<< "$exec_cmd"
+  local conf_data="/var/lib/kerosene"
+  local saw_serve=0
+  local conf_listens=()
+  local i=1
+  if [[ "${tokens[0]}" != "/usr/local/bin/kerosene" && "${tokens[0]}" != "kerosene" ]]; then
+    echo "== Note: leaving $dropin untouched (custom ExecStart binary); to switch to automatic addresses, edit $dropin and run: $switch_cmd"
+    return 0
+  fi
+  while (( i < ${#tokens[@]} )); do
+    case "${tokens[$i]}" in
+      --data)
+        if (( i + 1 >= ${#tokens[@]} )); then
+          echo "== Note: leaving $dropin untouched (malformed --data in ExecStart); to switch to automatic addresses, edit $dropin and run: $switch_cmd"
+          return 0
+        fi
+        conf_data="${tokens[$((i + 1))]}"
+        i=$((i + 2)) ;;
+      --data=*)
+        conf_data="${tokens[$i]#--data=}"
+        i=$((i + 1)) ;;
+      serve)
+        saw_serve=1
+        i=$((i + 1)) ;;
+      --listen)
+        if (( i + 1 >= ${#tokens[@]} )); then
+          echo "== Note: leaving $dropin untouched (malformed --listen in ExecStart); to switch to automatic addresses, edit $dropin and run: $switch_cmd"
+          return 0
+        fi
+        conf_listens+=("${tokens[$((i + 1))]}")
+        i=$((i + 2)) ;;
+      --listen=*)
+        conf_listens+=("${tokens[$i]#--listen=}")
+        i=$((i + 1)) ;;
+      *)
+        echo "== Note: leaving $dropin untouched (contains extra serve flag '${tokens[$i]}'); to switch to automatic addresses, remove --listen from $dropin and run: $switch_cmd"
+        return 0 ;;
+    esac
+  done
+
+  # Already automatic (no --listen flags in 10-install.conf).
+  if [[ "$saw_serve" -ne 1 || "${#conf_listens[@]}" -eq 0 ]]; then
+    return 0
+  fi
+
+  # Separate loopback, Tailscale IPv6 (if tailscaled ordering is present), and LAN addresses.
+  local conf_lan=()
+  local conf_ts=()
+  local addr low
+  for addr in "${conf_listens[@]}"; do
+    low="${addr,,}"
+    if [[ "$low" == "127.0.0.1:8443" ]]; then
+      continue
+    elif [[ "$has_tailscaled" -eq 1 && "$low" == \[fd7a:*\]:8443 ]]; then
+      conf_ts+=("$addr")
+    else
+      conf_lan+=("$addr")
+    fi
+  done
+
+  if [[ "${#conf_lan[@]}" -eq 0 ]]; then
+    echo "== Note: leaving $dropin untouched (pins loopback/Tailscale only, no detected LAN address); to switch to automatic addresses, remove --listen from $dropin and run: $switch_cmd"
+    return 0
+  fi
+
+  local detect_rc=0
+  detect_lan_listen_addrs "${conf_ts[0]:-}" "$bin" || detect_rc=$?
+  if [[ "$detect_rc" -ne 0 || "${#DETECTED_LISTENS[@]}" -eq 0 ]]; then
+    echo "== Note: leaving $dropin untouched (could not unambiguously detect a current LAN address); to switch to automatic addresses, remove --listen from $dropin and run: $switch_cmd"
+    return 0
+  fi
+
+  local conf_sorted det_sorted
+  conf_sorted="$(printf '%s\n' "${conf_lan[@]}" | tr '[:upper:]' '[:lower:]' | sort -u)"
+  det_sorted="$(printf '%s\n' "${DETECTED_LISTENS[@]}" | tr '[:upper:]' '[:lower:]' | sort -u)"
+
+  if [[ "$conf_sorted" != "$det_sorted" ]]; then
+    echo "== Note: leaving $dropin untouched (configured --listen [${conf_lan[*]}] differs from detected [${DETECTED_LISTENS[*]}]); to switch to automatic addresses, remove --listen from $dropin and run: $switch_cmd"
+    return 0
+  fi
+
+  local do_migrate=0
+  case "$auto_mode" in
+    yes)
+      do_migrate=1 ;;
+    no)
+      echo "== Keeping explicit --listen in $dropin (--keep-listen)"
+      return 0 ;;
+    ask)
+      if [[ -t 0 ]]; then
+        printf "Switch %s from pinned --listen (%s) to automatic address detection (detect-listen + kerosene-listen-check.timer)? (backs up %s) [y/N]: " \
+          "$dropin" "${conf_lan[*]}" "$dropin"
+        local ans=""
+        IFS= read -r ans || ans=""
+        if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
+          do_migrate=1
+        else
+          echo "== Keeping explicit --listen in $dropin"
+          return 0
+        fi
+      else
+        echo "== Note: $dropin pins --listen (${conf_lan[*]}); re-run with \`sudo $0 --upgrade --auto-listen\` to switch to automatic address detection and kerosene-listen-check.timer."
+        return 0
+      fi
+      ;;
+  esac
+
+  if [[ "$do_migrate" -eq 1 ]]; then
+    if [[ ! -f "$backup" ]]; then
+      cp -p -- "$dropin" "$backup"
+    fi
+    local tmp="${dropin}.kerosene-tmp.$$"
+    {
+      if [[ "$has_tailscaled" -eq 1 ]]; then
+        echo "[Unit]"
+        echo "After=tailscaled.service"
+        echo "Wants=tailscaled.service"
+        echo
+      fi
+      echo "[Service]"
+      if [[ "${#conf_ts[@]}" -gt 0 ]]; then
+        local pre_cmd="/usr/local/bin/kerosene detect-listen --port 8443"
+        local ts
+        for ts in "${conf_ts[@]}"; do
+          pre_cmd="$pre_cmd --extra $ts"
+        done
+        echo "ExecStartPre="
+        echo "ExecStartPre=+$pre_cmd"
+      fi
+      echo "ExecStart="
+      echo "ExecStart=/usr/local/bin/kerosene --data $conf_data serve"
+      local rw
+      for rw in "${rw_paths[@]}"; do
+        echo "ReadWritePaths=$rw"
+      done
+    } > "$tmp"
+    chmod 0644 "$tmp"
+    mv -f -- "$tmp" "$dropin"
+    echo "== Switched $dropin to automatic address detection (backup: $backup)"
+  fi
+}
+
 run_doctor() {
   local args=()
   if [[ "$DATA_DIR_EXPLICIT" -eq 1 || "$UPGRADE" -eq 0 ]]; then
@@ -759,11 +1043,14 @@ fi
 install -d -o kerosene -g kerosene -m 0700 "$DATA_DIR"
 
 if [[ "$UPGRADE" -eq 1 ]]; then
+  detect_lan_listen_addrs "" /usr/local/bin/kerosene >/dev/null 2>&1 || true
+  maybe_migrate_install_dropin "$DROPIN_DIR" "$AUTO_LISTEN" /usr/local/bin/kerosene
   systemctl daemon-reload
   EXEC_CUR="$(systemctl show -p ExecStart --value kerosene.service 2>/dev/null || true)"
   if [[ "$EXEC_CUR" != *"--listen"* ]]; then
     systemctl enable --now kerosene-listen-check.timer
   fi
+  check_and_configure_mdns "$DETECTED_IFACE" "$AVAHI_CONFIGURE"
   if [[ "$WAS_ACTIVE" -eq 1 ]]; then
     echo "== Restarting kerosene.service"
     systemctl restart kerosene.service
@@ -836,43 +1123,8 @@ fi
 systemctl daemon-reload
 
 # Check for a host mDNS responder and optionally restrict avahi-daemon's allow-interfaces.
-MDNS_RESPONDER="$(detect_mdns_responder || true)"
-LOCAL_HOST="$(local_mdns_hostname || true)"
-if [[ "$MDNS_RESPONDER" == "avahi" ]]; then
-  echo "== mDNS responder: avahi-daemon is active"
-  if [[ -n "$DETECTED_IFACE" && -f /etc/avahi/avahi-daemon.conf ]] && ! avahi_has_allow_interface "$DETECTED_IFACE" /etc/avahi/avahi-daemon.conf; then
-    DO_AVAHI=0
-    case "$AVAHI_CONFIGURE" in
-      yes)
-        DO_AVAHI=1 ;;
-      no)
-        DO_AVAHI=0 ;;
-      ask)
-        if [[ -t 0 ]]; then
-          printf "Restrict avahi-daemon to interface '%s' so Docker/VPN addresses are not advertised for %s? (backs up /etc/avahi/avahi-daemon.conf) [y/N]: " \
-            "$DETECTED_IFACE" "${LOCAL_HOST:-<hostname>.local}"
-          AVAHI_ANS=""
-          IFS= read -r AVAHI_ANS || AVAHI_ANS=""
-          if [[ "${AVAHI_ANS,,}" == "y" || "${AVAHI_ANS,,}" == "yes" ]]; then
-            DO_AVAHI=1
-          fi
-        else
-          echo "  Note: pass --configure-avahi to restrict avahi-daemon to $DETECTED_IFACE (or set allow-interfaces=$DETECTED_IFACE in /etc/avahi/avahi-daemon.conf)."
-        fi
-        ;;
-    esac
-    if [[ "$DO_AVAHI" -eq 1 ]]; then
-      configure_avahi_allow_interfaces "$DETECTED_IFACE"
-      echo "== Configured avahi-daemon allow-interfaces=$DETECTED_IFACE (backup: /etc/avahi/avahi-daemon.conf.kerosene-bak)"
-    fi
-  fi
-elif [[ "$MDNS_RESPONDER" == "resolved" ]]; then
-  echo "== mDNS responder: systemd-resolved (MulticastDNS enabled)"
-else
-  echo "== Note: no active mDNS responder found (needed for https://${LOCAL_HOST:-<hostname>.local}:8443)"
-  echo "   To enable .local names on your LAN, run:"
-  print_mdns_hint
-fi
+LOCAL_HOST=""
+check_and_configure_mdns "$DETECTED_IFACE" "$AVAHI_CONFIGURE"
 
 if [[ ! -f "$DATA_DIR/vault.header" && "$NO_INIT" -eq 0 && "$BROWSER_SETUP" -eq 0 ]]; then
   echo

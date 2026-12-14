@@ -17,6 +17,8 @@ grep -q 'https://<hostname>\.local:8443' <<< "$HELP"
 grep -q 'kerosene-listen-check\.timer' <<< "$HELP"
 grep -q -- '--configure-avahi' <<< "$HELP"
 grep -q -- '--no-configure-avahi' <<< "$HELP"
+grep -q -- '--auto-listen' <<< "$HELP"
+grep -q -- '--keep-listen' <<< "$HELP"
 grep -q -- '--uninstall' <<< "$HELP"
 grep -q -- '--purge' <<< "$HELP"
 grep -q -- '--browser-setup' <<< "$HELP"
@@ -307,7 +309,7 @@ grep -q '^run_doctor()' "$INSTALL_SH"
 [[ "$(grep -c '^[[:space:]]*run_doctor$' "$INSTALL_SH")" -ge 3 ]]
 
 # 8. Flag conflict checks and --uninstall / --purge safety + timer + avahi restore.
-for bad in "--purge" "--uninstall --upgrade" "--browser-setup --upgrade" "--browser-setup --uninstall" "--browser-setup --no-init" "--configure-avahi --no-configure-avahi"; do
+for bad in "--purge" "--uninstall --upgrade" "--browser-setup --upgrade" "--browser-setup --uninstall" "--browser-setup --no-init" "--configure-avahi --no-configure-avahi" "--auto-listen --keep-listen" "--auto-listen --listen 192.168.1.20:8443" "--auto-listen --uninstall"; do
   RC=0
   # shellcheck disable=SC2086
   "$INSTALL_SH" $bad 2>/dev/null || RC=$?
@@ -357,6 +359,7 @@ setup_fake_install() {
   printf '[Unit]\n' > "$root/kerosene-listen-check.service"
   printf '[Timer]\n' > "$root/kerosene-listen-check.timer"
   printf '[Service]\n' > "$root/dropin/10-install.conf"
+  printf '[Service]\nExecStart=/usr/local/bin/kerosene serve --listen 192.168.1.20:8443\n' > "$root/dropin/10-install.conf.kerosene-bak"
   printf 'hdr' > "$root/data/vault.header"
   printf '[server]\nuse-ipv6=no\nallow-interfaces=eth0\n' > "$root/avahi-daemon.conf"
   printf 'state=present\nline=#allow-interfaces=eth0\n' > "$root/avahi-daemon.conf.kerosene-bak"
@@ -462,5 +465,124 @@ PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall \
   "$FAKE_EMPTY/kerosene-listen-check.service" "$FAKE_EMPTY/kerosene-listen-check.timer" \
   "$FAKE_EMPTY/avahi-daemon.conf" "$FAKE_EMPTY/avahi-daemon.conf.kerosene-bak" <<< "$FAKE_EMPTY/data" >/dev/null
 [[ ! -e "$FAKE_EMPTY/data" ]]
+
+# 9. --upgrade migration of 1.2.x 10-install.conf (--auto-listen, --keep-listen,
+#    hand-written override.conf, stale IP, custom flags, and mDNS check).
+UPG_MOCK="$MOCK_BIN/upgrade"
+mkdir -p "$UPG_MOCK"
+cat > "$UPG_MOCK/kerosene" <<'EOF'
+#!/usr/bin/env bash
+echo "iface=eth0"
+echo "listen=192.168.1.20:8443"
+exit 0
+EOF
+chmod +x "$UPG_MOCK/kerosene"
+
+# 9a. 1.2.0-shaped 10-install.conf (with 127.0.0.1 + detected IP, custom --data, ReadWritePaths, tailscaled)
+#     migrated with --auto-listen (auto_mode=yes): removes --listen, preserves --data/ReadWritePaths/tailscaled, creates backup.
+D_MIG="$UPG_MOCK/case_mig"
+mkdir -p "$D_MIG"
+cat > "$D_MIG/10-install.conf" <<'EOF'
+[Unit]
+After=tailscaled.service
+Wants=tailscaled.service
+
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/kerosene --data /srv/vault serve --listen 127.0.0.1:8443 --listen 192.168.1.20:8443 --listen [fd7a:115c:a1e0::1]:8443
+ReadWritePaths=/srv/vault
+EOF
+ORIG_MIG_HASH="$(sha256sum "$D_MIG/10-install.conf" | awk '{print $1}')"
+OUT_MIG="$(maybe_migrate_install_dropin "$D_MIG" "yes" "$UPG_MOCK/kerosene")"
+grep -q "Switched $D_MIG/10-install.conf to automatic address detection" <<< "$OUT_MIG"
+[[ -f "$D_MIG/10-install.conf.kerosene-bak" ]]
+[[ "$(sha256sum "$D_MIG/10-install.conf.kerosene-bak" | awk '{print $1}')" == "$ORIG_MIG_HASH" ]]
+! grep -q -- '--listen' "$D_MIG/10-install.conf"
+grep -q '^After=tailscaled.service$' "$D_MIG/10-install.conf"
+grep -q '^Wants=tailscaled.service$' "$D_MIG/10-install.conf"
+grep -q '^ExecStartPre=+/usr/local/bin/kerosene detect-listen --port 8443 --extra \[fd7a:115c:a1e0::1\]:8443$' "$D_MIG/10-install.conf"
+grep -q '^ExecStart=/usr/local/bin/kerosene --data /srv/vault serve$' "$D_MIG/10-install.conf"
+grep -q '^ReadWritePaths=/srv/vault$' "$D_MIG/10-install.conf"
+
+# 9b. 1.2.0-shaped 10-install.conf (detected LAN IP only, exact v1.2.0 install.sh output)
+#     kept untouched with --keep-listen (auto_mode=no), then migrated with --auto-listen (auto_mode=yes).
+D_V12="$UPG_MOCK/case_v12"
+mkdir -p "$D_V12"
+cat > "$D_V12/10-install.conf" <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/kerosene --data /var/lib/kerosene serve --listen 192.168.1.20:8443
+EOF
+ORIG_V12_HASH="$(sha256sum "$D_V12/10-install.conf" | awk '{print $1}')"
+OUT_KEEP="$(maybe_migrate_install_dropin "$D_V12" "no" "$UPG_MOCK/kerosene")"
+grep -q "Keeping explicit --listen" <<< "$OUT_KEEP"
+[[ "$(sha256sum "$D_V12/10-install.conf" | awk '{print $1}')" == "$ORIG_V12_HASH" ]]
+[[ ! -e "$D_V12/10-install.conf.kerosene-bak" ]]
+
+OUT_AUTO="$(maybe_migrate_install_dropin "$D_V12" "yes" "$UPG_MOCK/kerosene")"
+grep -q "Switched $D_V12/10-install.conf to automatic address detection" <<< "$OUT_AUTO"
+[[ -f "$D_V12/10-install.conf.kerosene-bak" ]]
+! grep -q -- '--listen' "$D_V12/10-install.conf"
+grep -q '^ExecStart=/usr/local/bin/kerosene --data /var/lib/kerosene serve$' "$D_V12/10-install.conf"
+
+# 9c. Hand-written override.conf (from `systemctl edit`): untouched even with --auto-listen, prints hint.
+D_OVR="$UPG_MOCK/case_override"
+mkdir -p "$D_OVR"
+cat > "$D_OVR/override.conf" <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/kerosene --data /var/lib/kerosene serve --listen 192.168.1.20:8443
+EOF
+ORIG_OVR_HASH="$(sha256sum "$D_OVR/override.conf" | awk '{print $1}')"
+OUT_OVR="$(maybe_migrate_install_dropin "$D_OVR" "yes" "$UPG_MOCK/kerosene")"
+[[ "$(sha256sum "$D_OVR/override.conf" | awk '{print $1}')" == "$ORIG_OVR_HASH" ]]
+[[ ! -e "$D_OVR/override.conf.kerosene-bak" ]]
+grep -q "leaving custom drop-in $D_OVR/override.conf untouched" <<< "$OUT_OVR"
+grep -q "kerosene-listen-check.timer" <<< "$OUT_OVR"
+
+# 9d. 10-install.conf with a stale IP (differs from detected): untouched even with --auto-listen, prints one-line hint.
+D_STALE="$UPG_MOCK/case_stale"
+mkdir -p "$D_STALE"
+cat > "$D_STALE/10-install.conf" <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/kerosene --data /var/lib/kerosene serve --listen 192.168.1.99:8443
+EOF
+ORIG_STALE_HASH="$(sha256sum "$D_STALE/10-install.conf" | awk '{print $1}')"
+OUT_STALE="$(maybe_migrate_install_dropin "$D_STALE" "yes" "$UPG_MOCK/kerosene")"
+[[ "$(sha256sum "$D_STALE/10-install.conf" | awk '{print $1}')" == "$ORIG_STALE_HASH" ]]
+[[ ! -e "$D_STALE/10-install.conf.kerosene-bak" ]]
+grep -q "differs from detected" <<< "$OUT_STALE"
+grep -q "kerosene-listen-check.timer" <<< "$OUT_STALE"
+
+# 9e. 10-install.conf with extra custom serve flag (--backup-dir): untouched even with --auto-listen.
+D_CUSTOM="$UPG_MOCK/case_custom"
+mkdir -p "$D_CUSTOM"
+cat > "$D_CUSTOM/10-install.conf" <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/kerosene --data /var/lib/kerosene serve --listen 192.168.1.20:8443 --backup-dir /mnt/bk
+EOF
+ORIG_CUSTOM_HASH="$(sha256sum "$D_CUSTOM/10-install.conf" | awk '{print $1}')"
+OUT_CUSTOM="$(maybe_migrate_install_dropin "$D_CUSTOM" "yes" "$UPG_MOCK/kerosene")"
+[[ "$(sha256sum "$D_CUSTOM/10-install.conf" | awk '{print $1}')" == "$ORIG_CUSTOM_HASH" ]]
+[[ ! -e "$D_CUSTOM/10-install.conf.kerosene-bak" ]]
+grep -q "extra serve flag" <<< "$OUT_CUSTOM"
+
+# 9f. check_and_configure_mdns honors --configure-avahi (yes) and --no-configure-avahi (no).
+UPG_AVAHI="$UPG_MOCK/avahi-daemon.conf"
+UPG_AVAHI_BAK="$UPG_MOCK/avahi-daemon.conf.kerosene-bak"
+cat > "$UPG_AVAHI" <<'EOF'
+[server]
+use-ipv4=yes
+#allow-interfaces=eth0
+EOF
+printf 'mybox\n' > "$UPG_MOCK/hostname"
+PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi check_and_configure_mdns "eth0" "no" "$UPG_AVAHI" "$UPG_AVAHI_BAK" "$UPG_MOCK/hostname" >/dev/null
+! avahi_has_allow_interface "eth0" "$UPG_AVAHI"
+[[ ! -e "$UPG_AVAHI_BAK" ]]
+PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi check_and_configure_mdns "eth0" "yes" "$UPG_AVAHI" "$UPG_AVAHI_BAK" "$UPG_MOCK/hostname" >/dev/null
+avahi_has_allow_interface "eth0" "$UPG_AVAHI"
+[[ -f "$UPG_AVAHI_BAK" ]]
 
 echo "install_sh_test: all checks passed"
