@@ -206,7 +206,8 @@ RC=0
 OUT_NONE="$(PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=none detect_mdns_responder "$MDNS_MOCK/resolved.conf")" || RC=$?
 [[ "$RC" -eq 1 && "$OUT_NONE" == "none" ]]
 
-# Avahi config update, idempotent backup preservation, and restore on undo.
+# Avahi config update, idempotent backup preservation, and targeted restore
+# that preserves unrelated edits made to avahi-daemon.conf after install.
 AVAHI_CONF="$MDNS_MOCK/avahi-daemon.conf"
 AVAHI_BAK="$MDNS_MOCK/avahi-daemon.conf.kerosene-bak"
 cat > "$AVAHI_CONF" <<'EOF'
@@ -224,36 +225,73 @@ ORIG_HASH="$(sha256sum "$AVAHI_CONF" | awk '{print $1}')"
 : > "$MDNS_MOCK/calls.log"
 PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi configure_avahi_allow_interfaces "enp3s0" "$AVAHI_CONF" "$AVAHI_BAK"
 [[ -f "$AVAHI_BAK" ]]
-[[ "$(sha256sum "$AVAHI_BAK" | awk '{print $1}')" == "$ORIG_HASH" ]]
+grep -q '^state=present$' "$AVAHI_BAK"
+grep -q '^line=#allow-interfaces=eth0$' "$AVAHI_BAK"
 avahi_has_allow_interface "enp3s0" "$AVAHI_CONF"
 grep -q '^allow-interfaces=enp3s0$' "$AVAHI_CONF"
 grep -q '^use-ipv4=yes$' "$AVAHI_CONF"
 grep -q '^enable-wide-area=yes$' "$AVAHI_CONF"
 grep -q '^systemctl restart avahi-daemon.service$' "$MDNS_MOCK/calls.log"
 
-# Re-running with a different interface updates conf without clobbering the original backup.
+# Re-running with a different interface updates conf without clobbering the original backup record.
 PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi configure_avahi_allow_interfaces "wlan0" "$AVAHI_CONF" "$AVAHI_BAK"
-[[ "$(sha256sum "$AVAHI_BAK" | awk '{print $1}')" == "$ORIG_HASH" ]]
+grep -q '^line=#allow-interfaces=eth0$' "$AVAHI_BAK"
 avahi_has_allow_interface "wlan0" "$AVAHI_CONF"
 [[ "$(grep -c 'allow-interfaces=' "$AVAHI_CONF")" -eq 1 ]]
 
-# Restore puts original file back and removes backup.
+# Clean restore (no intervening edits) produces the exact original file.
 : > "$MDNS_MOCK/calls.log"
 PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi restore_avahi_config "$AVAHI_CONF" "$AVAHI_BAK" >/dev/null
 [[ ! -e "$AVAHI_BAK" ]]
 [[ "$(sha256sum "$AVAHI_CONF" | awk '{print $1}')" == "$ORIG_HASH" ]]
 grep -q '^systemctl restart avahi-daemon.service$' "$MDNS_MOCK/calls.log"
 
-# Avahi conf with [server] section but no allow-interfaces line at all.
-cat > "$MDNS_MOCK/avahi-min.conf" <<'EOF'
+# Restore after unrelated edits preserves every admin edit made since install.
+PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi configure_avahi_allow_interfaces "enp3s0" "$AVAHI_CONF" "$AVAHI_BAK"
+sed -i 's/^enable-wide-area=yes$/enable-wide-area=no/' "$AVAHI_CONF"
+sed -i '/^use-ipv4=yes$/a use-ipv6=no' "$AVAHI_CONF"
+PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi restore_avahi_config "$AVAHI_CONF" "$AVAHI_BAK" >/dev/null
+[[ ! -e "$AVAHI_BAK" ]]
+grep -q '^#allow-interfaces=eth0$' "$AVAHI_CONF"
+! grep -q '^allow-interfaces=' "$AVAHI_CONF"
+grep -q '^use-ipv6=no$' "$AVAHI_CONF"
+grep -q '^enable-wide-area=no$' "$AVAHI_CONF"
+
+# Original had an active allow-interfaces line: restore puts the exact original value back and keeps other edits.
+AVAHI_ACTIVE="$MDNS_MOCK/avahi-active.conf"
+AVAHI_ACTIVE_BAK="$MDNS_MOCK/avahi-active.conf.bak"
+cat > "$AVAHI_ACTIVE" <<'EOF'
+[server]
+use-ipv4=yes
+allow-interfaces=eth0,eth1
+EOF
+PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=none configure_avahi_allow_interfaces "enp3s0" "$AVAHI_ACTIVE" "$AVAHI_ACTIVE_BAK"
+grep -q '^allow-interfaces=enp3s0$' "$AVAHI_ACTIVE"
+printf 'ratelimit-burst=1000\n' >> "$AVAHI_ACTIVE"
+PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=none restore_avahi_config "$AVAHI_ACTIVE" "$AVAHI_ACTIVE_BAK" >/dev/null
+[[ ! -e "$AVAHI_ACTIVE_BAK" ]]
+grep -q '^allow-interfaces=eth0,eth1$' "$AVAHI_ACTIVE"
+grep -q '^ratelimit-burst=1000$' "$AVAHI_ACTIVE"
+
+# Original had [server] with NO allow-interfaces line at all: backup records absence, restore deletes only allow-interfaces and keeps other edits.
+AVAHI_MIN="$MDNS_MOCK/avahi-min.conf"
+AVAHI_MIN_BAK="$MDNS_MOCK/avahi-min.conf.bak"
+cat > "$AVAHI_MIN" <<'EOF'
 [server]
 use-ipv4=yes
 
 [publish]
 publish-addresses=yes
 EOF
-PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=none configure_avahi_allow_interfaces "eth0" "$MDNS_MOCK/avahi-min.conf" "$MDNS_MOCK/avahi-min.conf.bak"
-avahi_has_allow_interface "eth0" "$MDNS_MOCK/avahi-min.conf"
+PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=none configure_avahi_allow_interfaces "eth0" "$AVAHI_MIN" "$AVAHI_MIN_BAK"
+grep -q '^state=absent$' "$AVAHI_MIN_BAK"
+avahi_has_allow_interface "eth0" "$AVAHI_MIN"
+sed -i '/^use-ipv4=yes$/a use-ipv6=no' "$AVAHI_MIN"
+PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=none restore_avahi_config "$AVAHI_MIN" "$AVAHI_MIN_BAK" >/dev/null
+[[ ! -e "$AVAHI_MIN_BAK" ]]
+! grep -q 'allow-interfaces=' "$AVAHI_MIN"
+grep -q '^use-ipv6=no$' "$AVAHI_MIN"
+grep -q '^publish-addresses=yes$' "$AVAHI_MIN"
 
 # 7. install.sh invokes `kerosene doctor` at the end of install and upgrade.
 grep -q '^run_doctor()' "$INSTALL_SH"
@@ -311,8 +349,8 @@ setup_fake_install() {
   printf '[Timer]\n' > "$root/kerosene-listen-check.timer"
   printf '[Service]\n' > "$root/dropin/10-install.conf"
   printf 'hdr' > "$root/data/vault.header"
-  printf '[server]\nallow-interfaces=eth0\n' > "$root/avahi-daemon.conf"
-  printf '[server]\n#allow-interfaces=eth0\n' > "$root/avahi-daemon.conf.kerosene-bak"
+  printf '[server]\nuse-ipv6=no\nallow-interfaces=eth0\n' > "$root/avahi-daemon.conf"
+  printf 'state=present\nline=#allow-interfaces=eth0\n' > "$root/avahi-daemon.conf.kerosene-bak"
   : > "$UNINSTALL_MOCK/state/calls.log"
 }
 
@@ -330,6 +368,7 @@ PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall \
 [[ ! -e "$FAKE_A/dropin" ]]
 [[ ! -e "$FAKE_A/avahi-daemon.conf.kerosene-bak" ]]
 grep -q '^#allow-interfaces=eth0$' "$FAKE_A/avahi-daemon.conf"
+grep -q '^use-ipv6=no$' "$FAKE_A/avahi-daemon.conf"
 [[ -f "$FAKE_A/data/vault.header" ]]
 grep -q '^systemctl stop kerosene-listen-check.timer$' "$UNINSTALL_MOCK/state/calls.log"
 grep -q '^systemctl disable kerosene-listen-check.timer$' "$UNINSTALL_MOCK/state/calls.log"

@@ -353,8 +353,10 @@ avahi_has_allow_interface() {
   ' "$conf"
 }
 
-# Back up avahi-daemon.conf once (preserving original) and set allow-interfaces=<iface>
-# under [server] so Docker/VPN addresses are not advertised for <hostname>.local.
+# Record the original allow-interfaces line (or its absence) under [server]
+# once, then set allow-interfaces=<iface> so Docker/VPN addresses are not
+# advertised for <hostname>.local. On --uninstall, restore_avahi_config restores
+# only that line without overwriting unrelated edits made since install.
 configure_avahi_allow_interfaces() {
   local iface="$1"
   local conf="${2:-/etc/avahi/avahi-daemon.conf}"
@@ -364,7 +366,26 @@ configure_avahi_allow_interfaces() {
     return 1
   fi
   if [[ ! -f "$backup" ]]; then
-    cp -p -- "$conf" "$backup"
+    local orig_line=""
+    orig_line="$(awk '
+      /^\[/ { in_server = ($0 ~ /^\[server\][[:space:]]*$/) }
+      in_server && /^[[:space:]]*allow-interfaces[[:space:]]*=/ && active == "" {
+        active = $0
+      }
+      in_server && /^[[:space:]]*#[[:space:]]*allow-interfaces[[:space:]]*=/ && commented == "" {
+        commented = $0
+      }
+      END {
+        if (active != "") print active
+        else if (commented != "") print commented
+      }
+    ' "$conf")"
+    if [[ -n "$orig_line" ]]; then
+      printf 'state=present\nline=%s\n' "$orig_line" > "$backup"
+    else
+      printf 'state=absent\n' > "$backup"
+    fi
+    chmod 0644 "$backup"
   fi
 
   local tmp="${conf}.kerosene-tmp.$$"
@@ -410,16 +431,68 @@ configure_avahi_allow_interfaces() {
   fi
 }
 
-# Restore avahi-daemon.conf from the backup created during install, if present.
+# Restore only the allow-interfaces line in [server] recorded by
+# configure_avahi_allow_interfaces, preserving any other edits made since.
 restore_avahi_config() {
   local conf="${1:-/etc/avahi/avahi-daemon.conf}"
   local backup="${2:-${conf}.kerosene-bak}"
-  if [[ -f "$backup" ]]; then
-    echo "== Restoring $conf from $backup"
-    mv -f -- "$backup" "$conf"
-    if systemctl is-active --quiet avahi-daemon.service 2>/dev/null; then
-      systemctl restart avahi-daemon.service 2>/dev/null || true
-    fi
+  if [[ ! -f "$backup" ]]; then
+    return 0
+  fi
+  if [[ ! -f "$conf" ]]; then
+    rm -f -- "$backup"
+    return 0
+  fi
+
+  local state="" orig_line="" line
+  while IFS= read -r line; do
+    case "$line" in
+      state=*) state="${line#state=}" ;;
+      line=*)  orig_line="${line#line=}" ;;
+    esac
+  done < "$backup"
+
+  echo "== Restoring allow-interfaces in $conf from $backup"
+  local tmp="${conf}.kerosene-tmp.$$"
+  if [[ "$state" == "present" ]]; then
+    awk -v orig="$orig_line" '
+      BEGIN { in_server = 0; restored = 0 }
+      /^\[/ {
+        if (in_server && !restored) {
+          print orig
+          restored = 1
+        }
+        in_server = ($0 ~ /^\[server\][[:space:]]*$/)
+        print
+        next
+      }
+      in_server && /^[[:space:]]*allow-interfaces[[:space:]]*=/ {
+        if (!restored) {
+          print orig
+          restored = 1
+        }
+        next
+      }
+      { print }
+      END {
+        if (in_server && !restored) {
+          print orig
+        }
+      }
+    ' "$conf" > "$tmp"
+  else
+    awk '
+      /^\[/ { in_server = ($0 ~ /^\[server\][[:space:]]*$/) }
+      in_server && /^[[:space:]]*allow-interfaces[[:space:]]*=/ { next }
+      { print }
+    ' "$conf" > "$tmp"
+  fi
+  chmod 0644 "$tmp"
+  mv -f -- "$tmp" "$conf"
+  rm -f -- "$backup"
+
+  if systemctl is-active --quiet avahi-daemon.service 2>/dev/null; then
+    systemctl restart avahi-daemon.service 2>/dev/null || true
   fi
 }
 
