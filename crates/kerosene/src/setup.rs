@@ -261,12 +261,12 @@ pub fn run(opts: &SetupOptions) -> Result<ExitCode> {
         println!("Kerosene is running in setup mode.");
         println!("Open the link below (or scan the QR code) to create your vault in the browser:");
         println!();
-        crate::print_setup_code(&opts.data_dir, None)?;
+        let code = crate::print_setup_code(&opts.data_dir, None)?;
         println!("  Reminder: open your listening port (default 8443/tcp) on your LAN firewall");
         println!("  if enabled. kerosene-listen-check.timer checks every 60 s and restarts");
         println!("  Kerosene if this host's LAN IP changes.");
         run_doctor(opts);
-        return Ok(ExitCode::SUCCESS);
+        return Ok(code);
     }
 
     print_running_summary(
