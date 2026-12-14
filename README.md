@@ -35,7 +35,7 @@ Download the Linux release tarball (`x86_64` or `arm64`), `SHA256SUMS`, and `SHA
   | `docs/release-keys/ml-dsa-65.pem` | `ba000a1c9b52050bdcc39984a0d9b7369719b5e4261ec7069161496848f58543` |
   | `docs/release-keys/ml-dsa-87.pem` | `25a30183fac17e317974251c6619ba4a73a1886db9e8bc11acf239d9ca4d03ac` |
 
-Requires Linux with `systemd`, Landlock (kernel 5.13+; 6.7+ also restricts TCP), glibc 2.34+, and OpenSSL 3. Tested on x86-64 and ARM64 (CI runs ARM64 builds, Docker, and release tarball checks on real ARM64 hardware; `install.sh` is tested on x86-64). The release tarball does not include `kerosene-media-worker`; if you need `kerosene media`, [build from source](#build-from-source).
+Requires Linux with `systemd`, Landlock (kernel 5.13+; 6.7+ also restricts TCP), glibc 2.34+, and OpenSSL 3. Tested on x86-64 and ARM64 (CI runs ARM64 builds, `install.sh` as a systemd service, Docker, and release tarball checks on real ARM64 hardware). The release tarball does not include `kerosene-media-worker`; if you need `kerosene media`, [build from source](#build-from-source).
 
 Prefer Docker on Linux? Start in browser setup mode with [`compose.yaml`](compose.yaml) — see [docs/DOCKER.md](docs/DOCKER.md).
 
