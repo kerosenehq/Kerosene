@@ -1,11 +1,23 @@
 # Checks whether this machine's private LAN IP changed and restarts
 # kerosene.service only when the detected set differs from the bound set.
-# Runs outside kerosene.service's sandbox so `ip` can query netlink.
+# Runs outside kerosene.service's sandbox so `ip` can query AF_NETLINK,
+# with its own minimal systemd hardening.
 
 [Unit]
 Description=Check Kerosene LAN listen addresses for changes
 After=network-online.target
+ConditionPathExists=/run/kerosene/listen.env
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/kerosene detect-listen --check --port 8443
+
+ProtectSystem=strict
+ReadWritePaths=/run/kerosene
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+SystemCallArchitectures=native
