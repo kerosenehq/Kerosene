@@ -244,13 +244,31 @@ impl HttpClient {
                 detail: format!("resolve {bare}: {e}"),
             })?
             .collect();
-        let addr = *addrs.first().ok_or_else(|| MobileError::Network {
-            detail: format!("could not resolve {bare}"),
+        if addrs.is_empty() {
+            return Err(MobileError::Network {
+                detail: format!("could not resolve {bare}"),
+            });
+        }
+        // A `.local` name can resolve to several addresses (an IPv6 link-local
+        // one is often listed first) while the server listens on only one of
+        // them, so try each in turn, as browsers do.
+        let mut last_err = None;
+        let mut connected = None;
+        for addr in &addrs {
+            match TcpStream::connect_timeout(addr, Duration::from_secs(10)) {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let tcp = connected.ok_or_else(|| MobileError::Network {
+            detail: format!(
+                "connect failed: {}",
+                last_err.map_or_else(|| "no address".to_string(), |e| e.to_string())
+            ),
         })?;
-        let tcp =
-            TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|e| MobileError::Network {
-                detail: format!("connect failed: {e}"),
-            })?;
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(120)));
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(120)));
         let _ = tcp.set_nodelay(true);
