@@ -20,6 +20,7 @@ RUN dpkg --add-architecture arm64 \
       binutils binutils-aarch64-linux-gnu \
       libssl-dev libssl-dev:arm64 \
       gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross \
+      rpm apt-utils createrepo-c \
  && rm -rf /var/lib/apt/lists/*
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \

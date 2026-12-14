@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Builds portable Kerosene Linux release tarballs (x86_64 + arm64, built on
-# Ubuntu 22.04 for glibc 2.34+ / OpenSSL 3), browser extension zips, optional
-# signed Android APK packaging, and SHA256SUMS.
+# Builds portable Kerosene Linux release tarballs, .deb and .rpm packages
+# (x86_64 + arm64, built on Ubuntu 22.04 for glibc 2.34+ / OpenSSL 3), browser
+# extension zips, optional signed Android APK packaging, and SHA256SUMS.
 #
 # Security model:
-#   This script NEVER touches a private release signing key.
+#   This script NEVER touches a private release or repository signing key.
 #   This script refuses to run unless web/dist/kerosene-manifest.json exists
 #   and cryptographically verifies against extension/release-public.json, and
-#   refuses to finish until SHA256SUMS.sig exists and verifies against it.
+#   unless the OpenPGP repository public keyring exists (docs/release-keys/
+#   kerosene-archive-keyring.gpg by default, or --repo-key FILE for tests).
+#   It refuses to finish until SHA256SUMS.sig exists and verifies against it.
 #
 # Usage:
-#   tools/build_release.sh [--out DIR] [--timeout SECS] [--verify-keys PUBLIC.json] [--android-apk FILE]
+#   tools/build_release.sh [--out DIR] [--timeout SECS] [--verify-keys PUBLIC.json]
+#                          [--repo-key KEYRING.gpg] [--android-apk FILE]
 #                          [--firefox-xpi FILE] [--verify-only DIR]
 #
 # The builds run in containers (podman or docker; KEROSENE_CONTAINER_RT
@@ -21,6 +24,8 @@
 #   --timeout SECS      Hard timeout for the two-arch build + test (default: 2400).
 #   --verify-keys FILE  Public keys JSON to verify web/dist and SHA256SUMS.sig against
 #                       (default: extension/release-public.json).
+#   --repo-key FILE     Public OpenPGP keyring file to ship with the release
+#                       (default: docs/release-keys/kerosene-archive-keyring.gpg).
 #   --android-apk FILE  Signed release APK to copy as kerosene-v<version>-android.apk and include in SHA256SUMS.
 #   --firefox-xpi FILE  Mozilla-signed Kerosene Verify .xpi (from AMO) to ship as kerosene-verify-firefox.xpi
 #                       in place of the unsigned Firefox zip. It must be signed, carry the version and
@@ -38,6 +43,7 @@ OUT_DIR=""
 VERIFY_ONLY_DIR=""
 TIMEOUT_SECS="${KEROSENE_BUILD_TIMEOUT:-2400}"
 VERIFY_KEYS="extension/release-public.json"
+REPO_KEY="docs/release-keys/kerosene-archive-keyring.gpg"
 ANDROID_APK=""
 FIREFOX_XPI=""
 SKIP_EXTENSIONS=0
@@ -45,7 +51,7 @@ IMAGE_TAG="kerosene-release-builder:ubuntu22.04"
 RUNTIME_IMAGE="ubuntu:22.04"
 
 usage() {
-  sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,43p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -59,6 +65,9 @@ while [[ $# -gt 0 ]]; do
     --verify-keys)
       [[ $# -ge 2 ]] || { echo "error: --verify-keys requires a path" >&2; exit 2; }
       VERIFY_KEYS="$2"; shift 2 ;;
+    --repo-key)
+      [[ $# -ge 2 ]] || { echo "error: --repo-key requires a path" >&2; exit 2; }
+      REPO_KEY="$2"; shift 2 ;;
     --android-apk)
       [[ $# -ge 2 ]] || { echo "error: --android-apk requires a file path" >&2; exit 2; }
       ANDROID_APK="$2"; shift 2 ;;
@@ -111,6 +120,11 @@ if [[ ! -f "$MANIFEST" ]]; then
   exit 1
 fi
 [[ -f "$VERIFY_KEYS" ]] || { echo "error: verify keys not found: $VERIFY_KEYS" >&2; exit 1; }
+if [[ ! -f "$REPO_KEY" ]]; then
+  echo "error: OpenPGP repository public keyring not found: $REPO_KEY" >&2
+  echo "Pass --repo-key FILE to use a different public keyring (for example, a throwaway key in a test build)." >&2
+  exit 1
+fi
 
 if [[ -n "$ANDROID_APK" ]]; then
   [[ -f "$ANDROID_APK" ]] || { echo "error: Android APK not found: $ANDROID_APK" >&2; exit 1; }
@@ -237,6 +251,7 @@ run_limited build --rm \
   -e CARGO_TARGET_DIR=/build-target \
   -e CARGO_INCREMENTAL=0 \
   -e CARGO_BUILD_JOBS="$JOBS" \
+  -e RELEASE_VERSION="$VERSION" \
   -e HOST_UID="$(id -u)" \
   -e HOST_GID="$(id -g)" \
   "$IMAGE_TAG" \
@@ -264,7 +279,11 @@ run_limited build --rm \
 
     install -m 0755 /build-target/release/kerosene /out/kerosene-x86_64
     install -m 0755 /build-target/aarch64-unknown-linux-gnu/release/kerosene /out/kerosene-arm64
-    chown "$HOST_UID:$HOST_GID" /out/kerosene-x86_64 /out/kerosene-arm64
+    rm -rf /out/packages
+    mkdir -p /out/packages
+    /src/packaging/build_packages.sh --version "$RELEASE_VERSION" --arch amd64 --binary /out/kerosene-x86_64 --out-dir /out/packages
+    /src/packaging/build_packages.sh --version "$RELEASE_VERSION" --arch arm64 --binary /out/kerosene-arm64 --out-dir /out/packages
+    chown -R "$HOST_UID:$HOST_GID" /out/kerosene-x86_64 /out/kerosene-arm64 /out/packages
   '
 
 X86_BIN="target/release-container/out/kerosene-x86_64"
@@ -403,6 +422,20 @@ for pair in "x86_64:$X86_BIN" "arm64:$ARM_BIN"; do
   rm -rf "$stage"
 done
 
+# Copy unsigned .deb and .rpm packages built inside the Ubuntu 22.04 container,
+# plus the pinned public OpenPGP repository keyring.
+shopt -s nullglob
+PKG_FILES=(target/release-container/out/packages/kerosene_*.deb target/release-container/out/packages/kerosene-*.rpm)
+shopt -u nullglob
+[[ "${#PKG_FILES[@]}" -eq 4 ]] || {
+  echo "error: expected 4 packages (.deb/.rpm for amd64+arm64), found ${#PKG_FILES[@]}" >&2
+  exit 1
+}
+for f in "${PKG_FILES[@]}"; do
+  install -m 0644 "$f" "$OUT_DIR/$(basename "$f")"
+done
+install -m 0644 "$REPO_KEY" "$OUT_DIR/kerosene-archive-keyring.gpg"
+
 if [[ "$SKIP_EXTENSIONS" -eq 0 ]]; then
   echo "== Building Kerosene Verify browser extension zips"
   ext_tmp="$(mktemp -d)"
@@ -438,8 +471,17 @@ fi
 (
   cd "$OUT_DIR"
   shopt -s nullglob
-  files=(kerosene-*.tar.gz kerosene-verify-*.zip kerosene-verify-*.xpi kerosene-*.apk)
-  sha256sum "${files[@]}" > SHA256SUMS
+  files=(
+    kerosene-*.tar.gz
+    kerosene_*.deb
+    kerosene-*.rpm
+    kerosene-archive-keyring.gpg
+    kerosene-verify-*.zip
+    kerosene-verify-*.xpi
+    kerosene-*.apk
+  )
+  mapfile -t uniq_files < <(printf '%s\n' "${files[@]}" | LC_ALL=C sort -u)
+  sha256sum "${uniq_files[@]}" > SHA256SUMS
 )
 
 echo

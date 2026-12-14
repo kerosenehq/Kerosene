@@ -457,29 +457,32 @@ configure_avahi_allow_interfaces() {
 
 # Restore only the allow-interfaces line in [server] recorded by
 # configure_avahi_allow_interfaces, preserving any other edits made since.
+# Written in POSIX sh so packaging/build_packages.sh can embed this exact
+# function into deb postrm and rpm %postun without maintaining a second copy.
 restore_avahi_config() {
-  local conf="${1:-/etc/avahi/avahi-daemon.conf}"
-  local backup="${2:-${conf}.kerosene-bak}"
-  if [[ ! -f "$backup" ]]; then
+  _conf="${1:-/etc/avahi/avahi-daemon.conf}"
+  _backup="${2:-${_conf}.kerosene-bak}"
+  if [ ! -f "$_backup" ]; then
     return 0
   fi
-  if [[ ! -f "$conf" ]]; then
-    rm -f -- "$backup"
+  if [ ! -f "$_conf" ]; then
+    rm -f -- "$_backup"
     return 0
   fi
 
-  local state="" orig_line="" line
-  while IFS= read -r line; do
-    case "$line" in
-      state=*) state="${line#state=}" ;;
-      line=*)  orig_line="${line#line=}" ;;
+  _state=""
+  _orig_line=""
+  while IFS= read -r _line; do
+    case "$_line" in
+      state=*) _state="${_line#state=}" ;;
+      line=*)  _orig_line="${_line#line=}" ;;
     esac
-  done < "$backup"
+  done < "$_backup"
 
-  echo "== Restoring allow-interfaces in $conf from $backup"
-  local tmp="${conf}.kerosene-tmp.$$"
-  if [[ "$state" == "present" ]]; then
-    awk -v orig="$orig_line" '
+  echo "== Restoring allow-interfaces in $_conf from $_backup"
+  _tmp="${_conf}.kerosene-tmp.$$"
+  if [ "$_state" = "present" ]; then
+    awk -v orig="$_orig_line" '
       BEGIN { in_server = 0; restored = 0 }
       /^\[/ {
         if (in_server && !restored) {
@@ -503,17 +506,17 @@ restore_avahi_config() {
           print orig
         }
       }
-    ' "$conf" > "$tmp"
+    ' "$_conf" > "$_tmp"
   else
     awk '
       /^\[/ { in_server = ($0 ~ /^\[server\][[:space:]]*$/) }
       in_server && /^[[:space:]]*allow-interfaces[[:space:]]*=/ { next }
       { print }
-    ' "$conf" > "$tmp"
+    ' "$_conf" > "$_tmp"
   fi
-  chmod 0644 "$tmp"
-  mv -f -- "$tmp" "$conf"
-  rm -f -- "$backup"
+  chmod 0644 "$_tmp"
+  mv -f -- "$_tmp" "$_conf"
+  rm -f -- "$_backup"
 
   if systemctl is-active --quiet avahi-daemon.service 2>/dev/null; then
     systemctl restart avahi-daemon.service 2>/dev/null || true

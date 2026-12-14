@@ -1,0 +1,99 @@
+.TH KEROSENE 1 "2026" "Kerosene" "User Commands"
+.SH NAME
+kerosene \- self-hosted end-to-end encrypted drive for files and photos
+.SH SYNOPSIS
+.B kerosene
+[\fIGLOBAL OPTIONS\fR]
+\fICOMMAND\fR
+[\fICOMMAND OPTIONS\fR]
+.SH DESCRIPTION
+.B kerosene
+is the server and command-line interface for Kerosene, a self-hosted
+end-to-end encrypted drive for files and photos.
+The server stores only ciphertext and an encrypted index while your browser,
+mobile app, or CLI holds the decryption keys.
+.PP
+After installing the system package, run
+.B sudo kerosene setup
+to configure listen addresses, check host mDNS support, enable
+.B kerosene.service
+and
+.BR kerosene-listen-check.timer ,
+and start the server in browser setup mode.
+.SH COMMANDS
+.TP
+.B setup
+Configure and start the Kerosene systemd service as root.
+Starts in browser setup mode by default when no vault exists yet.
+Supports
+.BR \-\-listen ,
+.BR \-\-tailscale ,
+.BR \-\-configure-avahi ,
+.BR \-\-no-configure-avahi ,
+.BR \-\-browser-setup ,
+.BR \-\-init ,
+and
+.BR \-\-no-init .
+.TP
+.B setup-code
+Display the one-time browser setup code, URL, and QR code while the server
+is in setup mode.
+.TP
+.B doctor
+Run non-secret health checks against a Kerosene server installation
+(service state, version, addresses, certificate hostname and expiry, mDNS,
+locked memory limit, Landlock ABI, disk space, backups, and systemd unit).
+.TP
+.B init
+Create a new vault locally in the terminal and display its 24-word recovery
+phrase once.
+.TP
+.B serve
+Serve the web UI over HTTPS (starts locked when a vault exists, or in browser
+setup mode on an empty data directory).
+.TP
+.B detect-listen
+Detect private LAN listen addresses and write \fI/run/kerosene/listen.env\fR,
+or check whether the host's private LAN addresses changed.
+.TP
+.B import\fR, \fBexport\fR, \fBverify\fR, \fBbackup\fR, \fBrestore
+Manage encrypted vault contents, integrity verification, and signed
+generational backups.
+.TP
+.B trust\fR, \fBtls\fR, \fBdevice\fR, \fBlog\fR, \fBpanic\fR, \fBversions\fR, \fBmount\fR, \fBverify-release
+Manage local CA trust, post-quantum device keys, activity logs, panic lock,
+file version retention, RAM-only FUSE mounts, and release signature
+verification.
+.SH GLOBAL OPTIONS
+.TP
+.BI \-\-data " DIR"
+Vault data directory (defaults to \fI/var/lib/kerosene\fR for
+.BR doctor ,
+.BR setup ,
+and
+.BR setup-code ;
+\fIkerosene-data\fR for other commands).
+Can also be set via
+.BR KEROSENE_DATA .
+.TP
+.BR \-h ", " \-\-help
+Show command help.
+.TP
+.BR \-V ", " \-\-version
+Show version information.
+.SH FILES
+.TP
+.I /var/lib/kerosene
+Default encrypted vault directory (mode 0700, owned by \fBkerosene\fR).
+.TP
+.I /usr/lib/systemd/system/kerosene.service
+Packaged systemd service unit.
+.TP
+.I /usr/lib/systemd/system/kerosene-listen-check.timer
+Timer that checks private LAN addresses every 60 seconds.
+.SH SEE ALSO
+Project documentation:
+.UR https://github.com/kerosenehq/kerosene
+.UE
+.SH LICENSE
+GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later).
