@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -18,6 +18,9 @@ use crate::secrets::anyhow_lite::Result;
 
 /// Default path for the systemd `EnvironmentFile=` written by `detect-listen`.
 pub const DEFAULT_LISTEN_ENV_PATH: &str = "/run/kerosene/listen.env";
+
+/// Hard size cap when reading `listen.env` (contains only local IP:port pairs).
+const MAX_LISTEN_ENV_BYTES: usize = 4096;
 
 const SKIPPED_IFACE_PREFIXES: &[&str] = &[
     "docker",
@@ -169,10 +172,38 @@ pub fn parse_listen_env(text: &str) -> ListenEnv {
     env
 }
 
-/// Reads and parses a `listen.env` file if present and readable.
+/// Reads and parses a `listen.env` file safely: opens with `O_NOFOLLOW`
+/// (refusing symlinks), refuses non-regular files, caps reads at 4 KiB, and
+/// never echoes file contents in error messages.
+pub fn read_listen_env_strict(path: &Path) -> std::result::Result<ListenEnv, &'static str> {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => "refusing symlinked listen.env",
+            Some(libc::ENOENT) => "listen.env does not exist",
+            _ => "cannot open listen.env",
+        })?;
+    let meta = f.metadata().map_err(|_| "cannot stat listen.env")?;
+    if !meta.file_type().is_file() {
+        return Err("listen.env is not a regular file");
+    }
+    let mut buf = Vec::new();
+    f.take((MAX_LISTEN_ENV_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|_| "cannot read listen.env")?;
+    if buf.len() > MAX_LISTEN_ENV_BYTES {
+        return Err("listen.env exceeds 4 KiB limit");
+    }
+    let text = std::str::from_utf8(&buf).map_err(|_| "listen.env is not valid UTF-8")?;
+    Ok(parse_listen_env(text))
+}
+
+/// Reads and parses a `listen.env` file if present, regular, non-symlink,
+/// and within the 4 KiB cap.
 pub fn read_listen_env(path: &Path) -> Option<ListenEnv> {
-    let text = fs::read_to_string(path).ok()?;
-    Some(parse_listen_env(&text))
+    read_listen_env_strict(path).ok()
 }
 
 /// Formats `listen.env` contents for systemd `EnvironmentFile=`.
@@ -205,28 +236,33 @@ pub fn format_listen_env(
 }
 
 /// Atomically writes `listen.env` with mode 0644 (creating parent directory
-/// with mode 0755 if missing). `listen.env` holds only local bind addresses,
-/// never secrets.
+/// with mode 0755 if missing). Uses `O_CREAT | O_EXCL | O_NOFOLLOW` and
+/// `fchmod` on the open handle before rename so a swapped symlink cannot
+/// redirect `chmod`. `listen.env` holds only local bind addresses, never
+/// secrets.
 pub fn write_listen_env(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && !parent.exists()
     {
         fs::DirBuilder::new().recursive(true).mode(0o755).create(parent)?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o755));
     }
-    let tmp = path.with_extension(format!("env.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
+    let mut rnd = [0u8; 8];
+    getrandom::fill(&mut rnd).map_err(|e| format!("getrandom failed: {e}"))?;
+    let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = path.with_extension(format!("env.tmp.{}.{hex}", std::process::id()));
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .mode(0o644)
         .open(&tmp)?;
     f.write_all(content.as_bytes())?;
+    // fchmod on the open handle overrides the process umask (0077 from
+    // harden_process) without any path-based race.
+    f.set_permissions(fs::Permissions::from_mode(0o644))?;
     f.sync_all()?;
     drop(f);
-    // Explicit chmod overrides the process umask (0077 from harden_process).
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -512,6 +548,43 @@ pub fn collect_live_fixture() -> std::result::Result<IpFixture, String> {
     })
 }
 
+/// On `DetectOutcome::Ambiguous`, retains previously bound non-loopback LAN
+/// addresses (excluding `extra`) whose IP is still present on a non-virtual
+/// interface in `fixture`. Returns empty when none remain.
+pub fn retain_live_previous_lan(
+    prev_listen: &[SocketAddr],
+    fixture: &IpFixture,
+    port: u16,
+    extra: &[SocketAddr],
+    sys_net_root: Option<&Path>,
+) -> Vec<SocketAddr> {
+    let extra_ips: HashSet<IpAddr> = extra.iter().map(SocketAddr::ip).collect();
+    let mut live_ips: HashSet<IpAddr> = HashSet::new();
+    for (dev, ip) in parse_ip_addr_lines(&fixture.addr_v4, false, &extra_ips)
+        .into_iter()
+        .chain(parse_ip_addr_lines(&fixture.addr_v6, true, &extra_ips))
+    {
+        if !is_skipped_iface(&dev, sys_net_root) {
+            live_ips.insert(ip);
+        }
+    }
+    let mut kept = Vec::new();
+    let mut seen = HashSet::new();
+    for addr in prev_listen {
+        let ip = addr.ip();
+        if ip.is_loopback() || extra_ips.contains(&ip) {
+            continue;
+        }
+        if live_ips.contains(&ip) {
+            let sa = SocketAddr::new(ip, port);
+            if seen.insert(sa) {
+                kept.push(sa);
+            }
+        }
+    }
+    kept
+}
+
 /// Decides whether `kerosene-listen-check` should restart `kerosene.service`.
 /// Never restarts when sets are equal, and never restarts when detection finds
 /// nothing (or is ambiguous).
@@ -590,21 +663,34 @@ pub fn run(
         };
     }
 
-    let (iface, detected) = match &outcome {
-        DetectOutcome::Detected { iface, addrs } => (Some(iface.as_str()), addrs.as_slice()),
+    let (iface, detected): (Option<&str>, Vec<SocketAddr>) = match &outcome {
+        DetectOutcome::Detected { iface, addrs } => (Some(iface.as_str()), addrs.clone()),
         DetectOutcome::Ambiguous { candidates } => {
-            eprintln!(
-                "detect-listen: multiple private LAN addresses found ({}); falling back to 127.0.0.1:{port}",
-                candidates.join(", ")
-            );
-            (None, &[][..])
+            let prev = read_listen_env(out_path).map(|e| e.listen).unwrap_or_default();
+            let kept =
+                retain_live_previous_lan(&prev, &fixture, port, extra, Some(Path::new("/sys/class/net")));
+            if !kept.is_empty() {
+                let kept_list: Vec<String> = kept.iter().map(ToString::to_string).collect();
+                eprintln!(
+                    "detect-listen: ambiguous LAN detection ({}); keeping previously bound LAN address(es): {}",
+                    candidates.join(", "),
+                    kept_list.join(", ")
+                );
+                (None, kept)
+            } else {
+                eprintln!(
+                    "detect-listen: ambiguous LAN detection ({}); no previously bound LAN address is still present, falling back to 127.0.0.1:{port}",
+                    candidates.join(", ")
+                );
+                (None, Vec::new())
+            }
         }
         DetectOutcome::None => {
             eprintln!("detect-listen: no private LAN address found; binding 127.0.0.1:{port} only");
-            (None, &[][..])
+            (None, Vec::new())
         }
     };
-    let listen = build_listen_addrs(port, detected, extra);
+    let listen = build_listen_addrs(port, &detected, extra);
     let content = format_listen_env(&listen, port, iface, extra);
     write_listen_env(out_path, &content)?;
     Ok(ExitCode::SUCCESS)
@@ -632,8 +718,10 @@ fn run_check(default_port: u16, env_path: &Path, cli_extra: &[SocketAddr]) -> Re
         }
     }
 
-    let Some(current) = read_listen_env(env_path) else {
-        return Ok(ExitCode::SUCCESS);
+    let current = match read_listen_env_strict(env_path) {
+        Ok(env) => env,
+        Err("listen.env does not exist") => return Ok(ExitCode::SUCCESS),
+        Err(reason) => return Err(reason.into()),
     };
     if current.listen.is_empty() {
         return Ok(ExitCode::SUCCESS);
@@ -966,6 +1054,101 @@ mod tests {
         assert_eq!(
             should_restart_for_change(&[a1], &moved, 8443, &[]),
             Some(vec![a1, a3])
+        );
+    }
+
+    #[test]
+    fn symlinked_non_regular_and_oversized_listen_env_are_refused() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("kerosene-detect-listen-io-{hex}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. write_listen_env writes a regular 0644 file that round-trips cleanly.
+        let env_path = dir.join("listen.env");
+        let a1: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let a2: SocketAddr = "192.168.1.20:8443".parse().unwrap();
+        let content = format_listen_env(&[a1, a2], 8443, Some("eth0"), &[]);
+        write_listen_env(&env_path, &content).unwrap();
+        let mode = fs::symlink_metadata(&env_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        let loaded = read_listen_env_strict(&env_path).unwrap();
+        assert_eq!(loaded.listen, vec![a1, a2]);
+
+        // 2. Symlinked listen.env MUST be refused via O_NOFOLLOW.
+        let link_path = dir.join("symlink.env");
+        std::os::unix::fs::symlink(&env_path, &link_path).unwrap();
+        let err = read_listen_env_strict(&link_path).unwrap_err();
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+        assert!(read_listen_env(&link_path).is_none());
+
+        // 3. Non-regular file (directory) MUST be refused.
+        let sub_dir = dir.join("dir.env");
+        fs::create_dir(&sub_dir).unwrap();
+        let dir_err = read_listen_env_strict(&sub_dir).unwrap_err();
+        assert!(dir_err.contains("regular file"), "unexpected error: {dir_err}");
+
+        // 4. Oversized (> 4 KiB) listen.env MUST be refused without echoing contents.
+        let big_path = dir.join("big.env");
+        let secret_marker = "DO_NOT_ECHO_MARKER";
+        let big = format!(
+            "KEROSENE_LISTEN=127.0.0.1:8443\n#{secret_marker}{}\n",
+            "x".repeat(5000)
+        );
+        fs::write(&big_path, big).unwrap();
+        let big_err = read_listen_env_strict(&big_path).unwrap_err();
+        assert!(big_err.contains("4 KiB"), "unexpected error: {big_err}");
+        assert!(!big_err.contains(secret_marker));
+
+        // 5. Invalid UTF-8 MUST be refused without echoing contents.
+        let bad_utf8 = dir.join("bad-utf8.env");
+        fs::write(&bad_utf8, [0xffu8, 0xfe, 0xfd]).unwrap();
+        let utf8_err = read_listen_env_strict(&bad_utf8).unwrap_err();
+        assert!(utf8_err.contains("UTF-8"), "unexpected error: {utf8_err}");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_detection_keeps_live_previous_lan_or_falls_back_to_loopback() {
+        let fixture = IpFixture {
+            addr_v4: "\
+2: eth0    inet 192.168.1.20/24 scope global eth0\\
+3: eth1    inet 10.0.0.5/24 scope global eth1\\
+4: docker0    inet 172.17.0.1/16 scope global docker0\\
+"
+            .into(),
+            ..Default::default()
+        };
+        let outcome = detect_from_fixture(&fixture, 8443, &empty_exclude(), None);
+        assert!(matches!(outcome, DetectOutcome::Ambiguous { .. }));
+
+        let loopb: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let prev_live: SocketAddr = "192.168.1.20:8443".parse().unwrap();
+        let prev_gone: SocketAddr = "192.168.1.99:8443".parse().unwrap();
+        let prev_docker: SocketAddr = "172.17.0.1:8443".parse().unwrap();
+
+        // Previously bound LAN address still present on eth0 -> keep it (and drop gone / virtual ones).
+        let kept = retain_live_previous_lan(
+            &[loopb, prev_live, prev_gone, prev_docker],
+            &fixture,
+            8443,
+            &[],
+            None,
+        );
+        assert_eq!(kept, vec![prev_live]);
+        assert_eq!(build_listen_addrs(8443, &kept, &[]), vec![loopb, prev_live]);
+
+        // None of the previously bound LAN addresses remain -> fall back to 127.0.0.1 only.
+        let none_kept = retain_live_previous_lan(&[loopb, prev_gone], &fixture, 8443, &[], None);
+        assert!(none_kept.is_empty());
+        assert_eq!(build_listen_addrs(8443, &none_kept, &[]), vec![loopb]);
+
+        // Timer still never restarts on Ambiguous.
+        assert_eq!(
+            should_restart_for_change(&[loopb, prev_live], &outcome, 8443, &[]),
+            None
         );
     }
 }

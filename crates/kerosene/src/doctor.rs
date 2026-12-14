@@ -646,7 +646,13 @@ fn evaluate_addresses(
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        if via_local_only.is_empty() {
+        if listen_addrs.iter().all(|a| a.ip().is_loopback()) {
+            Check::warn(
+                "addresses",
+                format!("{list} (loopback only; other devices on your LAN cannot connect)"),
+                "Check `kerosene detect-listen --print` for missing/ambiguous LAN interfaces, or pin a LAN address with --listen HOST:8443 in /etc/systemd/system/kerosene.service.d/.",
+            )
+        } else if via_local_only.is_empty() {
             Check::ok(
                 "addresses",
                 format!("{list} present on interfaces and in TLS certificate"),
@@ -1325,6 +1331,32 @@ mod tests {
         let healed = evaluate_addresses(dir, &[addr], &live, &cert_with_local, Some("nas.local"), false);
         assert_eq!(healed.status, Status::Ok);
         assert!(healed.message.contains("nas.local"));
+
+        // Bound to loopback only: WARN (other devices cannot reach the server).
+        let loopb: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let mut live_with_loop = live.clone();
+        live_with_loop.insert("127.0.0.1".parse().unwrap());
+        let loop_only = evaluate_addresses(
+            dir,
+            &[loopb],
+            &live_with_loop,
+            &cert_with_local,
+            Some("nas.local"),
+            false,
+        );
+        assert_eq!(loop_only.status, Status::Warn);
+        assert!(loop_only.message.contains("loopback only"));
+
+        // Loopback plus a LAN address: OK.
+        let both = evaluate_addresses(
+            dir,
+            &[loopb, addr],
+            &live_with_loop,
+            &cert_with_local,
+            Some("nas.local"),
+            false,
+        );
+        assert_eq!(both.status, Status::Ok);
     }
 
     #[test]
