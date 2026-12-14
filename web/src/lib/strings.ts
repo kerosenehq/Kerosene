@@ -319,6 +319,7 @@ export const t = {
   browserSetupPasswordsDiffer: 'The passwords do not match.',
   browserSetupCreate: 'Create vault',
   browserSetupCreating: 'Creating vault… deriving your key takes a few seconds on purpose.',
+  browserSetupCreatingShort: 'Creating…',
   browserSetupRecoveryTitle: 'Save your recovery phrase',
   browserSetupRecoveryWarning:
     'Your vault is created. Write these 24 words down in order and keep them offline. Kerosene shows them once — if you forget your password, this is the only way back in.',

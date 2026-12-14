@@ -325,7 +325,7 @@
               data-testid="setup-create-submit"
               disabled={busy || !password || !repeat || (weak !== null && !keepWeak)}
             >
-              {busy ? t.browserSetupCreating : t.browserSetupCreate}
+              {busy ? t.browserSetupCreatingShort : t.browserSetupCreate}
             </button>
           {/if}
         </div>
