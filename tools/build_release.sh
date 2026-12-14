@@ -4,17 +4,10 @@
 # signed Android APK packaging, and SHA256SUMS.
 #
 # Security model:
-#   This script NEVER touches a private release signing key. Sign web/dist
-#   offline first:
-#     npm --prefix web ci && npm --prefix web run build
-#     cargo run --release -p kerosene-release -- sign [--v2] web/dist <keyfile> <version>
+#   This script NEVER touches a private release signing key.
 #   This script refuses to run unless web/dist/kerosene-manifest.json exists
 #   and cryptographically verifies against extension/release-public.json, and
 #   refuses to finish until SHA256SUMS.sig exists and verifies against it.
-#   After building, sign SHA256SUMS offline and run --verify-only DIR:
-#     cargo run --release -p kerosene-release -- sign-sums <out>/SHA256SUMS <keyfile>
-#     (the keyfile must be the 96-byte one: Ed25519 + ML-DSA-65 + ML-DSA-87; a 64-byte keyfile is refused)
-#     tools/build_release.sh --verify-only <out>
 #
 # Usage:
 #   tools/build_release.sh [--out DIR] [--timeout SECS] [--verify-keys PUBLIC.json] [--android-apk FILE]
@@ -96,10 +89,6 @@ verify_release_dir() {
   [[ -f "$VERIFY_KEYS" ]] || { echo "error: verify keys not found: $VERIFY_KEYS" >&2; return 1; }
   if [[ ! -f "$dir/SHA256SUMS.sig" ]]; then
     echo "error: $dir/SHA256SUMS.sig not found; refusing to finish an unsigned release." >&2
-    echo "Sign SHA256SUMS offline, then verify:" >&2
-    echo "  cargo run --release -p kerosene-release -- sign-sums $dir/SHA256SUMS <keyfile>" >&2
-    echo "  (the keyfile must be the 96-byte one: Ed25519 + ML-DSA-65 + ML-DSA-87; a 64-byte keyfile is refused)" >&2
-    echo "  tools/build_release.sh --verify-only $dir" >&2
     return 1
   fi
   echo "== Verifying $dir/SHA256SUMS.sig against $VERIFY_KEYS"
@@ -119,9 +108,6 @@ fi
 MANIFEST="web/dist/kerosene-manifest.json"
 if [[ ! -f "$MANIFEST" ]]; then
   echo "error: $MANIFEST not found." >&2
-  echo "Build and sign web/dist offline first:" >&2
-  echo "  npm --prefix web ci && npm --prefix web run build" >&2
-  echo "  cargo run --release -p kerosene-release -- sign [--v2] web/dist <keyfile> <version>" >&2
   exit 1
 fi
 [[ -f "$VERIFY_KEYS" ]] || { echo "error: verify keys not found: $VERIFY_KEYS" >&2; exit 1; }

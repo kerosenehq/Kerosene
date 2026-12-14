@@ -8,6 +8,7 @@ mod memlock;
 mod mount;
 mod remote;
 mod secrets;
+mod setup;
 mod trust;
 mod verify_release;
 mod versions;
@@ -33,7 +34,7 @@ use secrets::{Source, is_tty, say};
 )]
 struct Cli {
     /// The vault directory (default: /var/lib/kerosene for `doctor`,
-    /// kerosene-data for other commands).
+    /// `setup`, and `setup-code`; kerosene-data for other commands).
     #[arg(long = "data", global = true, env = "KEROSENE_DATA")]
     data_arg: Option<PathBuf>,
 
@@ -302,6 +303,37 @@ enum Command {
         #[arg(long, default_value = "10G", value_name = "SIZE")]
         drop_quota: String,
     },
+    /// Configure and start the Kerosene systemd service (requires root).
+    /// Starts in browser setup mode by default when no vault exists yet.
+    Setup {
+        /// Pin explicit listen address(es), e.g. 192.168.1.20:8443 (repeatable;
+        /// disables automatic detect-listen and the 60 s address-change timer).
+        #[arg(long, value_name = "HOST:PORT")]
+        listen: Vec<std::net::SocketAddr>,
+        /// Also listen on this machine's Tailscale IPv6 address and order
+        /// kerosene.service after tailscaled.service.
+        #[arg(long)]
+        tailscale: bool,
+        /// Restrict avahi-daemon allow-interfaces to the detected LAN interface
+        /// without prompting (backs up /etc/avahi/avahi-daemon.conf).
+        #[arg(long, conflicts_with = "no_configure_avahi")]
+        configure_avahi: bool,
+        /// Do not modify /etc/avahi/avahi-daemon.conf and do not prompt.
+        #[arg(long, conflicts_with = "configure_avahi")]
+        no_configure_avahi: bool,
+        /// Start in browser setup mode to create the vault in the browser (default).
+        #[arg(long, conflicts_with_all = ["init", "no_init"])]
+        browser_setup: bool,
+        /// Run interactive terminal `kerosene init` instead of browser setup mode.
+        #[arg(long, conflicts_with_all = ["browser_setup", "no_init"])]
+        init: bool,
+        /// Skip vault initialization and do not start the service if no vault exists.
+        #[arg(long, conflicts_with_all = ["browser_setup", "init"])]
+        no_init: bool,
+        /// Port to bind when detecting LAN addresses automatically.
+        #[arg(long, default_value_t = 8443)]
+        port: u16,
+    },
     /// Print the one-time setup code and QR code for browser vault setup
     /// (only while the server is in setup mode, before a vault exists).
     SetupCode {
@@ -564,7 +596,10 @@ fn main() -> ExitCode {
     harden_process();
     let mut cli = Cli::parse();
     cli.data = cli.data_arg.clone().unwrap_or_else(|| {
-        if matches!(cli.command, Command::Doctor { .. } | Command::SetupCode { .. }) {
+        if matches!(
+            cli.command,
+            Command::Doctor { .. } | Command::Setup { .. } | Command::SetupCode { .. }
+        ) {
             PathBuf::from("/var/lib/kerosene")
         } else {
             PathBuf::from("kerosene-data")
@@ -574,12 +609,14 @@ fn main() -> ExitCode {
         set_lock_policy(LockPolicy::BestEffort);
     }
     // Commands that never touch a key or plaintext need no locked memory.
+    // `Setup` locks memory itself right after verifying it runs as root.
     let handles_secrets = !matches!(
         cli.command,
         Command::Panic { local: true, .. }
             | Command::Tls { .. }
             | Command::Trust { .. }
             | Command::Doctor { .. }
+            | Command::Setup { .. }
             | Command::DetectListen { .. }
             | Command::VerifyRelease { .. }
             | Command::Device {
@@ -880,7 +917,41 @@ fn run(cli: &Cli) -> Result<ExitCode> {
             }
         }
         Command::SandboxProbe { port } => sandbox_probe(cli, *port),
-        Command::SetupCode { url } => setup_code_cmd(cli, url.as_deref()),
+        Command::Setup {
+            listen,
+            tailscale,
+            configure_avahi,
+            no_configure_avahi,
+            browser_setup: _,
+            init,
+            no_init,
+            port,
+        } => {
+            let avahi = if *configure_avahi {
+                setup::AvahiMode::Yes
+            } else if *no_configure_avahi {
+                setup::AvahiMode::No
+            } else {
+                setup::AvahiMode::Ask
+            };
+            let mode = if *init {
+                setup::SetupMode::Init
+            } else if *no_init {
+                setup::SetupMode::NoInit
+            } else {
+                setup::SetupMode::BrowserSetup
+            };
+            setup::run(&setup::SetupOptions {
+                data_dir: cli.data.clone(),
+                listen: listen.clone(),
+                tailscale: *tailscale,
+                avahi,
+                mode,
+                port: *port,
+                allow_unlocked_memory: cli.allow_unlocked_memory,
+            })
+        }
+        Command::SetupCode { url } => print_setup_code(&cli.data, url.as_deref()),
         Command::DetectListen {
             port,
             out,
@@ -1772,24 +1843,24 @@ fn serve(
     Ok(ExitCode::SUCCESS)
 }
 
-fn setup_code_cmd(cli: &Cli, url_override: Option<&str>) -> Result<ExitCode> {
-    if cli.data.join("vault.header").exists() {
+pub(crate) fn print_setup_code(data: &Path, url_override: Option<&str>) -> Result<ExitCode> {
+    if data.join("vault.header").exists() {
         return Err(format!(
             "a vault already exists in {}; setup mode is finished",
-            cli.data.display()
+            data.display()
         )
         .into());
     }
-    if !cli.data.join(kerosene_server::setup::SETUP_CODE_FILE).exists() {
+    if !data.join(kerosene_server::setup::SETUP_CODE_FILE).exists() {
         return Err(format!(
             "no setup code found in {}; start `kerosene serve` first to enter setup mode",
-            cli.data.display()
+            data.display()
         )
         .into());
     }
-    let code = kerosene_server::setup::read_code_file(&cli.data)?;
+    let code = kerosene_server::setup::read_code_file(data)?;
     let formatted = kerosene_server::setup::format_code(&code);
-    let fingerprint = kerosene_server::tls::ca_fingerprint(&cli.data)?;
+    let fingerprint = kerosene_server::tls::ca_fingerprint(data)?;
     let fp_hex: String = fingerprint
         .chars()
         .filter(|c| c.is_ascii_hexdigit())
@@ -1812,7 +1883,7 @@ fn setup_code_cmd(cli: &Cli, url_override: Option<&str>) -> Result<ExitCode> {
     }
 
     let detected = doctor::detected_listen_addrs();
-    let local_name = kerosene_server::tls::cert_local_name(&cli.data);
+    let local_name = kerosene_server::tls::cert_local_name(data);
     let primary =
         kerosene_server::devices::primary_setup_links(&detected, local_name.as_deref(), &fingerprint);
     if !primary.is_empty() {
@@ -2275,5 +2346,99 @@ mod tests {
         assert!(resolve_serve_listen(&[], Some("0.0.0.0:8443")).is_err());
         assert!(resolve_serve_listen(&[], Some("[::]:8443")).is_err());
         assert!(resolve_serve_listen(&["0.0.0.0:8443".parse().unwrap()], None).is_err());
+    }
+
+    #[test]
+    fn setup_cli_flags_and_conflicts() {
+        // Defaults: browser-setup mode, port 8443, empty listens.
+        let cli = Cli::try_parse_from(["kerosene", "setup"]).unwrap();
+        match cli.command {
+            Command::Setup {
+                listen,
+                tailscale,
+                configure_avahi,
+                no_configure_avahi,
+                browser_setup,
+                init,
+                no_init,
+                port,
+            } => {
+                assert!(listen.is_empty());
+                assert!(!tailscale);
+                assert!(!configure_avahi);
+                assert!(!no_configure_avahi);
+                assert!(!browser_setup);
+                assert!(!init);
+                assert!(!no_init);
+                assert_eq!(port, 8443);
+            }
+            _ => panic!("expected Setup command"),
+        }
+
+        // Repeatable --listen, --tailscale, --configure-avahi, --data, --init.
+        let cli = Cli::try_parse_from([
+            "kerosene",
+            "--data",
+            "/srv/vault",
+            "setup",
+            "--listen",
+            "192.168.1.20:8443",
+            "--listen",
+            "[fd00::20]:8443",
+            "--tailscale",
+            "--configure-avahi",
+            "--init",
+        ])
+        .unwrap();
+        assert_eq!(cli.data_arg, Some(PathBuf::from("/srv/vault")));
+        match cli.command {
+            Command::Setup {
+                listen,
+                tailscale,
+                configure_avahi,
+                init,
+                ..
+            } => {
+                assert_eq!(listen.len(), 2);
+                assert!(tailscale);
+                assert!(configure_avahi);
+                assert!(init);
+            }
+            _ => panic!("expected Setup command"),
+        }
+
+        // Conflicting flag combinations are rejected by clap.
+        for bad in [
+            vec!["kerosene", "setup", "--configure-avahi", "--no-configure-avahi"],
+            vec!["kerosene", "setup", "--browser-setup", "--init"],
+            vec!["kerosene", "setup", "--browser-setup", "--no-init"],
+            vec!["kerosene", "setup", "--init", "--no-init"],
+            vec!["kerosene", "setup", "--listen", "not-an-addr"],
+        ] {
+            assert!(
+                Cli::try_parse_from(bad.clone()).is_err(),
+                "expected conflict/error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_command_refuses_non_root_execution() {
+        // SAFETY: geteuid has no preconditions and never fails.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let err = setup::run(&setup::SetupOptions {
+            data_dir: PathBuf::from("/var/lib/kerosene"),
+            listen: Vec::new(),
+            tailscale: false,
+            avahi: setup::AvahiMode::No,
+            mode: setup::SetupMode::BrowserSetup,
+            port: 8443,
+            allow_unlocked_memory: true,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("root") || err.contains("sudo"), "got: {err}");
     }
 }

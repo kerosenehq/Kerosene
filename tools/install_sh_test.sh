@@ -304,9 +304,11 @@ PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=none restore_avahi_config "$AVAHI_MIN" "$A
 grep -q '^use-ipv6=no$' "$AVAHI_MIN"
 grep -q '^publish-addresses=yes$' "$AVAHI_MIN"
 
-# 7. install.sh invokes `kerosene doctor` at the end of install and upgrade.
+# 7. install.sh invokes `kerosene doctor` at the end of upgrade and delegates
+#    fresh install (including doctor) to `kerosene setup`.
 grep -q '^run_doctor()' "$INSTALL_SH"
-[[ "$(grep -c '^[[:space:]]*run_doctor$' "$INSTALL_SH")" -ge 3 ]]
+[[ "$(grep -c '^[[:space:]]*run_doctor$' "$INSTALL_SH")" -ge 2 ]]
+grep -q 'exec /usr/local/bin/kerosene "\${SETUP_ARGS\[@\]}"' "$INSTALL_SH"
 
 # 8. Flag conflict checks and --uninstall / --purge safety + timer + avahi restore.
 for bad in "--purge" "--uninstall --upgrade" "--browser-setup --upgrade" "--browser-setup --uninstall" "--browser-setup --no-init" "--configure-avahi --no-configure-avahi" "--auto-listen --keep-listen" "--auto-listen --listen 192.168.1.20:8443" "--auto-listen --uninstall"; do

@@ -829,23 +829,25 @@ is_kerosene_or_empty_dir() {
 # A browser-setup install whose vault was never created has no vault.header
 # yet. Accept it only if it holds nothing but what setup mode writes, the
 # same set Store::has_only_interrupted_setup_artifacts accepts.
+# Written in POSIX sh so packaging/build_packages.sh can embed this exact
+# function into deb postrm and rpm %postun without maintaining a second copy.
 is_setup_mode_dir() {
-  local dir="$1" entry name
-  [[ -f "$dir/setup-code" && ! -e "$dir/vault.header" ]] || return 1
-  for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
-    [[ -e "$entry" || -L "$entry" ]] || continue
-    name="${entry##*/}"
-    if [[ -L "$entry" ]]; then
+  _dir="$1"
+  [ -f "$_dir/setup-code" ] && [ ! -e "$_dir/vault.header" ] || return 1
+  for _entry in "$_dir"/* "$_dir"/.[!.]* "$_dir"/..?*; do
+    [ -e "$_entry" ] || [ -L "$_entry" ] || continue
+    _name="${_entry##*/}"
+    if [ -L "$_entry" ]; then
       return 1
     fi
-    case "$name" in
+    case "$_name" in
       tls)
-        [[ -d "$entry" ]] || return 1 ;;
+        [ -d "$_entry" ] || return 1 ;;
       blobs|staging)
-        [[ -d "$entry" ]] || return 1
-        [[ -z "$(find "$entry" ! -type d -print -quit 2>/dev/null)" ]] || return 1 ;;
+        [ -d "$_entry" ] || return 1
+        [ -z "$(find "$_entry" ! -type d -print -quit 2>/dev/null)" ] || return 1 ;;
       setup-code|kerosene.pid|index.db|index.db-wal|index.db-shm|vault.lock|vault.header.tmp)
-        [[ -f "$entry" ]] || return 1 ;;
+        [ -f "$_entry" ] || return 1 ;;
       *)
         return 1 ;;
     esac
@@ -1002,19 +1004,6 @@ if [[ "$UPGRADE" -eq 0 ]]; then
         echo "  sudo $0 --listen $FIRST_EXAMPLE" >&2
         exit 1
       fi
-    else
-      echo "== Detected LAN address(es) on $DETECTED_IFACE: ${DETECTED_LISTENS[*]} (bound dynamically at start)"
-    fi
-  elif [[ "$EXPLICIT_LISTENS" -eq 1 && "$USE_TAILSCALE" -eq 1 ]]; then
-    ALREADY_LISTED=0
-    for addr in "${LISTENS[@]}"; do
-      if [[ "${addr,,}" == "${TS_LISTEN,,}" ]]; then
-        ALREADY_LISTED=1
-        break
-      fi
-    done
-    if [[ "$ALREADY_LISTED" -eq 0 ]]; then
-      LISTENS+=("$TS_LISTEN")
     fi
   fi
 fi
@@ -1065,174 +1054,26 @@ if [[ "$UPGRADE" -eq 1 ]]; then
   exit 0
 fi
 
-# Check whether any listen address is a Tailscale IPv6 address (fd7a:...).
-NEEDS_TAILSCALED="$USE_TAILSCALE"
+# Delegate post-install configuration, mDNS/avahi check, vault init / browser
+# setup, enabling the service + timer, startup wait, and doctor to `kerosene setup`
+# so install.sh and package installs share one implementation.
+SETUP_ARGS=(--data "$DATA_DIR" setup)
 for addr in "${LISTENS[@]}"; do
-  if [[ "${addr,,}" == \[fd7a:* ]]; then
-    NEEDS_TAILSCALED=1
-  fi
+  SETUP_ARGS+=(--listen "$addr")
 done
-
-if [[ "$EXPLICIT_LISTENS" -eq 1 ]]; then
-  mkdir -p "$DROPIN_DIR"
-  EXEC_ARGS="/usr/local/bin/kerosene --data $DATA_DIR serve"
-  for addr in "${LISTENS[@]}"; do
-    EXEC_ARGS="$EXEC_ARGS --listen $addr"
-  done
-  {
-    if [[ "$NEEDS_TAILSCALED" -eq 1 ]]; then
-      echo "[Unit]"
-      echo "After=tailscaled.service"
-      echo "Wants=tailscaled.service"
-      echo
-    fi
-    echo "[Service]"
-    echo "ExecStartPre="
-    echo "ExecStart="
-    echo "ExecStart=$EXEC_ARGS"
-    if [[ "$DATA_DIR" != "/var/lib/kerosene" ]]; then
-      echo "ReadWritePaths=$DATA_DIR"
-    fi
-  } > "$DROPIN"
-  chmod 0644 "$DROPIN"
-  echo "== Wrote systemd override: $DROPIN"
-elif [[ "$NEEDS_TAILSCALED" -eq 1 || ( "$HAS_DROPIN" -eq 0 && "$DATA_DIR" != "/var/lib/kerosene" ) ]]; then
-  mkdir -p "$DROPIN_DIR"
-  {
-    if [[ "$NEEDS_TAILSCALED" -eq 1 ]]; then
-      echo "[Unit]"
-      echo "After=tailscaled.service"
-      echo "Wants=tailscaled.service"
-      echo
-    fi
-    echo "[Service]"
-    if [[ -n "$TS_LISTEN" ]]; then
-      echo "ExecStartPre="
-      echo "ExecStartPre=+/usr/local/bin/kerosene detect-listen --port 8443 --extra $TS_LISTEN"
-    fi
-    if [[ "$DATA_DIR" != "/var/lib/kerosene" ]]; then
-      echo "ExecStart="
-      echo "ExecStart=/usr/local/bin/kerosene --data $DATA_DIR serve"
-      echo "ReadWritePaths=$DATA_DIR"
-    fi
-  } > "$DROPIN"
-  chmod 0644 "$DROPIN"
-  echo "== Wrote systemd override: $DROPIN"
+if [[ "$USE_TAILSCALE" -eq 1 ]]; then
+  SETUP_ARGS+=(--tailscale)
 fi
-
-systemctl daemon-reload
-
-# Check for a host mDNS responder and optionally restrict avahi-daemon's allow-interfaces.
-LOCAL_HOST=""
-check_and_configure_mdns "$DETECTED_IFACE" "$AVAHI_CONFIGURE"
-
-if [[ ! -f "$DATA_DIR/vault.header" && "$NO_INIT" -eq 0 && "$BROWSER_SETUP" -eq 0 ]]; then
-  echo
-  echo "== Initializing a new vault in $DATA_DIR"
-  echo "   Write down the 24-word recovery phrase printed below."
-  echo
-  systemd-run --pty --wait --uid=kerosene --gid=kerosene -p LimitMEMLOCK=infinity \
-    /usr/local/bin/kerosene --data "$DATA_DIR" init
-elif [[ -f "$DATA_DIR/vault.header" ]]; then
-  echo "== Existing vault found in $DATA_DIR; skipping init"
-fi
-
-systemctl enable kerosene.service
-EXEC_FINAL="$(systemctl show -p ExecStart --value kerosene.service 2>/dev/null || true)"
-if [[ "$EXEC_FINAL" != *"--listen"* ]]; then
-  systemctl enable --now kerosene-listen-check.timer
-fi
-
-if [[ ! -f "$DATA_DIR/vault.header" && "$BROWSER_SETUP" -eq 0 ]]; then
-  echo
-  echo "Kerosene is installed, but no vault exists in $DATA_DIR yet (--no-init)."
-  echo "Initialize or restore a vault, then start the service with:"
-  echo "  sudo systemctl start kerosene"
-  exit 0
-fi
-
-if [[ "$WAS_ACTIVE" -eq 1 ]]; then
-  echo "== Restarting kerosene.service"
-  systemctl restart kerosene.service
+case "$AVAHI_CONFIGURE" in
+  yes) SETUP_ARGS+=(--configure-avahi) ;;
+  no)  SETUP_ARGS+=(--no-configure-avahi) ;;
+esac
+if [[ "$BROWSER_SETUP" -eq 1 ]]; then
+  SETUP_ARGS+=(--browser-setup)
+elif [[ "$NO_INIT" -eq 1 ]]; then
+  SETUP_ARGS+=(--no-init)
 else
-  echo "== Starting kerosene.service"
-  systemctl start kerosene.service
+  SETUP_ARGS+=(--init)
 fi
 
-INVOCATION_ID="$(systemctl show -p InvocationID --value kerosene.service)"
-wait_for_startup "$INVOCATION_ID" "$(expected_listen_count)"
-
-if [[ ! -f "$DATA_DIR/vault.header" && "$BROWSER_SETUP" -eq 1 ]]; then
-  echo
-  echo "Kerosene is running in setup mode."
-  echo "Open the link below (or scan the QR code) to create your vault in the browser:"
-  echo
-  /usr/local/bin/kerosene --data "$DATA_DIR" setup-code
-  echo "  Reminder: open your listening port (default 8443/tcp) on your LAN firewall"
-  echo "  if enabled. kerosene-listen-check.timer checks every 60 s and restarts"
-  echo "  Kerosene if this host's LAN IP changes."
-  run_doctor
-  exit 0
-fi
-
-TLS_INFO="$(/usr/local/bin/kerosene --data "$DATA_DIR" tls show 2>/dev/null || true)"
-CA_FINGERPRINT="$(printf '%s\n' "$TLS_INFO" | awk '$1 == "fingerprint:" {print $2; exit}')"
-
-URLS=()
-LAN_URLS=()
-while IFS= read -r url; do
-  if [[ -n "$url" ]]; then
-    URLS+=("$url")
-    if [[ "$url" != https://127.0.0.1:* && "$url" != https://\[::1\]:* ]]; then
-      LAN_URLS+=("$url")
-    fi
-  fi
-done < <(printf '%s\n' "$STARTUP_LOGS" | sed -n 's/^listening on \(https:\/\/.*\)$/\1/p')
-if [[ "${#URLS[@]}" -eq 0 && "${#LISTENS[@]}" -gt 0 ]]; then
-  for addr in "${LISTENS[@]}"; do
-    URLS+=("https://$addr")
-    if [[ "$addr" != 127.0.0.1:* && "$addr" != \[::1\]:* ]]; then
-      LAN_URLS+=("https://$addr")
-    fi
-  done
-fi
-
-PRIMARY_PORT="8443"
-if [[ "${#LAN_URLS[@]}" -gt 0 ]]; then
-  PRIMARY_PORT="${LAN_URLS[0]##*:}"
-elif [[ "${#URLS[@]}" -gt 0 ]]; then
-  PRIMARY_PORT="${URLS[0]##*:}"
-fi
-
-QR_BLOCK="$(printf '%s\n' "$STARTUP_LOGS" | awk '
-  /^Add a device:/ { show = 1 }
-  /^sandbox:|^backups:|^listening on https:\/\// { show = 0 }
-  show { print }
-')"
-
-echo
-echo "Kerosene is running."
-if [[ -n "$LOCAL_HOST" && "${#LAN_URLS[@]}" -gt 0 ]]; then
-  echo "  URL: https://${LOCAL_HOST}:${PRIMARY_PORT}"
-  for url in "${LAN_URLS[@]}"; do
-    echo "  Fallback (IP): $url"
-  done
-else
-  for url in "${URLS[@]}"; do
-    echo "  URL: $url"
-  done
-fi
-if [[ -n "$CA_FINGERPRINT" ]]; then
-  echo "  CA fingerprint: $CA_FINGERPRINT"
-  echo "  Compare this fingerprint when your browser or phone asks to trust the certificate."
-fi
-echo "  CA certificate: $DATA_DIR/tls/ca.crt"
-if [[ -n "$QR_BLOCK" ]]; then
-  echo
-  printf '%s\n' "$QR_BLOCK"
-fi
-echo
-echo "  Reminder: open your listening port (default 8443/tcp) on your LAN firewall"
-echo "  if enabled. kerosene-listen-check.timer checks every 60 s and restarts"
-echo "  Kerosene if this host's LAN IP changes."
-run_doctor
+exec /usr/local/bin/kerosene "${SETUP_ARGS[@]}"
