@@ -407,6 +407,8 @@ for pair in "x86_64:$X86_BIN" "arm64:$ARM_BIN"; do
   mkdir -p "$stage/$pkg"
   install -m 0755 "$bin" "$stage/$pkg/kerosene"
   install -m 0644 dist/kerosene.service "$stage/$pkg/kerosene.service"
+  install -m 0644 dist/kerosene-listen-check.service "$stage/$pkg/kerosene-listen-check.service"
+  install -m 0644 dist/kerosene-listen-check.timer "$stage/$pkg/kerosene-listen-check.timer"
   install -m 0755 dist/install.sh "$stage/$pkg/install.sh"
   install -m 0644 LICENSE "$stage/$pkg/LICENSE"
   chmod 0755 "$stage/$pkg"

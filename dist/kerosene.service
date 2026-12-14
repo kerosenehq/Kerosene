@@ -12,8 +12,10 @@
 #   sudo systemctl enable --now kerosene
 #
 # The vault starts locked and holds no keys until someone unlocks it in the
-# browser. To reach it from other devices, add a --listen with this
-# machine's LAN address (sudo systemctl edit kerosene) and open that port.
+# browser. On each start, ExecStartPre=+ runs `kerosene detect-listen` outside
+# the sandbox to bind 127.0.0.1:8443 plus this machine's current private LAN
+# address(es) via /run/kerosene/listen.env. To pin explicit addresses instead,
+# set ExecStartPre= and --listen in `sudo systemctl edit kerosene`.
 #
 # Kerosene sandboxes itself (Landlock, seccomp, mlockall); everything below
 # is a second, independent layer.
@@ -30,8 +32,14 @@ User=kerosene
 Group=kerosene
 StateDirectory=kerosene
 StateDirectoryMode=0700
+RuntimeDirectory=kerosene
+RuntimeDirectoryMode=0755
 UMask=0077
-ExecStart=/usr/local/bin/kerosene --data /var/lib/kerosene serve --listen 127.0.0.1:8443
+# Runs outside RestrictAddressFamilies (AF_NETLINK is needed to query interfaces)
+# and writes KEROSENE_LISTEN=127.0.0.1:8443,<lan-ip>:8443.
+ExecStartPre=+/usr/local/bin/kerosene detect-listen --port 8443
+EnvironmentFile=-/run/kerosene/listen.env
+ExecStart=/usr/local/bin/kerosene --data /var/lib/kerosene serve
 Restart=on-failure
 RestartSec=2
 # SIGTERM locks the vault (wipes keys, closes the index) before exiting.

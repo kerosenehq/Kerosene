@@ -2,29 +2,47 @@
 # Installs or upgrades Kerosene as a hardened systemd service.
 # Works from an extracted release tarball or from a built git checkout.
 #
+# Devices reach Kerosene at https://<hostname>.local:8443 (with the current LAN
+# IP shown as a fallback). On each start, kerosene.service runs
+# `kerosene detect-listen --port 8443` outside its sandbox to bind 127.0.0.1
+# plus the host's private LAN address(es). `kerosene-listen-check.timer` checks
+# every 60 s and restarts kerosene.service if the host's private IP changes, so
+# devices on https://<hostname>.local:8443 stay connected without re-trusting
+# the CA. An mDNS responder (avahi-daemon, or systemd-resolved with
+# MulticastDNS enabled) is needed on the host for .local resolution.
+#
 # Usage:
 #   sudo ./install.sh [OPTIONS]
 #
 # Options:
-#   --binary PATH      Path to kerosene binary (default: ./kerosene or target/release/kerosene)
-#   --data DIR         Vault data directory (default: /var/lib/kerosene)
-#   --listen ADDR      Listen address, e.g. 192.168.1.20:8443 (repeatable; default: detected LAN IP on 8443)
-#   --tailscale        Also listen on this machine's Tailscale IPv6 address and order after tailscaled
-#   --upgrade          Upgrade binary and unit only; keep existing config and vault untouched
-#   --browser-setup    Start in setup mode and create the vault in the browser instead of `kerosene init`
-#   --no-init          Skip interactive `kerosene init` (for scripted installs or restored vaults)
-#   --uninstall        Stop/disable service and remove binary, unit and override (keeps data and user)
-#   --purge            With --uninstall: also delete vault data directory and kerosene user (asks to confirm)
-#   -h, --help         Show this help
+#   --binary PATH          Path to kerosene binary (default: ./kerosene or target/release/kerosene)
+#   --data DIR             Vault data directory (default: /var/lib/kerosene)
+#   --listen ADDR          Pin explicit listen address(es), e.g. 192.168.1.20:8443 (repeatable;
+#                          disables automatic detect-listen and the 60 s address-change timer)
+#   --tailscale            Also listen on this machine's Tailscale IPv6 address and order after tailscaled
+#   --configure-avahi      Restrict avahi-daemon allow-interfaces to the listen interface without prompting
+#                          (backs up /etc/avahi/avahi-daemon.conf; --uninstall restores it)
+#   --no-configure-avahi   Do not modify /etc/avahi/avahi-daemon.conf and do not prompt
+#   --upgrade              Upgrade binary and units only; keep existing config and vault untouched
+#   --browser-setup        Start in setup mode and create the vault in the browser instead of `kerosene init`
+#   --no-init              Skip interactive `kerosene init` (for scripted installs or restored vaults)
+#   --uninstall            Stop/disable service and timer, remove binary/units/override, and restore any
+#                          backed-up avahi-daemon.conf (keeps vault data and kerosene user)
+#   --purge                With --uninstall: also delete vault data directory and kerosene user (asks to confirm)
+#   -h, --help             Show this help
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BINARY=""
 UNIT=""
+CHECK_UNIT=""
+CHECK_TIMER=""
 DATA_DIR="/var/lib/kerosene"
 DATA_DIR_EXPLICIT=0
 LISTENS=()
+EXPLICIT_LISTENS=0
 USE_TAILSCALE=0
+AVAHI_CONFIGURE="ask"
 UPGRADE=0
 BROWSER_SETUP=0
 NO_INIT=0
@@ -32,7 +50,7 @@ UNINSTALL=0
 PURGE=0
 
 usage() {
-  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -45,9 +63,23 @@ while [[ $# -gt 0 ]]; do
       DATA_DIR="$2"; DATA_DIR_EXPLICIT=1; shift 2 ;;
     --listen)
       [[ $# -ge 2 ]] || { echo "error: --listen requires HOST:PORT" >&2; exit 2; }
-      LISTENS+=("$2"); shift 2 ;;
+      LISTENS+=("$2"); EXPLICIT_LISTENS=1; shift 2 ;;
     --tailscale)
       USE_TAILSCALE=1; shift ;;
+    --configure-avahi)
+      if [[ "$AVAHI_CONFIGURE" == "no" ]]; then
+        echo "error: --configure-avahi cannot be combined with --no-configure-avahi" >&2
+        usage >&2
+        exit 2
+      fi
+      AVAHI_CONFIGURE="yes"; shift ;;
+    --no-configure-avahi)
+      if [[ "$AVAHI_CONFIGURE" == "yes" ]]; then
+        echo "error: --no-configure-avahi cannot be combined with --configure-avahi" >&2
+        usage >&2
+        exit 2
+      fi
+      AVAHI_CONFIGURE="no"; shift ;;
     --upgrade)
       UPGRADE=1; shift ;;
     --browser-setup)
@@ -107,230 +139,80 @@ if [[ "$UNINSTALL" -eq 0 ]]; then
   fi
   [[ -x "$BINARY" ]] || { echo "error: binary is not executable: $BINARY" >&2; exit 1; }
 
-  # Locate unit file: next to script (both tarball and dist/kerosene.service).
+  # Locate unit files: next to script (both tarball and dist/).
   if [[ -f "$SCRIPT_DIR/kerosene.service" ]]; then
     UNIT="$SCRIPT_DIR/kerosene.service"
   else
     echo "error: kerosene.service not found next to $0" >&2
     exit 1
   fi
+  if [[ -f "$SCRIPT_DIR/kerosene-listen-check.service" ]]; then
+    CHECK_UNIT="$SCRIPT_DIR/kerosene-listen-check.service"
+  else
+    echo "error: kerosene-listen-check.service not found next to $0" >&2
+    exit 1
+  fi
+  if [[ -f "$SCRIPT_DIR/kerosene-listen-check.timer" ]]; then
+    CHECK_TIMER="$SCRIPT_DIR/kerosene-listen-check.timer"
+  else
+    echo "error: kerosene-listen-check.timer not found next to $0" >&2
+    exit 1
+  fi
 fi
 
-# Match crates/kerosene-server/src/net.rs private ranges, excluding loopback and link-local:
-# RFC 1918 IPv4 (10/8, 172.16/12, 192.168/16) and IPv6 ULA (fc00::/7).
-is_private_lan_v4() {
-  local ip="$1"
-  local a b c d
-  IFS=. read -r a b c d <<< "$ip"
-  [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ && "$c" =~ ^[0-9]+$ && "$d" =~ ^[0-9]+$ ]] || return 1
-  (( 10#$a <= 255 && 10#$b <= 255 && 10#$c <= 255 && 10#$d <= 255 )) || return 1
-  if (( 10#$a == 10 )); then
-    return 0
-  elif (( 10#$a == 172 && 10#$b >= 16 && 10#$b <= 31 )); then
-    return 0
-  elif (( 10#$a == 192 && 10#$b == 168 )); then
-    return 0
-  fi
-  return 1
-}
+# --- Helper functions (sourced directly by tools/install_sh_test.sh) ---
 
-is_private_lan_v6() {
-  local ip="${1,,}"
-  [[ "$ip" =~ ^f[cd][0-9a-f]{2}: ]]
-}
-
-is_skipped_iface() {
-  local dev="$1"
-  case "$dev" in
-    lo|docker*|br-*|virbr*|veth*|podman*|cni*|flannel*|cali*|kube*|lxcbr*|lxdbr*|incusbr*|mpqemubr*|vboxnet*|vmnet*|tailscale*|wg*|tun*|tap*|zt*|dummy*)
-      return 0 ;;
-  esac
-  if [[ -e "/sys/class/net/$dev" ]]; then
-    if [[ -d "/sys/class/net/$dev/bridge" ]]; then
-      return 0
-    fi
-    local target
-    target="$(readlink -f "/sys/class/net/$dev" 2>/dev/null || true)"
-    if [[ "$target" == /sys/devices/virtual/* ]]; then
-      return 0
-    fi
-  fi
-  return 1
-}
-
-# Look up the interface carrying the default route via the kernel routing table
-# (local lookup only; sends no packets).
-default_route_info() {
-  local line dev src
-  line="$(ip -4 route get 1.1.1.1 2>/dev/null | head -n 1 || true)"
-  dev="$(printf '%s\n' "$line" | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}')"
-  src="$(printf '%s\n' "$line" | awk '{for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')"
-  if [[ -n "$dev" ]] && ! is_skipped_iface "$dev"; then
-    printf '%s %s\n' "$dev" "$src"
-    return 0
-  fi
-
-  line="$(ip -6 route get 2606:4700:4700::1111 2>/dev/null | head -n 1 || true)"
-  dev="$(printf '%s\n' "$line" | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}')"
-  if [[ -n "$dev" ]] && ! is_skipped_iface "$dev"; then
-    printf '%s \n' "$dev"
-    return 0
-  fi
-
-  while IFS= read -r dev; do
-    if [[ -n "$dev" ]] && ! is_skipped_iface "$dev"; then
-      printf '%s \n' "$dev"
-      return 0
-    fi
-  done < <(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); break}}')
-
-  while IFS= read -r dev; do
-    if [[ -n "$dev" ]] && ! is_skipped_iface "$dev"; then
-      printf '%s \n' "$dev"
-      return 0
-    fi
-  done < <(ip -6 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); break}}')
-
-  return 1
-}
-
-# Collect private LAN addresses on one interface:
-# sets IFACE_V4 (array of RFC 1918 IPv4s) and IFACE_V6 (array of non-temporary ULAs).
-collect_iface_private_addrs() {
-  local dev="$1"
-  local exclude_ip="${2:-}"
-  local addr ip key
-  local -A seen=()
-  IFACE_V4=()
-  IFACE_V6=()
-
-  while IFS= read -r addr; do
-    ip="${addr%%/*}"
-    [[ -n "$ip" && "$ip" != "$exclude_ip" ]] || continue
-    if is_private_lan_v4 "$ip" && [[ -z "${seen[$ip]+x}" ]]; then
-      seen["$ip"]=1
-      IFACE_V4+=("$ip")
-    fi
-  done < <(ip -o -4 addr show dev "$dev" scope global up 2>/dev/null | awk '{print $4}')
-
-  while IFS= read -r addr; do
-    ip="${addr%%/*}"
-    key="${ip,,}"
-    [[ -n "$ip" && "$key" != "${exclude_ip,,}" ]] || continue
-    if is_private_lan_v6 "$ip" && [[ -z "${seen[$key]+x}" ]]; then
-      seen["$key"]=1
-      IFACE_V6+=("$ip")
-    fi
-  done < <(ip -o -6 addr show dev "$dev" scope global up -tentative -deprecated -dadfailed 2>/dev/null \
-    | awk '{for (i=5; i<=NF; i++) if ($i=="temporary") next; print $4}')
-}
-
-# Choose private LAN listen address(es) on port 8443.
-# Sets DETECTED_IFACE, DETECTED_LISTENS (on unambiguous match), and
-# AMBIGUOUS_CANDIDATES (non-empty when multiple choices remain unclear).
-# Returns 0 when unambiguous, 1 when none or ambiguous.
+# Detect private LAN address(es) via `kerosene detect-listen --print` so the
+# installer and the systemd service share one implementation.
+# Sets DETECTED_IFACE, DETECTED_LISTENS, and AMBIGUOUS_CANDIDATES.
+# Returns 0 when unambiguous, 1 when none or ambiguous, 2 when `ip` is missing.
 detect_lan_listen_addrs() {
-  local exclude_ip="${1:-}"
-  local def_line def_dev def_src ip dev
-  local -A seen_dev=()
-  local non_virt_devs=()
-  local candidate_devs=()
-  local all_candidates=()
+  local extra_addr="${1:-}"
+  local bin="${2:-$BINARY}"
+  local args=(detect-listen --print --port 8443)
+  if [[ -n "$extra_addr" ]]; then
+    args+=(--extra "$extra_addr")
+  fi
 
   DETECTED_IFACE=""
   DETECTED_LISTENS=()
   AMBIGUOUS_CANDIDATES=()
 
-  command -v ip >/dev/null 2>&1 || {
-    echo "error: \`ip\` (iproute2) not found; rerun with --listen ADDR:8443" >&2
-    return 2
-  }
+  local out="" rc=0
+  out="$("$bin" "${args[@]}")" || rc=$?
 
-  # 1. Prefer the interface carrying the default route.
-  def_line="$(default_route_info || true)"
-  if [[ -n "$def_line" ]]; then
-    read -r def_dev def_src <<< "$def_line"
-    collect_iface_private_addrs "$def_dev" "$exclude_ip"
-    # If the default-route interface has multiple private IPv4s, prefer its route src.
-    if [[ "${#IFACE_V4[@]}" -gt 1 && -n "$def_src" ]]; then
-      for ip in "${IFACE_V4[@]}"; do
-        if [[ "$ip" == "$def_src" ]]; then
-          IFACE_V4=("$def_src")
-          break
-        fi
-      done
-    fi
-    if [[ "${#IFACE_V4[@]}" -le 1 && "${#IFACE_V6[@]}" -le 1 && $(( ${#IFACE_V4[@]} + ${#IFACE_V6[@]} )) -ge 1 ]]; then
-      DETECTED_IFACE="$def_dev"
-      for ip in "${IFACE_V4[@]}"; do
-        DETECTED_LISTENS+=("${ip}:8443")
-      done
-      for ip in "${IFACE_V6[@]}"; do
-        DETECTED_LISTENS+=("[${ip}]:8443")
-      done
-      return 0
-    elif [[ $(( ${#IFACE_V4[@]} + ${#IFACE_V6[@]} )) -gt 1 ]]; then
-      for ip in "${IFACE_V4[@]}"; do
-        AMBIGUOUS_CANDIDATES+=("${ip}:8443 ($def_dev)")
-      done
-      for ip in "${IFACE_V6[@]}"; do
-        AMBIGUOUS_CANDIDATES+=("[${ip}]:8443 ($def_dev)")
-      done
-      return 1
-    fi
-  fi
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      iface=*)     DETECTED_IFACE="${line#iface=}" ;;
+      listen=*)    DETECTED_LISTENS+=("${line#listen=}") ;;
+      candidate=*) AMBIGUOUS_CANDIDATES+=("${line#candidate=}") ;;
+    esac
+  done <<< "$out"
 
-  # 2. Fallback (e.g. no default route, or default route is on a VPN/public NIC):
-  # inspect UP non-virtual interfaces and succeed only if exactly one has private addresses.
-  while IFS= read -r dev; do
-    dev="${dev%%@*}"
-    [[ -n "$dev" ]] || continue
-    if ! is_skipped_iface "$dev" && [[ -z "${seen_dev[$dev]+x}" ]]; then
-      seen_dev["$dev"]=1
-      non_virt_devs+=("$dev")
-    fi
-  done < <(ip -o addr show scope global up 2>/dev/null | awk '{print $2}')
-
-  for dev in "${non_virt_devs[@]}"; do
-    collect_iface_private_addrs "$dev" "$exclude_ip"
-    if [[ $(( ${#IFACE_V4[@]} + ${#IFACE_V6[@]} )) -ge 1 ]]; then
-      candidate_devs+=("$dev")
-      for ip in "${IFACE_V4[@]}"; do
-        all_candidates+=("${ip}:8443 ($dev)")
-      done
-      for ip in "${IFACE_V6[@]}"; do
-        all_candidates+=("[${ip}]:8443 ($dev)")
-      done
-    fi
-  done
-
-  if [[ "${#candidate_devs[@]}" -eq 1 ]]; then
-    dev="${candidate_devs[0]}"
-    collect_iface_private_addrs "$dev" "$exclude_ip"
-    if [[ "${#IFACE_V4[@]}" -le 1 && "${#IFACE_V6[@]}" -le 1 ]]; then
-      DETECTED_IFACE="$dev"
-      for ip in "${IFACE_V4[@]}"; do
-        DETECTED_LISTENS+=("${ip}:8443")
-      done
-      for ip in "${IFACE_V6[@]}"; do
-        DETECTED_LISTENS+=("[${ip}]:8443")
-      done
-      return 0
-    fi
-  fi
-
-  AMBIGUOUS_CANDIDATES=("${all_candidates[@]}")
-  return 1
+  return "$rc"
 }
 
 expected_listen_count() {
-  local exec_line count
+  local listen_env="${1:-/run/kerosene/listen.env}"
+  local exec_line count env_val
   exec_line="$(systemctl show -p ExecStart --value kerosene.service 2>/dev/null || true)"
   count="$(printf '%s\n' "$exec_line" | { grep -o -- '--listen' || true; } | wc -l | tr -d '[:space:]')"
-  if [[ -z "$count" || "$count" -lt 1 ]]; then
-    count=1
+  if [[ -n "$count" && "$count" -ge 1 ]]; then
+    printf '%s\n' "$count"
+    return 0
   fi
-  printf '%s\n' "$count"
+  if [[ -r "$listen_env" ]]; then
+    env_val="$(sed -n 's/^KEROSENE_LISTEN=//p' "$listen_env" | tail -n 1 | tr -d "\"'[:space:]")"
+    if [[ -n "$env_val" ]]; then
+      count="$(printf '%s\n' "$env_val" | tr ',' '\n' | grep -c . || true)"
+      if [[ -n "$count" && "$count" -ge 1 ]]; then
+        printf '%s\n' "$count"
+        return 0
+      fi
+    fi
+  fi
+  printf '1\n'
 }
 
 STARTUP_LOGS=""
@@ -388,6 +270,157 @@ wait_for_startup() {
   journalctl --no-pager \
     _SYSTEMD_INVOCATION_ID="$invocation_id" + INVOCATION_ID="$invocation_id" >&2 || true
   return 1
+}
+
+local_mdns_hostname() {
+  local host_file="${1:-/proc/sys/kernel/hostname}"
+  local host=""
+  if [[ -r "$host_file" ]]; then
+    host="$(tr -d '[:space:]' < "$host_file")"
+  fi
+  host="${host%.}"
+  if [[ -z "$host" || "${host,,}" == "localhost" ]]; then
+    return 1
+  fi
+  if [[ "${host,,}" == *.local ]]; then
+    local base="${host%.*}"
+    [[ -n "$base" && "${base,,}" != "localhost" ]] || return 1
+    printf '%s\n' "$host"
+  else
+    printf '%s.local\n' "$host"
+  fi
+}
+
+# Detect an active mDNS responder on the host (never installs packages).
+# Prints `avahi`, `resolved`, or `none`. Returns 0 when one is active, 1 otherwise.
+detect_mdns_responder() {
+  local resolved_conf="${1:-/etc/systemd/resolved.conf}"
+  if systemctl is-active --quiet avahi-daemon.service 2>/dev/null; then
+    printf 'avahi\n'
+    return 0
+  fi
+  if systemctl is-active --quiet systemd-resolved.service 2>/dev/null; then
+    if command -v resolvectl >/dev/null 2>&1; then
+      if resolvectl mdns 2>/dev/null | grep -qiE ':[[:space:]]*yes\b'; then
+        printf 'resolved\n'
+        return 0
+      fi
+    fi
+    if [[ -r "$resolved_conf" ]] && grep -qiE '^[[:space:]]*MulticastDNS[[:space:]]*=[[:space:]]*yes\b' "$resolved_conf"; then
+      printf 'resolved\n'
+      return 0
+    fi
+    if compgen -G "${resolved_conf}.d/*.conf" >/dev/null 2>&1; then
+      if grep -hqiE '^[[:space:]]*MulticastDNS[[:space:]]*=[[:space:]]*yes\b' "${resolved_conf}.d/"*.conf 2>/dev/null; then
+        printf 'resolved\n'
+        return 0
+      fi
+    fi
+  fi
+  printf 'none\n'
+  return 1
+}
+
+# Print the single command to install or enable an mDNS responder (never runs it).
+print_mdns_hint() {
+  if systemctl list-unit-files avahi-daemon.service 2>/dev/null | grep -q '^avahi-daemon\.service'; then
+    echo "  sudo systemctl enable --now avahi-daemon"
+  elif command -v apt-get >/dev/null 2>&1; then
+    echo "  sudo apt install avahi-daemon libnss-mdns"
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "  sudo dnf install avahi nss-mdns && sudo systemctl enable --now avahi-daemon"
+  elif command -v pacman >/dev/null 2>&1; then
+    echo "  sudo pacman -S avahi nss-mdns && sudo systemctl enable --now avahi-daemon"
+  elif command -v zypper >/dev/null 2>&1; then
+    echo "  sudo zypper install avahi nss-mdns && sudo systemctl enable --now avahi-daemon"
+  else
+    echo "  Install and enable avahi-daemon (or enable MulticastDNS=yes in systemd-resolved)."
+  fi
+}
+
+avahi_has_allow_interface() {
+  local iface="$1"
+  local conf="${2:-/etc/avahi/avahi-daemon.conf}"
+  [[ -r "$conf" ]] || return 1
+  awk -v want="$iface" '
+    /^\[/ { in_server = ($0 ~ /^\[server\][[:space:]]*$/) }
+    in_server && /^[[:space:]]*allow-interfaces[[:space:]]*=/ {
+      sub(/^[[:space:]]*allow-interfaces[[:space:]]*=[[:space:]]*/, "")
+      sub(/[[:space:]]*$/, "")
+      if ($0 == want) found = 1
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$conf"
+}
+
+# Back up avahi-daemon.conf once (preserving original) and set allow-interfaces=<iface>
+# under [server] so Docker/VPN addresses are not advertised for <hostname>.local.
+configure_avahi_allow_interfaces() {
+  local iface="$1"
+  local conf="${2:-/etc/avahi/avahi-daemon.conf}"
+  local backup="${3:-${conf}.kerosene-bak}"
+
+  if [[ -z "$iface" || ! -f "$conf" ]]; then
+    return 1
+  fi
+  if [[ ! -f "$backup" ]]; then
+    cp -p -- "$conf" "$backup"
+  fi
+
+  local tmp="${conf}.kerosene-tmp.$$"
+  awk -v iface="$iface" '
+    BEGIN { in_server = 0; saw_server = 0; written = 0 }
+    /^\[/ {
+      if (in_server && !written) {
+        print "allow-interfaces=" iface
+        written = 1
+      }
+      if ($0 ~ /^\[server\][[:space:]]*$/) {
+        in_server = 1
+        saw_server = 1
+      } else {
+        in_server = 0
+      }
+      print
+      next
+    }
+    in_server && /^[[:space:]]*#?[[:space:]]*allow-interfaces[[:space:]]*=/ {
+      if (!written) {
+        print "allow-interfaces=" iface
+        written = 1
+      }
+      next
+    }
+    { print }
+    END {
+      if (!saw_server) {
+        print ""
+        print "[server]"
+        print "allow-interfaces=" iface
+      } else if (in_server && !written) {
+        print "allow-interfaces=" iface
+      }
+    }
+  ' "$conf" > "$tmp"
+  chmod 0644 "$tmp"
+  mv -f -- "$tmp" "$conf"
+
+  if systemctl is-active --quiet avahi-daemon.service 2>/dev/null; then
+    systemctl restart avahi-daemon.service
+  fi
+}
+
+# Restore avahi-daemon.conf from the backup created during install, if present.
+restore_avahi_config() {
+  local conf="${1:-/etc/avahi/avahi-daemon.conf}"
+  local backup="${2:-${conf}.kerosene-bak}"
+  if [[ -f "$backup" ]]; then
+    echo "== Restoring $conf from $backup"
+    mv -f -- "$backup" "$conf"
+    if systemctl is-active --quiet avahi-daemon.service 2>/dev/null; then
+      systemctl restart avahi-daemon.service 2>/dev/null || true
+    fi
+  fi
 }
 
 run_doctor() {
@@ -486,6 +519,10 @@ perform_uninstall() {
   local bin_dest="${3:-/usr/local/bin/kerosene}"
   local unit_dest="${4:-/etc/systemd/system/kerosene.service}"
   local dropin_dir="${5:-/etc/systemd/system/kerosene.service.d}"
+  local check_unit_dest="${6:-/etc/systemd/system/kerosene-listen-check.service}"
+  local check_timer_dest="${7:-/etc/systemd/system/kerosene-listen-check.timer}"
+  local avahi_conf="${8:-/etc/avahi/avahi-daemon.conf}"
+  local avahi_backup="${9:-${avahi_conf}.kerosene-bak}"
 
   if [[ "$purge" -eq 1 ]]; then
     if ! is_safe_purge_dir "$data_dir"; then
@@ -509,15 +546,19 @@ perform_uninstall() {
     fi
   fi
 
-  echo "== Stopping and disabling kerosene.service"
+  echo "== Stopping and disabling kerosene services and timer"
+  systemctl stop kerosene-listen-check.timer 2>/dev/null || true
+  systemctl disable kerosene-listen-check.timer 2>/dev/null || true
+  systemctl stop kerosene-listen-check.service 2>/dev/null || true
   systemctl stop kerosene.service 2>/dev/null || true
   systemctl disable kerosene.service 2>/dev/null || true
 
-  echo "== Removing binary, unit, and systemd override"
-  rm -f -- "$bin_dest" "$unit_dest"
+  echo "== Removing binary, units, and systemd override"
+  rm -f -- "$bin_dest" "$unit_dest" "$check_unit_dest" "$check_timer_dest"
   rm -rf -- "$dropin_dir"
+  restore_avahi_config "$avahi_conf" "$avahi_backup"
   systemctl daemon-reload 2>/dev/null || true
-  systemctl reset-failed kerosene.service 2>/dev/null || true
+  systemctl reset-failed kerosene.service kerosene-listen-check.service kerosene-listen-check.timer 2>/dev/null || true
 
   if [[ "$purge" -eq 1 ]]; then
     echo "== Purging vault data directory and kerosene user/group"
@@ -551,12 +592,24 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
       DATA_DIR="$DETECTED_DATA"
     fi
   fi
-  perform_uninstall "$DATA_DIR" "$PURGE" "/usr/local/bin/kerosene" "/etc/systemd/system/kerosene.service" "$DROPIN_DIR"
+  perform_uninstall \
+    "$DATA_DIR" "$PURGE" \
+    "/usr/local/bin/kerosene" \
+    "/etc/systemd/system/kerosene.service" \
+    "$DROPIN_DIR" \
+    "/etc/systemd/system/kerosene-listen-check.service" \
+    "/etc/systemd/system/kerosene-listen-check.timer" \
+    "/etc/avahi/avahi-daemon.conf" \
+    "/etc/avahi/avahi-daemon.conf.kerosene-bak"
   exit 0
 fi
 
 # Resolve listen addresses before modifying the system on a fresh install.
 TS6=""
+TS_LISTEN=""
+DETECTED_IFACE=""
+DETECTED_LISTENS=()
+AMBIGUOUS_CANDIDATES=()
 if [[ "$UPGRADE" -eq 0 ]]; then
   if [[ "$USE_TAILSCALE" -eq 1 ]]; then
     command -v tailscale >/dev/null 2>&1 || {
@@ -568,11 +621,12 @@ if [[ "$UPGRADE" -eq 0 ]]; then
       echo "error: could not get a Tailscale IPv6 address (\`tailscale ip -6\`); is tailscaled up?" >&2
       exit 1
     }
+    TS_LISTEN="[$TS6]:8443"
   fi
 
-  if [[ "${#LISTENS[@]}" -eq 0 && "$HAS_DROPIN" -eq 0 ]]; then
+  if [[ "$EXPLICIT_LISTENS" -eq 0 && "$HAS_DROPIN" -eq 0 ]]; then
     DETECT_RC=0
-    detect_lan_listen_addrs "$TS6" || DETECT_RC=$?
+    detect_lan_listen_addrs "$TS_LISTEN" "$BINARY" || DETECT_RC=$?
     if [[ "$DETECT_RC" -eq 2 ]]; then
       exit 1
     elif [[ "$DETECT_RC" -ne 0 ]]; then
@@ -592,13 +646,9 @@ if [[ "$UPGRADE" -eq 0 ]]; then
         exit 1
       fi
     else
-      echo "== Using detected LAN address(es) on $DETECTED_IFACE: ${DETECTED_LISTENS[*]}"
-      LISTENS+=("${DETECTED_LISTENS[@]}")
+      echo "== Detected LAN address(es) on $DETECTED_IFACE: ${DETECTED_LISTENS[*]} (bound dynamically at start)"
     fi
-  fi
-
-  if [[ "$USE_TAILSCALE" -eq 1 ]]; then
-    TS_LISTEN="[$TS6]:8443"
+  elif [[ "$EXPLICIT_LISTENS" -eq 1 && "$USE_TAILSCALE" -eq 1 ]]; then
     ALREADY_LISTED=0
     for addr in "${LISTENS[@]}"; do
       if [[ "${addr,,}" == "${TS_LISTEN,,}" ]]; then
@@ -612,7 +662,7 @@ if [[ "$UPGRADE" -eq 0 ]]; then
   fi
 fi
 
-echo "== Installing kerosene binary and systemd unit"
+echo "== Installing kerosene binary and systemd units"
 WAS_ACTIVE=0
 if systemctl is-active --quiet kerosene.service 2>/dev/null; then
   WAS_ACTIVE=1
@@ -620,6 +670,8 @@ fi
 
 install -m 0755 "$BINARY" /usr/local/bin/kerosene
 install -m 0644 "$UNIT" /etc/systemd/system/kerosene.service
+install -m 0644 "$CHECK_UNIT" /etc/systemd/system/kerosene-listen-check.service
+install -m 0644 "$CHECK_TIMER" /etc/systemd/system/kerosene-listen-check.timer
 
 if ! getent group kerosene >/dev/null 2>&1; then
   echo "== Creating system group 'kerosene'"
@@ -635,6 +687,10 @@ install -d -o kerosene -g kerosene -m 0700 "$DATA_DIR"
 
 if [[ "$UPGRADE" -eq 1 ]]; then
   systemctl daemon-reload
+  EXEC_CUR="$(systemctl show -p ExecStart --value kerosene.service 2>/dev/null || true)"
+  if [[ "$EXEC_CUR" != *"--listen"* ]]; then
+    systemctl enable --now kerosene-listen-check.timer
+  fi
   if [[ "$WAS_ACTIVE" -eq 1 ]]; then
     echo "== Restarting kerosene.service"
     systemctl restart kerosene.service
@@ -657,16 +713,12 @@ for addr in "${LISTENS[@]}"; do
   fi
 done
 
-if [[ "${#LISTENS[@]}" -gt 0 || "$NEEDS_TAILSCALED" -eq 1 || ( "$HAS_DROPIN" -eq 0 && "$DATA_DIR" != "/var/lib/kerosene" ) ]]; then
+if [[ "$EXPLICIT_LISTENS" -eq 1 ]]; then
   mkdir -p "$DROPIN_DIR"
   EXEC_ARGS="/usr/local/bin/kerosene --data $DATA_DIR serve"
-  if [[ "${#LISTENS[@]}" -eq 0 ]]; then
-    EXEC_ARGS="$EXEC_ARGS --listen 127.0.0.1:8443"
-  else
-    for addr in "${LISTENS[@]}"; do
-      EXEC_ARGS="$EXEC_ARGS --listen $addr"
-    done
-  fi
+  for addr in "${LISTENS[@]}"; do
+    EXEC_ARGS="$EXEC_ARGS --listen $addr"
+  done
   {
     if [[ "$NEEDS_TAILSCALED" -eq 1 ]]; then
       echo "[Unit]"
@@ -675,6 +727,7 @@ if [[ "${#LISTENS[@]}" -gt 0 || "$NEEDS_TAILSCALED" -eq 1 || ( "$HAS_DROPIN" -eq
       echo
     fi
     echo "[Service]"
+    echo "ExecStartPre="
     echo "ExecStart="
     echo "ExecStart=$EXEC_ARGS"
     if [[ "$DATA_DIR" != "/var/lib/kerosene" ]]; then
@@ -683,9 +736,70 @@ if [[ "${#LISTENS[@]}" -gt 0 || "$NEEDS_TAILSCALED" -eq 1 || ( "$HAS_DROPIN" -eq
   } > "$DROPIN"
   chmod 0644 "$DROPIN"
   echo "== Wrote systemd override: $DROPIN"
+elif [[ "$NEEDS_TAILSCALED" -eq 1 || ( "$HAS_DROPIN" -eq 0 && "$DATA_DIR" != "/var/lib/kerosene" ) ]]; then
+  mkdir -p "$DROPIN_DIR"
+  {
+    if [[ "$NEEDS_TAILSCALED" -eq 1 ]]; then
+      echo "[Unit]"
+      echo "After=tailscaled.service"
+      echo "Wants=tailscaled.service"
+      echo
+    fi
+    echo "[Service]"
+    if [[ -n "$TS_LISTEN" ]]; then
+      echo "ExecStartPre="
+      echo "ExecStartPre=+/usr/local/bin/kerosene detect-listen --port 8443 --extra $TS_LISTEN"
+    fi
+    if [[ "$DATA_DIR" != "/var/lib/kerosene" ]]; then
+      echo "ExecStart="
+      echo "ExecStart=/usr/local/bin/kerosene --data $DATA_DIR serve"
+      echo "ReadWritePaths=$DATA_DIR"
+    fi
+  } > "$DROPIN"
+  chmod 0644 "$DROPIN"
+  echo "== Wrote systemd override: $DROPIN"
 fi
 
 systemctl daemon-reload
+
+# Check for a host mDNS responder and optionally restrict avahi-daemon's allow-interfaces.
+MDNS_RESPONDER="$(detect_mdns_responder || true)"
+LOCAL_HOST="$(local_mdns_hostname || true)"
+if [[ "$MDNS_RESPONDER" == "avahi" ]]; then
+  echo "== mDNS responder: avahi-daemon is active"
+  if [[ -n "$DETECTED_IFACE" && -f /etc/avahi/avahi-daemon.conf ]] && ! avahi_has_allow_interface "$DETECTED_IFACE" /etc/avahi/avahi-daemon.conf; then
+    DO_AVAHI=0
+    case "$AVAHI_CONFIGURE" in
+      yes)
+        DO_AVAHI=1 ;;
+      no)
+        DO_AVAHI=0 ;;
+      ask)
+        if [[ -t 0 ]]; then
+          printf "Restrict avahi-daemon to interface '%s' so Docker/VPN addresses are not advertised for %s? (backs up /etc/avahi/avahi-daemon.conf) [y/N]: " \
+            "$DETECTED_IFACE" "${LOCAL_HOST:-<hostname>.local}"
+          AVAHI_ANS=""
+          IFS= read -r AVAHI_ANS || AVAHI_ANS=""
+          if [[ "${AVAHI_ANS,,}" == "y" || "${AVAHI_ANS,,}" == "yes" ]]; then
+            DO_AVAHI=1
+          fi
+        else
+          echo "  Note: pass --configure-avahi to restrict avahi-daemon to $DETECTED_IFACE (or set allow-interfaces=$DETECTED_IFACE in /etc/avahi/avahi-daemon.conf)."
+        fi
+        ;;
+    esac
+    if [[ "$DO_AVAHI" -eq 1 ]]; then
+      configure_avahi_allow_interfaces "$DETECTED_IFACE"
+      echo "== Configured avahi-daemon allow-interfaces=$DETECTED_IFACE (backup: /etc/avahi/avahi-daemon.conf.kerosene-bak)"
+    fi
+  fi
+elif [[ "$MDNS_RESPONDER" == "resolved" ]]; then
+  echo "== mDNS responder: systemd-resolved (MulticastDNS enabled)"
+else
+  echo "== Note: no active mDNS responder found (needed for https://${LOCAL_HOST:-<hostname>.local}:8443)"
+  echo "   To enable .local names on your LAN, run:"
+  print_mdns_hint
+fi
 
 if [[ ! -f "$DATA_DIR/vault.header" && "$NO_INIT" -eq 0 && "$BROWSER_SETUP" -eq 0 ]]; then
   echo
@@ -699,6 +813,10 @@ elif [[ -f "$DATA_DIR/vault.header" ]]; then
 fi
 
 systemctl enable kerosene.service
+EXEC_FINAL="$(systemctl show -p ExecStart --value kerosene.service 2>/dev/null || true)"
+if [[ "$EXEC_FINAL" != *"--listen"* ]]; then
+  systemctl enable --now kerosene-listen-check.timer
+fi
 
 if [[ ! -f "$DATA_DIR/vault.header" && "$BROWSER_SETUP" -eq 0 ]]; then
   echo
@@ -726,8 +844,8 @@ if [[ ! -f "$DATA_DIR/vault.header" && "$BROWSER_SETUP" -eq 1 ]]; then
   echo
   /usr/local/bin/kerosene --data "$DATA_DIR" setup-code
   echo "  Reminder: open your listening port (default 8443/tcp) on your LAN firewall"
-  echo "  if enabled, and set a DHCP reservation on your router so this machine's LAN"
-  echo "  IP stays fixed."
+  echo "  if enabled. kerosene-listen-check.timer checks every 60 s and restarts"
+  echo "  Kerosene if this host's LAN IP changes."
   run_doctor
   exit 0
 fi
@@ -736,15 +854,29 @@ TLS_INFO="$(/usr/local/bin/kerosene --data "$DATA_DIR" tls show 2>/dev/null || t
 CA_FINGERPRINT="$(printf '%s\n' "$TLS_INFO" | awk '$1 == "fingerprint:" {print $2; exit}')"
 
 URLS=()
+LAN_URLS=()
 while IFS= read -r url; do
   if [[ -n "$url" ]]; then
     URLS+=("$url")
+    if [[ "$url" != https://127.0.0.1:* && "$url" != https://\[::1\]:* ]]; then
+      LAN_URLS+=("$url")
+    fi
   fi
 done < <(printf '%s\n' "$STARTUP_LOGS" | sed -n 's/^listening on \(https:\/\/.*\)$/\1/p')
 if [[ "${#URLS[@]}" -eq 0 && "${#LISTENS[@]}" -gt 0 ]]; then
   for addr in "${LISTENS[@]}"; do
     URLS+=("https://$addr")
+    if [[ "$addr" != 127.0.0.1:* && "$addr" != \[::1\]:* ]]; then
+      LAN_URLS+=("https://$addr")
+    fi
   done
+fi
+
+PRIMARY_PORT="8443"
+if [[ "${#LAN_URLS[@]}" -gt 0 ]]; then
+  PRIMARY_PORT="${LAN_URLS[0]##*:}"
+elif [[ "${#URLS[@]}" -gt 0 ]]; then
+  PRIMARY_PORT="${URLS[0]##*:}"
 fi
 
 QR_BLOCK="$(printf '%s\n' "$STARTUP_LOGS" | awk '
@@ -755,9 +887,16 @@ QR_BLOCK="$(printf '%s\n' "$STARTUP_LOGS" | awk '
 
 echo
 echo "Kerosene is running."
-for url in "${URLS[@]}"; do
-  echo "  URL: $url"
-done
+if [[ -n "$LOCAL_HOST" && "${#LAN_URLS[@]}" -gt 0 ]]; then
+  echo "  URL: https://${LOCAL_HOST}:${PRIMARY_PORT}"
+  for url in "${LAN_URLS[@]}"; do
+    echo "  Fallback (IP): $url"
+  done
+else
+  for url in "${URLS[@]}"; do
+    echo "  URL: $url"
+  done
+fi
 if [[ -n "$CA_FINGERPRINT" ]]; then
   echo "  CA fingerprint: $CA_FINGERPRINT"
   echo "  Compare this fingerprint when your browser or phone asks to trust the certificate."
@@ -769,6 +908,6 @@ if [[ -n "$QR_BLOCK" ]]; then
 fi
 echo
 echo "  Reminder: open your listening port (default 8443/tcp) on your LAN firewall"
-echo "  if enabled, and set a DHCP reservation on your router so this machine's LAN"
-echo "  IP stays fixed."
+echo "  if enabled. kerosene-listen-check.timer checks every 60 s and restarts"
+echo "  Kerosene if this host's LAN IP changes."
 run_doctor

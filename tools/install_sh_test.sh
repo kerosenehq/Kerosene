@@ -1,126 +1,94 @@
 #!/usr/bin/env bash
-# Offline unit tests for dist/install.sh: syntax, private LAN address
-# classification, default-route & virtual-interface filtering, startup wait,
-# and setup output extraction.
+# Offline unit tests for dist/install.sh and the systemd units: syntax, help,
+# unit directives, detect-listen wrapper, expected_listen_count (ExecStart and
+# listen.env), startup wait, mDNS responder detection, avahi allow-interfaces
+# backup/update/restore, and uninstall/purge safety.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 INSTALL_SH="$ROOT/dist/install.sh"
+SERVICE_UNIT="$ROOT/dist/kerosene.service"
+CHECK_UNIT="$ROOT/dist/kerosene-listen-check.service"
+CHECK_TIMER="$ROOT/dist/kerosene-listen-check.timer"
 
 bash -n "$INSTALL_SH"
-"$INSTALL_SH" --help | grep -q "detected LAN IP on 8443"
+HELP="$("$INSTALL_SH" --help)"
+grep -q 'https://<hostname>\.local:8443' <<< "$HELP"
+grep -q 'kerosene-listen-check\.timer' <<< "$HELP"
+grep -q -- '--configure-avahi' <<< "$HELP"
+grep -q -- '--no-configure-avahi' <<< "$HELP"
+grep -q -- '--uninstall' <<< "$HELP"
+grep -q -- '--purge' <<< "$HELP"
+grep -q -- '--browser-setup' <<< "$HELP"
+
+# Verify shipped systemd unit and timer directives.
+grep -q '^RuntimeDirectory=kerosene$' "$SERVICE_UNIT"
+grep -q '^ExecStartPre=+/usr/local/bin/kerosene detect-listen --port 8443$' "$SERVICE_UNIT"
+grep -q '^EnvironmentFile=-/run/kerosene/listen.env$' "$SERVICE_UNIT"
+grep -q '^ExecStart=/usr/local/bin/kerosene --data /var/lib/kerosene serve$' "$SERVICE_UNIT"
+grep -q '^Type=oneshot$' "$CHECK_UNIT"
+grep -q '^ExecStart=/usr/local/bin/kerosene detect-listen --check --port 8443$' "$CHECK_UNIT"
+grep -q '^OnUnitActiveSec=60s$' "$CHECK_TIMER"
+grep -q '^Unit=kerosene-listen-check.service$' "$CHECK_TIMER"
 
 HELPER_FILE="$(mktemp)"
 MOCK_BIN="$(mktemp -d)"
 trap 'rm -rf "$HELPER_FILE" "$MOCK_BIN"' EXIT
 
 # Source only the helper functions from dist/install.sh (up to DROPIN_DIR=).
-awk '/^is_private_lan_v4\(\)/{f=1} /^DROPIN_DIR=/{f=0} f' "$INSTALL_SH" > "$HELPER_FILE"
+awk '/^detect_lan_listen_addrs\(\)/{f=1} /^DROPIN_DIR=/{f=0} f' "$INSTALL_SH" > "$HELPER_FILE"
 # shellcheck source=/dev/null
 source "$HELPER_FILE"
 
-# 1. RFC 1918 IPv4 and IPv6 ULA classification (matches crates/kerosene-server/src/net.rs).
-for ok in 10.0.0.1 10.255.255.254 172.16.0.1 172.20.5.6 172.31.255.254 192.168.0.1 192.168.1.20; do
-  is_private_lan_v4 "$ok"
-done
-for no in 127.0.0.1 169.254.1.1 100.64.0.1 100.100.100.100 100.127.255.254 172.15.255.255 172.32.0.1 8.8.8.8 1.1.1.1 0.0.0.0 192.169.0.1 10.0.0.1.2 10.0.0.256 ""; do
-  ! is_private_lan_v4 "$no"
-done
-
-for ok in fc00::1 fc12::abcd fd00::1 fd7a:115c:a1e0::1 fdff:ffff::1 FD12:3456::1; do
-  is_private_lan_v6 "$ok"
-done
-for no in ::1 :: fe80::1 2001:db8::1 fc::1 fd::1 fbff::1 ff02::1 ::ffff:192.168.1.2 ""; do
-  ! is_private_lan_v6 "$no"
-done
-
-# 2. Virtual, bridge, container, and VPN interface filtering.
-for skip in lo docker0 br-deadbeef1234 virbr0 veth9a8b7c podman0 cni-podman0 tailscale0 wg0 tun0 dummy0 lxdbr0 incusbr0 vboxnet0; do
-  is_skipped_iface "$skip"
-done
-for keep in eth0 ens3 enp3s0 wlan0 wlp2s0 eno1; do
-  ! is_skipped_iface "$keep"
-done
-
-# 3. LAN detection scenarios with mocked `ip`.
-cat > "$MOCK_BIN/ip" <<'EOF'
+# 1. detect_lan_listen_addrs parses `kerosene detect-listen --print` output.
+cat > "$MOCK_BIN/kerosene" <<'EOF'
 #!/usr/bin/env bash
 case "${MOCK_SCENARIO}" in
-  homelab_docker_ula_wifi)
-    if [[ "$*" == *"route get 1.1.1.1"* ]]; then
-      echo "1.1.1.1 via 192.168.1.1 dev eth0 src 192.168.1.20 uid 0"
-    elif [[ "$*" == *"dev eth0"* && "$*" == *"-4"* ]]; then
-      echo "2: eth0    inet 192.168.1.20/24 brd 192.168.1.255 scope global dynamic eth0\\"
-    elif [[ "$*" == *"dev eth0"* && "$*" == *"-6"* ]]; then
-      echo "2: eth0    inet6 2001:db8::20/64 scope global dynamic \\"
-      echo "2: eth0    inet6 fd00:1234::20/64 scope global dynamic mngtmpaddr noprefixroute \\"
-      echo "2: eth0    inet6 fd00:1234::temp/64 scope global temporary dynamic \\"
-    fi
+  detected)
+    echo "iface=eth0"
+    echo "listen=192.168.1.20:8443"
+    echo "listen=[fd00:1234::20]:8443"
+    exit 0
     ;;
-  vpn_default_route)
-    if [[ "$*" == *"route get 1.1.1.1"* ]]; then
-      echo "1.1.1.1 dev wg0 src 10.66.0.2 uid 0"
-    elif [[ "$*" == *"route show default"* ]]; then
-      echo "default dev wg0"
-    elif [[ "$*" == *"-o addr show scope global up"* ]]; then
-      echo "2: eth0    inet 192.168.1.20/24 scope global eth0\\"
-      echo "3: docker0    inet 172.17.0.1/16 scope global docker0\\"
-      echo "4: virbr0    inet 192.168.122.1/24 scope global virbr0\\"
-      echo "5: wg0    inet 10.66.0.2/32 scope global wg0\\"
-    elif [[ "$*" == *"dev eth0"* && "$*" == *"-4"* ]]; then
-      echo "2: eth0    inet 192.168.1.20/24 scope global eth0\\"
-    fi
+  ambiguous)
+    echo "candidate=192.168.1.20:8443 (eth0)"
+    echo "candidate=10.0.0.5:8443 (eth1)"
+    exit 1
     ;;
-  airgapped_two_nics)
-    if [[ "$*" == *"-o addr show scope global up"* ]]; then
-      echo "2: eth0    inet 192.168.1.20/24 scope global eth0\\"
-      echo "3: eth1    inet 10.0.0.5/24 scope global eth1\\"
-      echo "4: docker0    inet 172.17.0.1/16 scope global docker0\\"
-    elif [[ "$*" == *"dev eth0"* && "$*" == *"-4"* ]]; then
-      echo "2: eth0    inet 192.168.1.20/24 scope global eth0\\"
-    elif [[ "$*" == *"dev eth1"* && "$*" == *"-4"* ]]; then
-      echo "3: eth1    inet 10.0.0.5/24 scope global eth1\\"
-    fi
+  none)
+    exit 1
     ;;
-  public_vps_only)
-    if [[ "$*" == *"route get 1.1.1.1"* ]]; then
-      echo "1.1.1.1 via 203.0.113.1 dev eth0 src 203.0.113.5 uid 0"
-    elif [[ "$*" == *"-o addr show scope global up"* ]]; then
-      echo "2: eth0    inet 203.0.113.5/24 scope global eth0\\"
-      echo "3: tailscale0    inet 100.64.12.34/32 scope global tailscale0\\"
-      echo "4: docker0    inet 172.17.0.1/16 scope global docker0\\"
-    elif [[ "$*" == *"dev eth0"* && "$*" == *"-4"* ]]; then
-      echo "2: eth0    inet 203.0.113.5/24 scope global eth0\\"
-    fi
+  no_ip)
+    echo "error: ip not found" >&2
+    exit 2
     ;;
 esac
 EOF
-chmod +x "$MOCK_BIN/ip"
+chmod +x "$MOCK_BIN/kerosene"
 
-PATH="$MOCK_BIN:$PATH" MOCK_SCENARIO=homelab_docker_ula_wifi detect_lan_listen_addrs ""
+MOCK_SCENARIO=detected detect_lan_listen_addrs "" "$MOCK_BIN/kerosene"
 [[ "$DETECTED_IFACE" == "eth0" ]]
 [[ "${#DETECTED_LISTENS[@]}" -eq 2 ]]
 [[ "${DETECTED_LISTENS[0]}" == "192.168.1.20:8443" ]]
 [[ "${DETECTED_LISTENS[1]}" == "[fd00:1234::20]:8443" ]]
 
-PATH="$MOCK_BIN:$PATH" MOCK_SCENARIO=vpn_default_route detect_lan_listen_addrs ""
-[[ "$DETECTED_IFACE" == "eth0" ]]
-[[ "${#DETECTED_LISTENS[@]}" -eq 1 ]]
-[[ "${DETECTED_LISTENS[0]}" == "192.168.1.20:8443" ]]
-
 RC=0
-PATH="$MOCK_BIN:$PATH" MOCK_SCENARIO=airgapped_two_nics detect_lan_listen_addrs "" || RC=$?
+MOCK_SCENARIO=ambiguous detect_lan_listen_addrs "" "$MOCK_BIN/kerosene" || RC=$?
 [[ "$RC" -eq 1 ]]
 [[ "${#AMBIGUOUS_CANDIDATES[@]}" -eq 2 ]]
 [[ "${AMBIGUOUS_CANDIDATES[0]}" == "192.168.1.20:8443 (eth0)" ]]
 [[ "${AMBIGUOUS_CANDIDATES[1]}" == "10.0.0.5:8443 (eth1)" ]]
 
 RC=0
-PATH="$MOCK_BIN:$PATH" MOCK_SCENARIO=public_vps_only detect_lan_listen_addrs "" || RC=$?
+MOCK_SCENARIO=none detect_lan_listen_addrs "" "$MOCK_BIN/kerosene" || RC=$?
 [[ "$RC" -eq 1 ]]
 [[ "${#AMBIGUOUS_CANDIDATES[@]}" -eq 0 ]]
 
-# 4. expected_listen_count under pipefail (0, 1, and 2 --listen flags).
+RC=0
+MOCK_SCENARIO=no_ip detect_lan_listen_addrs "" "$MOCK_BIN/kerosene" 2>/dev/null || RC=$?
+[[ "$RC" -eq 2 ]]
+
+# 2. expected_listen_count under pipefail (ExecStart --listen flags and listen.env fallback).
 cat > "$MOCK_BIN/systemctl" <<'EOF'
 #!/usr/bin/env bash
 case "${MOCK_CASE:-one}" in
@@ -130,11 +98,19 @@ case "${MOCK_CASE:-one}" in
 esac
 EOF
 chmod +x "$MOCK_BIN/systemctl"
-[[ "$(PATH="$MOCK_BIN:$PATH" MOCK_CASE=zero expected_listen_count)" == "1" ]]
-[[ "$(PATH="$MOCK_BIN:$PATH" MOCK_CASE=one expected_listen_count)" == "1" ]]
-[[ "$(PATH="$MOCK_BIN:$PATH" MOCK_CASE=two expected_listen_count)" == "2" ]]
 
-# 5. wait_for_startup: healthy dual-listen, early exit (auto-restart), and InvocationID rollover.
+ENV_FILE="$MOCK_BIN/listen.env"
+cat > "$ENV_FILE" <<'EOF'
+# Generated
+KEROSENE_LISTEN=127.0.0.1:8443,192.168.1.20:8443,[fd00::20]:8443
+KEROSENE_LISTEN_PORT=8443
+EOF
+[[ "$(PATH="$MOCK_BIN:$PATH" MOCK_CASE=zero expected_listen_count "$MOCK_BIN/missing.env")" == "1" ]]
+[[ "$(PATH="$MOCK_BIN:$PATH" MOCK_CASE=zero expected_listen_count "$ENV_FILE")" == "3" ]]
+[[ "$(PATH="$MOCK_BIN:$PATH" MOCK_CASE=one expected_listen_count "$ENV_FILE")" == "1" ]]
+[[ "$(PATH="$MOCK_BIN:$PATH" MOCK_CASE=two expected_listen_count "$ENV_FILE")" == "2" ]]
+
+# 3. wait_for_startup: healthy dual-listen, early exit (auto-restart), and InvocationID rollover.
 cat > "$MOCK_BIN/systemctl" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
@@ -150,13 +126,14 @@ if [[ "$*" == *"inv1"* ]]; then
 CA certificate: /var/lib/kerosene/tls/ca.crt
 CA fingerprint: AA:BB:CC:DD
 
-Add a device: scan this code, or open https://192.168.1.20:8443/setup#fp=aabbccdd
+Add a device: scan this code, or open https://nas.local:8443/setup#fp=aabbccdd&fb=192.168.1.20:8443
 ████████
 █ ████ █
 ████████
+  Fallback (IP): https://192.168.1.20:8443/setup#fp=aabbccdd
 sandbox: landlock PartiallyEnforced, seccomp denies 58 system calls
+listening on https://127.0.0.1:8443
 listening on https://192.168.1.20:8443
-listening on https://[fd00::1]:8443
 LOG
 fi
 EOF
@@ -164,8 +141,8 @@ chmod +x "$MOCK_BIN/systemctl" "$MOCK_BIN/journalctl"
 
 STARTUP_LOGS=""
 PATH="$MOCK_BIN:$PATH" wait_for_startup "inv1" 2
+grep -q '^listening on https://127.0.0.1:8443$' <<< "$STARTUP_LOGS"
 grep -q '^listening on https://192.168.1.20:8443$' <<< "$STARTUP_LOGS"
-grep -q '^listening on https://\[fd00::1\]:8443$' <<< "$STARTUP_LOGS"
 
 if PATH="$MOCK_BIN:$PATH" MOCK_ACTIVE=activating MOCK_SUB=auto-restart wait_for_startup "inv1" 1 2>"$MOCK_BIN/err.txt"; then
   echo "FAIL: expected auto-restart to fail" >&2; exit 1
@@ -178,8 +155,8 @@ if PATH="$MOCK_BIN:$PATH" MOCK_INVOCATION=inv2 wait_for_startup "inv1" 1 2>"$MOC
 fi
 grep -q "exited during startup" "$MOCK_BIN/err2.txt"
 
-# 6. CA fingerprint parsing from `kerosene tls show` and QR extraction from journal.
-TLS_SHOW_OUT=$'CA certificate: /var/lib/kerosene/tls/ca.crt\nfingerprint:    AA:BB:CC:DD\nnames:          localhost, 192.168.1.20'
+# 4. CA fingerprint parsing from `kerosene tls show` and QR + IP fallback extraction from journal.
+TLS_SHOW_OUT=$'CA certificate: /var/lib/kerosene/tls/ca.crt\nfingerprint:    AA:BB:CC:DD\nnames:          localhost, nas.local, 192.168.1.20'
 FP="$(printf '%s\n' "$TLS_SHOW_OUT" | awk '$1 == "fingerprint:" {print $2; exit}')"
 [[ "$FP" == "AA:BB:CC:DD" ]]
 QR="$(printf '%s\n' "$STARTUP_LOGS" | awk '
@@ -187,25 +164,108 @@ QR="$(printf '%s\n' "$STARTUP_LOGS" | awk '
   /^sandbox:|^backups:|^listening on https:\/\// { show = 0 }
   show { print }
 ')"
-grep -q '^Add a device: scan this code' <<< "$QR"
+grep -q '^Add a device: scan this code, or open https://nas.local:8443/setup#fp=aabbccdd&fb=192.168.1.20:8443$' <<< "$QR"
+grep -q 'Fallback (IP): https://192.168.1.20:8443/setup#fp=aabbccdd' <<< "$QR"
 grep -q '████████' <<< "$QR"
 ! grep -q '^sandbox:' <<< "$QR"
+
+# 5. local_mdns_hostname normalization.
+printf 'nas\n' > "$MOCK_BIN/h1"
+[[ "$(local_mdns_hostname "$MOCK_BIN/h1")" == "nas.local" ]]
+printf 'nas.local\n' > "$MOCK_BIN/h2"
+[[ "$(local_mdns_hostname "$MOCK_BIN/h2")" == "nas.local" ]]
+printf 'localhost\n' > "$MOCK_BIN/h3"
+! local_mdns_hostname "$MOCK_BIN/h3" >/dev/null
+
+# 6. mDNS responder detection and avahi allow-interfaces backup/update/restore.
+MDNS_MOCK="$MOCK_BIN/mdns"
+mkdir -p "$MDNS_MOCK/bin"
+cat > "$MDNS_MOCK/bin/systemctl" <<EOF
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "\$*" >> "$MDNS_MOCK/calls.log"
+if [[ "\$1" == "is-active" ]]; then
+  if [[ "\${MOCK_MDNS:-none}" == "avahi" && "\$*" == *"avahi-daemon.service"* ]]; then exit 0; fi
+  if [[ "\${MOCK_MDNS:-none}" == "resolved" && "\$*" == *"systemd-resolved.service"* ]]; then exit 0; fi
+  exit 3
+fi
+exit 0
+EOF
+cat > "$MDNS_MOCK/bin/resolvectl" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${MOCK_RESOLVED_MDNS:-no}" == "yes" ]]; then
+  echo "Global: yes"
+else
+  echo "Global: no"
+fi
+EOF
+chmod +x "$MDNS_MOCK/bin/"*
+
+[[ "$(PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi detect_mdns_responder "$MDNS_MOCK/resolved.conf")" == "avahi" ]]
+[[ "$(PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=resolved MOCK_RESOLVED_MDNS=yes detect_mdns_responder "$MDNS_MOCK/resolved.conf")" == "resolved" ]]
+RC=0
+OUT_NONE="$(PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=none detect_mdns_responder "$MDNS_MOCK/resolved.conf")" || RC=$?
+[[ "$RC" -eq 1 && "$OUT_NONE" == "none" ]]
+
+# Avahi config update, idempotent backup preservation, and restore on undo.
+AVAHI_CONF="$MDNS_MOCK/avahi-daemon.conf"
+AVAHI_BAK="$MDNS_MOCK/avahi-daemon.conf.kerosene-bak"
+cat > "$AVAHI_CONF" <<'EOF'
+[server]
+use-ipv4=yes
+#allow-interfaces=eth0
+ratelimit-interval-usec=1000000
+
+[wide-area]
+enable-wide-area=yes
+EOF
+ORIG_HASH="$(sha256sum "$AVAHI_CONF" | awk '{print $1}')"
+
+! avahi_has_allow_interface "enp3s0" "$AVAHI_CONF"
+: > "$MDNS_MOCK/calls.log"
+PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi configure_avahi_allow_interfaces "enp3s0" "$AVAHI_CONF" "$AVAHI_BAK"
+[[ -f "$AVAHI_BAK" ]]
+[[ "$(sha256sum "$AVAHI_BAK" | awk '{print $1}')" == "$ORIG_HASH" ]]
+avahi_has_allow_interface "enp3s0" "$AVAHI_CONF"
+grep -q '^allow-interfaces=enp3s0$' "$AVAHI_CONF"
+grep -q '^use-ipv4=yes$' "$AVAHI_CONF"
+grep -q '^enable-wide-area=yes$' "$AVAHI_CONF"
+grep -q '^systemctl restart avahi-daemon.service$' "$MDNS_MOCK/calls.log"
+
+# Re-running with a different interface updates conf without clobbering the original backup.
+PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi configure_avahi_allow_interfaces "wlan0" "$AVAHI_CONF" "$AVAHI_BAK"
+[[ "$(sha256sum "$AVAHI_BAK" | awk '{print $1}')" == "$ORIG_HASH" ]]
+avahi_has_allow_interface "wlan0" "$AVAHI_CONF"
+[[ "$(grep -c 'allow-interfaces=' "$AVAHI_CONF")" -eq 1 ]]
+
+# Restore puts original file back and removes backup.
+: > "$MDNS_MOCK/calls.log"
+PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi restore_avahi_config "$AVAHI_CONF" "$AVAHI_BAK" >/dev/null
+[[ ! -e "$AVAHI_BAK" ]]
+[[ "$(sha256sum "$AVAHI_CONF" | awk '{print $1}')" == "$ORIG_HASH" ]]
+grep -q '^systemctl restart avahi-daemon.service$' "$MDNS_MOCK/calls.log"
+
+# Avahi conf with [server] section but no allow-interfaces line at all.
+cat > "$MDNS_MOCK/avahi-min.conf" <<'EOF'
+[server]
+use-ipv4=yes
+
+[publish]
+publish-addresses=yes
+EOF
+PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=none configure_avahi_allow_interfaces "eth0" "$MDNS_MOCK/avahi-min.conf" "$MDNS_MOCK/avahi-min.conf.bak"
+avahi_has_allow_interface "eth0" "$MDNS_MOCK/avahi-min.conf"
 
 # 7. install.sh invokes `kerosene doctor` at the end of install and upgrade.
 grep -q '^run_doctor()' "$INSTALL_SH"
 [[ "$(grep -c '^[[:space:]]*run_doctor$' "$INSTALL_SH")" -ge 3 ]]
 
-# 8. --uninstall and --purge argument validation, safety checks, and file/user actions.
-"$INSTALL_SH" --help | grep -q -- '--uninstall'
-"$INSTALL_SH" --help | grep -q -- '--purge'
-
-RC=0
-"$INSTALL_SH" --purge 2>/dev/null || RC=$?
-[[ "$RC" -eq 2 ]]
-
-RC=0
-"$INSTALL_SH" --uninstall --upgrade 2>/dev/null || RC=$?
-[[ "$RC" -eq 2 ]]
+# 8. Flag conflict checks and --uninstall / --purge safety + timer + avahi restore.
+for bad in "--purge" "--uninstall --upgrade" "--browser-setup --upgrade" "--browser-setup --uninstall" "--browser-setup --no-init" "--configure-avahi --no-configure-avahi"; do
+  RC=0
+  # shellcheck disable=SC2086
+  "$INSTALL_SH" $bad 2>/dev/null || RC=$?
+  [[ "$RC" -eq 2 ]]
+done
 
 for bad_dir in "" "/" "/var" "/var/lib" "/etc" "/home" "var/lib/kerosene" "/var/lib/kerosene/../other"; do
   ! is_safe_purge_dir "$bad_dir"
@@ -219,6 +279,7 @@ mkdir -p "$UNINSTALL_MOCK/bin" "$UNINSTALL_MOCK/state"
 cat > "$UNINSTALL_MOCK/bin/systemctl" <<EOF
 #!/usr/bin/env bash
 printf 'systemctl %s\n' "\$*" >> "$UNINSTALL_MOCK/state/calls.log"
+if [[ "\$1" == "is-active" ]]; then exit 0; fi
 EOF
 cat > "$UNINSTALL_MOCK/bin/id" <<'EOF'
 #!/usr/bin/env bash
@@ -246,21 +307,35 @@ setup_fake_install() {
   mkdir -p "$root/dropin" "$root/data"
   printf 'bin' > "$root/kerosene"
   printf '[Unit]\n' > "$root/kerosene.service"
+  printf '[Unit]\n' > "$root/kerosene-listen-check.service"
+  printf '[Timer]\n' > "$root/kerosene-listen-check.timer"
   printf '[Service]\n' > "$root/dropin/10-install.conf"
   printf 'hdr' > "$root/data/vault.header"
+  printf '[server]\nallow-interfaces=eth0\n' > "$root/avahi-daemon.conf"
+  printf '[server]\n#allow-interfaces=eth0\n' > "$root/avahi-daemon.conf.kerosene-bak"
   : > "$UNINSTALL_MOCK/state/calls.log"
 }
 
-# 8a. --uninstall without --purge: removes binary, unit, override; keeps data and user.
+# 8a. --uninstall without --purge: removes binary, service, timer, override; restores avahi; keeps data and user.
 FAKE_A="$UNINSTALL_MOCK/case_a"
 setup_fake_install "$FAKE_A"
-PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall "$FAKE_A/data" 0 "$FAKE_A/kerosene" "$FAKE_A/kerosene.service" "$FAKE_A/dropin" >/dev/null
+PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall \
+  "$FAKE_A/data" 0 "$FAKE_A/kerosene" "$FAKE_A/kerosene.service" "$FAKE_A/dropin" \
+  "$FAKE_A/kerosene-listen-check.service" "$FAKE_A/kerosene-listen-check.timer" \
+  "$FAKE_A/avahi-daemon.conf" "$FAKE_A/avahi-daemon.conf.kerosene-bak" >/dev/null
 [[ ! -e "$FAKE_A/kerosene" ]]
 [[ ! -e "$FAKE_A/kerosene.service" ]]
+[[ ! -e "$FAKE_A/kerosene-listen-check.service" ]]
+[[ ! -e "$FAKE_A/kerosene-listen-check.timer" ]]
 [[ ! -e "$FAKE_A/dropin" ]]
+[[ ! -e "$FAKE_A/avahi-daemon.conf.kerosene-bak" ]]
+grep -q '^#allow-interfaces=eth0$' "$FAKE_A/avahi-daemon.conf"
 [[ -f "$FAKE_A/data/vault.header" ]]
+grep -q '^systemctl stop kerosene-listen-check.timer$' "$UNINSTALL_MOCK/state/calls.log"
+grep -q '^systemctl disable kerosene-listen-check.timer$' "$UNINSTALL_MOCK/state/calls.log"
 grep -q '^systemctl stop kerosene.service$' "$UNINSTALL_MOCK/state/calls.log"
 grep -q '^systemctl disable kerosene.service$' "$UNINSTALL_MOCK/state/calls.log"
+grep -q '^systemctl restart avahi-daemon.service$' "$UNINSTALL_MOCK/state/calls.log"
 grep -q '^systemctl daemon-reload$' "$UNINSTALL_MOCK/state/calls.log"
 ! grep -q '^userdel ' "$UNINSTALL_MOCK/state/calls.log"
 ! grep -q '^groupdel ' "$UNINSTALL_MOCK/state/calls.log"
@@ -268,11 +343,16 @@ grep -q '^systemctl daemon-reload$' "$UNINSTALL_MOCK/state/calls.log"
 # 8b. --uninstall --purge with wrong confirmation: aborts and removes nothing.
 FAKE_B="$UNINSTALL_MOCK/case_b"
 setup_fake_install "$FAKE_B"
-if PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall "$FAKE_B/data" 1 "$FAKE_B/kerosene" "$FAKE_B/kerosene.service" "$FAKE_B/dropin" <<< "wrong-path" >/dev/null 2>&1; then
+if PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall \
+  "$FAKE_B/data" 1 "$FAKE_B/kerosene" "$FAKE_B/kerosene.service" "$FAKE_B/dropin" \
+  "$FAKE_B/kerosene-listen-check.service" "$FAKE_B/kerosene-listen-check.timer" \
+  "$FAKE_B/avahi-daemon.conf" "$FAKE_B/avahi-daemon.conf.kerosene-bak" <<< "wrong-path" >/dev/null 2>&1; then
   echo "FAIL: expected wrong purge confirmation to abort" >&2; exit 1
 fi
 [[ -f "$FAKE_B/kerosene" ]]
 [[ -f "$FAKE_B/kerosene.service" ]]
+[[ -f "$FAKE_B/kerosene-listen-check.timer" ]]
+[[ -f "$FAKE_B/avahi-daemon.conf.kerosene-bak" ]]
 [[ -f "$FAKE_B/dropin/10-install.conf" ]]
 [[ -f "$FAKE_B/data/vault.header" ]]
 [[ ! -s "$UNINSTALL_MOCK/state/calls.log" ]]
@@ -282,7 +362,10 @@ FAKE_NONVAULT="$UNINSTALL_MOCK/case_nonvault"
 setup_fake_install "$FAKE_NONVAULT"
 rm -f "$FAKE_NONVAULT/data/vault.header"
 printf 'important' > "$FAKE_NONVAULT/data/other-file.txt"
-if PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall "$FAKE_NONVAULT/data" 1 "$FAKE_NONVAULT/kerosene" "$FAKE_NONVAULT/kerosene.service" "$FAKE_NONVAULT/dropin" <<< "$FAKE_NONVAULT/data" >/dev/null 2>"$UNINSTALL_MOCK/nonvault.err"; then
+if PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall \
+  "$FAKE_NONVAULT/data" 1 "$FAKE_NONVAULT/kerosene" "$FAKE_NONVAULT/kerosene.service" "$FAKE_NONVAULT/dropin" \
+  "$FAKE_NONVAULT/kerosene-listen-check.service" "$FAKE_NONVAULT/kerosene-listen-check.timer" \
+  "$FAKE_NONVAULT/avahi-daemon.conf" "$FAKE_NONVAULT/avahi-daemon.conf.kerosene-bak" <<< "$FAKE_NONVAULT/data" >/dev/null 2>"$UNINSTALL_MOCK/nonvault.err"; then
   echo "FAIL: expected purge of non-empty dir without vault.header to be refused" >&2; exit 1
 fi
 grep -q "no vault.header" "$UNINSTALL_MOCK/nonvault.err"
@@ -309,9 +392,14 @@ if is_kerosene_or_empty_dir "$SETUP_DIR"; then echo "FAIL: setup-mode purge chec
 # 8d. --uninstall --purge with vault.header and exact path confirmation: removes everything including data and user/group.
 FAKE_C="$UNINSTALL_MOCK/case_c"
 setup_fake_install "$FAKE_C"
-PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall "$FAKE_C/data" 1 "$FAKE_C/kerosene" "$FAKE_C/kerosene.service" "$FAKE_C/dropin" <<< "$FAKE_C/data" >/dev/null
+PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall \
+  "$FAKE_C/data" 1 "$FAKE_C/kerosene" "$FAKE_C/kerosene.service" "$FAKE_C/dropin" \
+  "$FAKE_C/kerosene-listen-check.service" "$FAKE_C/kerosene-listen-check.timer" \
+  "$FAKE_C/avahi-daemon.conf" "$FAKE_C/avahi-daemon.conf.kerosene-bak" <<< "$FAKE_C/data" >/dev/null
 [[ ! -e "$FAKE_C/kerosene" ]]
 [[ ! -e "$FAKE_C/kerosene.service" ]]
+[[ ! -e "$FAKE_C/kerosene-listen-check.service" ]]
+[[ ! -e "$FAKE_C/kerosene-listen-check.timer" ]]
 [[ ! -e "$FAKE_C/dropin" ]]
 [[ ! -e "$FAKE_C/data" ]]
 grep -q '^userdel kerosene$' "$UNINSTALL_MOCK/state/calls.log"
@@ -321,16 +409,10 @@ grep -q '^groupdel kerosene$' "$UNINSTALL_MOCK/state/calls.log"
 FAKE_EMPTY="$UNINSTALL_MOCK/case_empty"
 setup_fake_install "$FAKE_EMPTY"
 rm -f "$FAKE_EMPTY/data/vault.header"
-PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall "$FAKE_EMPTY/data" 1 "$FAKE_EMPTY/kerosene" "$FAKE_EMPTY/kerosene.service" "$FAKE_EMPTY/dropin" <<< "$FAKE_EMPTY/data" >/dev/null
+PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall \
+  "$FAKE_EMPTY/data" 1 "$FAKE_EMPTY/kerosene" "$FAKE_EMPTY/kerosene.service" "$FAKE_EMPTY/dropin" \
+  "$FAKE_EMPTY/kerosene-listen-check.service" "$FAKE_EMPTY/kerosene-listen-check.timer" \
+  "$FAKE_EMPTY/avahi-daemon.conf" "$FAKE_EMPTY/avahi-daemon.conf.kerosene-bak" <<< "$FAKE_EMPTY/data" >/dev/null
 [[ ! -e "$FAKE_EMPTY/data" ]]
-
-# 9. --browser-setup help and flag conflict checks.
-"$INSTALL_SH" --help | grep -q -- '--browser-setup'
-for bad in "--browser-setup --upgrade" "--browser-setup --uninstall" "--browser-setup --no-init"; do
-  RC=0
-  # shellcheck disable=SC2086
-  "$INSTALL_SH" $bad 2>/dev/null || RC=$?
-  [[ "$RC" -eq 2 ]]
-done
 
 echo "install_sh_test: all checks passed"
