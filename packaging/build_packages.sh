@@ -208,6 +208,14 @@ case "$1" in
       if [ -n "$2" ]; then
         if systemctl is-active --quiet kerosene.service 2>/dev/null; then
           systemctl restart kerosene.service || true
+          _i=0
+          while [ "$_i" -lt 20 ]; do
+            if ss -Htl 'sport = :8443' 2>/dev/null | grep -q .; then
+              break
+            fi
+            sleep 0.25 2>/dev/null || sleep 1
+            _i=$((_i + 1))
+          done
         fi
         kerosene doctor || true
       else
@@ -405,6 +413,14 @@ elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
   if [ "\$1" -ge 2 ]; then
     if systemctl is-active --quiet kerosene.service 2>/dev/null; then
       systemctl restart kerosene.service || true
+      _i=0
+      while [ "\$_i" -lt 20 ]; do
+        if ss -Htl 'sport = :8443' 2>/dev/null | grep -q .; then
+          break
+        fi
+        sleep 0.25 2>/dev/null || sleep 1
+        _i=\$((_i + 1))
+      done
     fi
     /usr/bin/kerosene doctor || true
   else
