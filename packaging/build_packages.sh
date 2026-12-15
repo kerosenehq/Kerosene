@@ -14,6 +14,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Single place to update the package maintainer / Packager identity.
+MAINTAINER="kerosenehq <kerosenehq@users.noreply.github.com>"
 VERSION=""
 ARCH=""
 BINARY=""
@@ -144,7 +146,7 @@ kerosene (${DEB_VER}) stable; urgency=medium
 
   * Release ${VERSION}.
 
- -- kerosenehq <kerosenehq@users.noreply.github.com>  ${DEB_DATE}
+ -- ${MAINTAINER}  ${DEB_DATE}
 EOF
   } | gzip -9n > "$DEB_ROOT/usr/share/doc/kerosene/changelog.Debian.gz"
   chmod 0644 "$DEB_ROOT/usr/share/doc/kerosene/changelog.Debian.gz"
@@ -165,7 +167,7 @@ Version: ${DEB_VER}
 Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
-Maintainer: kerosenehq <kerosenehq@users.noreply.github.com>
+Maintainer: ${MAINTAINER}
 Homepage: https://github.com/kerosenehq/kerosene
 Depends: libc6 (>= 2.34), libssl3t64 | libssl3, iproute2
 Recommends: avahi-daemon
@@ -208,9 +210,14 @@ case "$1" in
       if [ -n "$2" ]; then
         if systemctl is-active --quiet kerosene.service 2>/dev/null; then
           systemctl restart kerosene.service || true
+          _port=""
+          if [ -r /run/kerosene/listen.env ]; then
+            _port="$(sed -n 's/^KEROSENE_LISTEN_PORT=\([0-9][0-9]*\)$/\1/p' /run/kerosene/listen.env | tail -n 1)"
+          fi
+          [ -n "$_port" ] || _port=8443
           _i=0
           while [ "$_i" -lt 20 ]; do
-            if ss -Htl 'sport = :8443' 2>/dev/null | grep -q .; then
+            if ss -Htl "sport = :$_port" 2>/dev/null | grep -q .; then
               break
             fi
             sleep 0.25 2>/dev/null || sleep 1
@@ -348,7 +355,7 @@ Summary:        Self-hosted end-to-end encrypted drive for files and photos
 License:        AGPL-3.0-or-later
 Group:          Applications/System
 URL:            https://github.com/kerosenehq/kerosene
-Packager:       kerosenehq <kerosenehq@users.noreply.github.com>
+Packager:       ${MAINTAINER}
 AutoReqProv:    no
 Requires:       libc.so.6(GLIBC_2.34)(64bit)
 Requires:       libcrypto.so.3()(64bit)
@@ -413,9 +420,14 @@ elif [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
   if [ "\$1" -ge 2 ]; then
     if systemctl is-active --quiet kerosene.service 2>/dev/null; then
       systemctl restart kerosene.service || true
+      _port=""
+      if [ -r /run/kerosene/listen.env ]; then
+        _port="\$(sed -n 's/^KEROSENE_LISTEN_PORT=\\([0-9][0-9]*\\)\$/\\1/p' /run/kerosene/listen.env | tail -n 1)"
+      fi
+      [ -n "\$_port" ] || _port=8443
       _i=0
       while [ "\$_i" -lt 20 ]; do
-        if ss -Htl 'sport = :8443' 2>/dev/null | grep -q .; then
+        if ss -Htl "sport = :\$_port" 2>/dev/null | grep -q .; then
           break
         fi
         sleep 0.25 2>/dev/null || sleep 1
@@ -471,7 +483,7 @@ if [ "\$1" -eq 0 ]; then
 fi
 
 %changelog
-* ${RPM_DATE} kerosenehq <kerosenehq@users.noreply.github.com> - ${RPM_VER}-1
+* ${RPM_DATE} ${MAINTAINER} - ${RPM_VER}-1
 - Release ${VERSION}
 EOF
   } > "$RPM_SPEC"
