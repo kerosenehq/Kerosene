@@ -5,25 +5,34 @@
 # Never rebuilds or re-signs any package or metadata. Refuses to stage
 # anything unless:
 #   1. The version string matches strict semver (when downloading).
-#   2. SHA256SUMS.sig verifies against ALL THREE pinned release keys
+#   2. The target version is not older than the currently published version
+#      (unless --allow-older is passed explicitly).
+#   3. SHA256SUMS.sig verifies against ALL THREE pinned release keys
 #      (Ed25519, ML-DSA-65, and ML-DSA-87).
-#   3. Every published file is listed in SHA256SUMS and matches its SHA-256.
-#   4. The unpacked apt/dnf tarballs contain no traversal, absolute paths,
+#   4. Every published file is listed in SHA256SUMS and matches its SHA-256.
+#   5. The unpacked apt/dnf tarballs contain no traversal, absolute paths,
 #      symlinks, or unexpected roots.
-#   5. Every apt InRelease/Release.gpg, dnf repomd.xml.asc, and .rpm signature
+#   6. Every apt InRelease/Release.gpg, dnf repomd.xml.asc, and .rpm signature
 #      verifies against the release's verified kerosene-archive-keyring.gpg.
 #
 # Usage:
 #   stage_release.sh --version VER --out-dir DIR [--keys-dir DIR] [--base-url URL]
+#                    [--current-version VER | --current-version-url URL] [--allow-older]
 #   stage_release.sh --release-dir DIR --out-dir DIR [--keys-dir DIR]
+#                    [--release-version VER] [--current-version VER | --current-version-url URL]
+#                    [--allow-older]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 VERSION=""
 RELEASE_DIR=""
+RELEASE_VERSION=""
 OUT_DIR=""
 KEYS_DIR="$(cd "$SCRIPT_DIR/../keys" && pwd)"
 BASE_URL=""
+CURRENT_VERSION=""
+CURRENT_VERSION_URL=""
+ALLOW_OLDER=0
 VERIFY_SUMS_BIN=""
 VERIFY_KEYS_JSON=""
 
@@ -35,6 +44,9 @@ while [[ $# -gt 0 ]]; do
     --release-dir)
       [[ $# -ge 2 ]] || { echo "error: --release-dir requires a directory" >&2; exit 2; }
       RELEASE_DIR="$2"; shift 2 ;;
+    --release-version)
+      [[ $# -ge 2 ]] || { echo "error: --release-version requires a value" >&2; exit 2; }
+      RELEASE_VERSION="$2"; shift 2 ;;
     --out-dir)
       [[ $# -ge 2 ]] || { echo "error: --out-dir requires a directory" >&2; exit 2; }
       OUT_DIR="$2"; shift 2 ;;
@@ -44,6 +56,14 @@ while [[ $# -gt 0 ]]; do
     --base-url)
       [[ $# -ge 2 ]] || { echo "error: --base-url requires a URL" >&2; exit 2; }
       BASE_URL="$2"; shift 2 ;;
+    --current-version)
+      [[ $# -ge 2 ]] || { echo "error: --current-version requires a value" >&2; exit 2; }
+      CURRENT_VERSION="$2"; shift 2 ;;
+    --current-version-url)
+      [[ $# -ge 2 ]] || { echo "error: --current-version-url requires a URL" >&2; exit 2; }
+      CURRENT_VERSION_URL="$2"; shift 2 ;;
+    --allow-older)
+      ALLOW_OLDER=1; shift ;;
     --verify-sums-bin)
       [[ $# -ge 2 ]] || { echo "error: --verify-sums-bin requires a binary path" >&2; exit 2; }
       VERIFY_SUMS_BIN="$2"; shift 2 ;;
@@ -51,7 +71,7 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "error: --verify-keys-json requires a file path" >&2; exit 2; }
       VERIFY_KEYS_JSON="$2"; shift 2 ;;
     -h|--help)
-      sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *)
       echo "error: unknown option: $1" >&2
@@ -68,16 +88,57 @@ if [[ -z "$VERSION" && -z "$RELEASE_DIR" ]]; then
   echo "error: one of --version or --release-dir is required" >&2
   exit 2
 fi
+if [[ -n "$CURRENT_VERSION" && -n "$CURRENT_VERSION_URL" ]]; then
+  echo "error: pass either --current-version or --current-version-url, not both" >&2
+  exit 2
+fi
+
+valid_semver() {
+  [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]
+}
+
+# Returns 0 if version $1 is strictly lower than $2 using `sort -V`.
+# Pre-release '-' is mapped to '~' so 1.3.0-rc.1 sorts before 1.3.0.
+version_is_older() {
+  local a="${1//-/\~}"
+  local b="${2//-/\~}"
+  [[ "$a" != "$b" ]] && [[ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | head -n 1)" == "$a" ]]
+}
+
+check_not_downgrade() {
+  local target="$1"
+  local current="$2"
+  [[ -n "$current" ]] || return 0
+  if ! valid_semver "$current"; then
+    echo "error: invalid currently published version: $current" >&2
+    return 1
+  fi
+  if version_is_older "$target" "$current"; then
+    if [[ "$ALLOW_OLDER" -eq 1 ]]; then
+      echo "== Allowing downgrade from $current to $target (--allow-older)"
+    else
+      echo "error: refusing to publish version $target lower than currently published version $current (pass --allow-older to override)" >&2
+      return 1
+    fi
+  fi
+}
 
 if [[ -n "$VERSION" ]]; then
   VERSION="${VERSION#v}"
-  if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+  if ! valid_semver "$VERSION"; then
     echo "error: refusing untrusted version string: $VERSION" >&2
     exit 1
   fi
 fi
+if [[ -n "$RELEASE_VERSION" ]]; then
+  RELEASE_VERSION="${RELEASE_VERSION#v}"
+  if ! valid_semver "$RELEASE_VERSION"; then
+    echo "error: refusing untrusted --release-version string: $RELEASE_VERSION" >&2
+    exit 1
+  fi
+fi
 
-for tool in sha256sum tar gpgv rpm base64 sed; do
+for tool in sha256sum tar gpgv rpm base64 sed sort; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "error: required tool not found: $tool" >&2
     exit 1
@@ -86,6 +147,29 @@ done
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+
+if [[ -n "$CURRENT_VERSION_URL" ]]; then
+  command -v curl >/dev/null 2>&1 || { echo "error: curl not found" >&2; exit 1; }
+  echo "== Checking currently published version at $CURRENT_VERSION_URL"
+  VER_BODY="$WORK/current-version"
+  HTTP_CODE="$(curl -sSL -o "$VER_BODY" -w '%{http_code}' "$CURRENT_VERSION_URL")"
+  if [[ "$HTTP_CODE" == "404" ]]; then
+    echo "== No published version yet (HTTP 404); initial publish allowed"
+    CURRENT_VERSION=""
+  elif [[ "$HTTP_CODE" == "200" ]]; then
+    CURRENT_VERSION="$(tr -d '[:space:]' < "$VER_BODY")"
+    echo "== Currently published version: ${CURRENT_VERSION:-<empty>}"
+  else
+    echo "error: failed to fetch current published version from $CURRENT_VERSION_URL (HTTP $HTTP_CODE)" >&2
+    exit 1
+  fi
+fi
+
+# Early downgrade check before downloading release assets when target version is already known.
+EARLY_VER="${VERSION:-$RELEASE_VERSION}"
+if [[ -n "$EARLY_VER" && -n "$CURRENT_VERSION" ]]; then
+  check_not_downgrade "$EARLY_VER" "$CURRENT_VERSION"
+fi
 
 ASSETS=(
   SHA256SUMS
@@ -164,33 +248,58 @@ done
   done
 )
 
-# 3. Validate tar contents before extracting (no symlinks, hardlinks, absolute paths, or traversal).
+# 3. Validate tar contents before extracting: names come directly from `tar -tzf`
+#    (one exact path per line, safe with spaces), and entry types come from a
+#    separate `tar -tzvf` pass.
 check_tar_safe() {
   local archive="$1"
   local prefix="$2"
-  local listing
-  listing="$(tar -tzvf "$archive")"
-  [[ -n "$listing" ]] || { echo "error: empty archive $archive" >&2; return 1; }
+  local names_file="$WORK/tar-names.$$"
+  local verbose_file="$WORK/tar-verbose.$$"
+  tar -tzf "$archive" > "$names_file"
+  tar -tzvf "$archive" > "$verbose_file"
+
+  local name_count verbose_count
+  name_count="$(wc -l < "$names_file")"
+  verbose_count="$(wc -l < "$verbose_file")"
+  if [[ "$name_count" -eq 0 ]]; then
+    echo "error: empty archive $archive" >&2
+    rm -f "$names_file" "$verbose_file"
+    return 1
+  fi
+  if [[ "$name_count" -ne "$verbose_count" ]]; then
+    echo "error: refusing archive with embedded newlines in entry names: $archive" >&2
+    rm -f "$names_file" "$verbose_file"
+    return 1
+  fi
+
+  local line type_ch
   while IFS= read -r line; do
-    local mode="${line%% *}"
-    local type_ch="${mode:0:1}"
+    type_ch="${line:0:1}"
     if [[ "$type_ch" != "-" && "$type_ch" != "d" ]]; then
       echo "error: refusing non-regular/non-dir entry in $archive: $line" >&2
+      rm -f "$names_file" "$verbose_file"
       return 1
     fi
-    local path
-    path="$(printf '%s\n' "$line" | awk '{print $NF}')"
+  done < "$verbose_file"
+
+  local path
+  while IFS= read -r path; do
     case "$path" in
-      /*|*".."*|*"/./"*|"./"*)
+      ""|/*|..|../*|*/..|*/../*|.|./*|*/.|*/./*)
         echo "error: refusing unsafe path in $archive: $path" >&2
+        rm -f "$names_file" "$verbose_file"
         return 1 ;;
       "${prefix}"|"${prefix}/"*)
         ;;
       *)
         echo "error: refusing unexpected root path in $archive (expected ${prefix}/): $path" >&2
+        rm -f "$names_file" "$verbose_file"
         return 1 ;;
     esac
-  done <<< "$listing"
+  done < "$names_file"
+
+  rm -f "$names_file" "$verbose_file"
 }
 
 echo "== Checking and extracting apt/dnf repository archives"
@@ -204,7 +313,25 @@ tar --no-same-owner --no-same-permissions -C "$STAGE" -xzf "$FETCH_DIR/kerosene-
 install -m 0644 "$FETCH_DIR/kerosene-archive-keyring.gpg" "$STAGE/kerosene-archive-keyring.gpg"
 install -m 0644 "$FETCH_DIR/kerosene-archive-keyring.asc" "$STAGE/kerosene-archive-keyring.asc"
 
-# 4. Verify OpenPGP signatures of the unpacked apt and dnf trees against the verified keyring.
+# 4. Determine and verify the packaged version, and enforce the downgrade guard.
+shopt -s nullglob
+STAGED_DEBS=("$STAGE/apt/pool/main/k/kerosene"/kerosene_*.deb)
+shopt -u nullglob
+[[ "${#STAGED_DEBS[@]}" -gt 0 ]] || { echo "error: no .deb files found in apt/pool/main/k/kerosene" >&2; exit 1; }
+PKG_VER_RAW="$(basename "${STAGED_DEBS[0]}" | sed -n 's/^kerosene_\([^_]*\)-[0-9]*_[^_]*\.deb$/\1/p')"
+PKG_VER="${PKG_VER_RAW//\~/-}"
+if ! valid_semver "$PKG_VER"; then
+  echo "error: could not parse valid version from staged package $(basename "${STAGED_DEBS[0]}")" >&2
+  exit 1
+fi
+TARGET_VERSION="${EARLY_VER:-$PKG_VER}"
+if [[ -n "$EARLY_VER" && "$EARLY_VER" != "$PKG_VER" ]]; then
+  echo "error: requested version $EARLY_VER does not match staged package version $PKG_VER" >&2
+  exit 1
+fi
+check_not_downgrade "$TARGET_VERSION" "$CURRENT_VERSION"
+
+# 5. Verify OpenPGP signatures of the unpacked apt and dnf trees against the verified keyring.
 echo "== Verifying OpenPGP signatures on apt and dnf metadata and .rpms"
 gpgv --keyring "$STAGE/kerosene-archive-keyring.gpg" \
   "$STAGE/apt/dists/stable/Release.gpg" \
@@ -233,7 +360,8 @@ for arch in x86_64 aarch64; do
   done
 done
 
-# 5. Add minimal static landing page and .nojekyll, then commit into OUT_DIR.
+# 6. Write published version marker, .nojekyll, and minimal landing page, then commit into OUT_DIR.
+printf '%s\n' "$TARGET_VERSION" > "$STAGE/version"
 touch "$STAGE/.nojekyll"
 cat > "$STAGE/index.html" <<'EOF'
 <!doctype html>
@@ -274,4 +402,4 @@ EOF
 rm -rf "$OUT_DIR"
 mkdir -p "$(dirname "$OUT_DIR")"
 mv "$STAGE" "$OUT_DIR"
-echo "== Staged verified apt and dnf repositories into $OUT_DIR"
+echo "== Staged verified apt and dnf repositories (version $TARGET_VERSION) into $OUT_DIR"

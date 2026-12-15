@@ -134,6 +134,68 @@ test -f "$WORK/site-ok/kerosene-archive-keyring.gpg"
 test -f "$WORK/site-ok/kerosene-archive-keyring.asc"
 test -f "$WORK/site-ok/.nojekyll"
 test -f "$WORK/site-ok/index.html"
+[[ "$(cat "$WORK/site-ok/version")" == "1.3.0" ]]
+
+echo "== Testing stage_release.sh downgrade guard (refuses older without --allow-older, allows with --allow-older)"
+if "$STAGE_SCRIPT" \
+    --release-dir "$OUT_DIR" \
+    --current-version 1.4.0 \
+    --out-dir "$WORK/site-downgrade-refused" \
+    --verify-sums-bin "$RELEASE_BIN" \
+    --verify-keys-json "$WORK/release-public.json" 2>/dev/null; then
+  echo "FAIL: stage_release.sh allowed downgrade from 1.4.0 to 1.3.0 without --allow-older" >&2
+  exit 1
+fi
+test ! -e "$WORK/site-downgrade-refused"
+
+"$STAGE_SCRIPT" \
+  --release-dir "$OUT_DIR" \
+  --current-version 1.4.0 \
+  --allow-older \
+  --out-dir "$WORK/site-downgrade-allowed" \
+  --verify-sums-bin "$RELEASE_BIN" \
+  --verify-keys-json "$WORK/release-public.json"
+[[ "$(cat "$WORK/site-downgrade-allowed/version")" == "1.3.0" ]]
+
+"$STAGE_SCRIPT" \
+  --release-dir "$OUT_DIR" \
+  --current-version 1.2.0 \
+  --out-dir "$WORK/site-upgrade-ok" \
+  --verify-sums-bin "$RELEASE_BIN" \
+  --verify-keys-json "$WORK/release-public.json"
+[[ "$(cat "$WORK/site-upgrade-ok/version")" == "1.3.0" ]]
+
+echo "== Testing stage_release.sh check_tar_safe with spaces in entry names"
+SPACE_BAD="$WORK/space-bad"
+cp -a "$OUT_DIR" "$SPACE_BAD"
+mkdir -p "$WORK/unpack-space-bad"
+tar -C "$WORK/unpack-space-bad" -xzf "$SPACE_BAD/kerosene-apt-repo.tar.gz"
+# A path like "bad apt/evil" would have tricked `awk '{print $NF}'` into seeing "apt/evil".
+mkdir -p "$WORK/unpack-space-bad/bad apt"
+printf 'nope\n' > "$WORK/unpack-space-bad/bad apt/evil"
+tar --owner=0 --group=0 --numeric-owner -C "$WORK/unpack-space-bad" \
+  -czf "$SPACE_BAD/kerosene-apt-repo.tar.gz" apt "bad apt"
+(cd "$SPACE_BAD" && sha256sum kerosene-*.tar.gz kerosene_*.deb kerosene-*.rpm kerosene-archive-keyring.* > SHA256SUMS)
+"$RELEASE_BIN" sign-sums "$SPACE_BAD/SHA256SUMS" "$WORK/release.key" >/dev/null
+if "$STAGE_SCRIPT" --release-dir "$SPACE_BAD" --out-dir "$WORK/site-space-bad" \
+    --verify-sums-bin "$RELEASE_BIN" --verify-keys-json "$WORK/release-public.json" 2>/dev/null; then
+  echo "FAIL: stage_release.sh accepted archive entry with space outside apt/ prefix" >&2
+  exit 1
+fi
+test ! -e "$WORK/site-space-bad"
+
+SPACE_OK="$WORK/space-ok"
+cp -a "$OUT_DIR" "$SPACE_OK"
+mkdir -p "$WORK/unpack-space-ok"
+tar -C "$WORK/unpack-space-ok" -xzf "$SPACE_OK/kerosene-apt-repo.tar.gz"
+printf 'ok\n' > "$WORK/unpack-space-ok/apt/note with space.txt"
+tar --owner=0 --group=0 --numeric-owner -C "$WORK/unpack-space-ok" \
+  -czf "$SPACE_OK/kerosene-apt-repo.tar.gz" apt
+(cd "$SPACE_OK" && sha256sum kerosene-*.tar.gz kerosene_*.deb kerosene-*.rpm kerosene-archive-keyring.* > SHA256SUMS)
+"$RELEASE_BIN" sign-sums "$SPACE_OK/SHA256SUMS" "$WORK/release.key" >/dev/null
+"$STAGE_SCRIPT" --release-dir "$SPACE_OK" --out-dir "$WORK/site-space-ok" \
+  --verify-sums-bin "$RELEASE_BIN" --verify-keys-json "$WORK/release-public.json"
+test -f "$WORK/site-space-ok/apt/note with space.txt"
 
 echo "== Testing stage_release.sh refuses untrusted version inputs"
 for bad_ver in "../evil" "1.3.0;id" "v1.3.0/../../etc" "" "not-a-version"; do
