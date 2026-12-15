@@ -243,7 +243,10 @@
             required
           />
         </label>
-        <p class="muted">{t.browserSetupCodeHint}</p>
+        <p class="muted hint">
+          <!-- Commands go in <code> so the "--" in "--rm" is not drawn as a dash by the UI font. -->
+          {#each t.browserSetupCodeHint.split('`') as part, i}{#if i % 2}<code>{part}</code>{:else}{part}{/if}{/each}
+        </p>
         {#if error}<p class="error" role="alert">{error}</p>{/if}
         <div class="buttons">
           {#if alreadyCreated}
@@ -557,5 +560,10 @@
     .word-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
+  }
+  .hint code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.92em;
+    font-variant-ligatures: none;
   }
 </style>
