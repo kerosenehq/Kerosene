@@ -10,7 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -517,7 +517,17 @@ fn check_version(
         );
     }
 
-    match fetch_status(&url, &ca_path) {
+    // Right after `systemctl start`, the unit is active before the server has bound its
+    // sockets; give a local, active service a few seconds instead of reporting a false FAIL.
+    let retry_local = opts.url.is_none() && !in_docker && svc.is_some_and(|s| s.active_state == "active");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut status = fetch_status(&url, &ca_path);
+    while retry_local && status.is_err() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        status = fetch_status(&url, &ca_path);
+    }
+
+    match status {
         Ok((running, setup)) if running == BINARY_VERSION => {
             let mode = if setup { ", setup mode" } else { "" };
             Check::ok(
