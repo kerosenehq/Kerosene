@@ -12,7 +12,7 @@ and **RHEL/Rocky 9+** (`x86_64`, `aarch64`). `apt` and `dnf` verify every
 download against Kerosene's offline Ed25519 OpenPGP repository key before
 installing:
 
-- Repository OpenPGP key fingerprint: `TODO_REPLACE_WITH_40_HEX_OPENPGP_FINGERPRINT`
+- Repository OpenPGP key fingerprint: `E592B5CD9D60654D134E86DD26D3C75C3F5EB3F6`
   (see [docs/release-keys/README.md](release-keys/README.md))
 
 #### Debian / Ubuntu (`apt`)

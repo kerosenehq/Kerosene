@@ -65,8 +65,8 @@ OpenPGP key with a two-year expiry and no encryption subkeys.
 |---|---|
 | Public keyring (binary, for `apt`) | `docs/release-keys/kerosene-archive-keyring.gpg` |
 | Public keyring (armored, for `dnf`/`rpm`) | `docs/release-keys/kerosene-archive-keyring.asc` |
-| OpenPGP key fingerprint | `TODO_REPLACE_WITH_40_HEX_OPENPGP_FINGERPRINT` |
-| SHA-256 of `kerosene-archive-keyring.gpg` | `TODO_REPLACE_WITH_KEYRING_SHA256` |
+| OpenPGP key fingerprint | `E592B5CD9D60654D134E86DD26D3C75C3F5EB3F6` |
+| SHA-256 of `kerosene-archive-keyring.gpg` | `56c329c3104415d1491f05cbab9a49584dee75f5b2e837a6ea60d7cd238b5427` |
 
 Both public keyring files also ship as release assets and are listed in
 `SHA256SUMS`, so they are covered by the Ed25519 + ML-DSA-65 + ML-DSA-87

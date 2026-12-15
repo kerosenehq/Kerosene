@@ -18,7 +18,7 @@ For a complete step-by-step walkthrough — signed `apt`/`dnf` repositories, ver
 
 ### Debian / Ubuntu (`apt`)
 
-Supported: Debian 12+, Ubuntu 22.04+ (`amd64` and `arm64`). The package manager verifies every download against Kerosene's OpenPGP repository signing key (fingerprint: `TODO_REPLACE_WITH_40_HEX_OPENPGP_FINGERPRINT`, see [docs/release-keys/README.md](docs/release-keys/README.md)):
+Supported: Debian 12+, Ubuntu 22.04+ (`amd64` and `arm64`). The package manager verifies every download against Kerosene's OpenPGP repository signing key (fingerprint: `E592B5CD9D60654D134E86DD26D3C75C3F5EB3F6`, see [docs/release-keys/README.md](docs/release-keys/README.md)):
 
 ```sh
 curl -fsSL https://kerosenehq.github.io/packages/kerosene-archive-keyring.gpg \
