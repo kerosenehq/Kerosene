@@ -97,7 +97,7 @@ echo "== Creating throwaway Ed25519 OpenPGP key in temporary GNUPGHOME"
 export GNUPGHOME="$WORK/gnupg"
 mkdir -p "$GNUPGHOME"
 chmod 0700 "$GNUPGHOME"
-gpg --batch --passphrase '' --quick-generate-key "Kerosene Test Key <test@example.invalid>" ed25519 sign 2y
+gpg --batch --passphrase '' --quick-generate-key "Kerosene Test Key" ed25519 sign 2y
 FPR="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')"
 [[ -n "$FPR" ]]
 gpg --batch --export "$FPR" > "$WORK/throwaway-keyring.gpg"
