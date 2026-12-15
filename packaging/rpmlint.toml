@@ -1,0 +1,19 @@
+# rpmlint configuration for Kerosene binary RPMs (tested with rpmlint 2.x).
+# Every override below is intentional and documented:
+Filters = [
+    # CI builds unsigned packages (no private OpenPGP key in CI); release
+    # RPMs are signed offline by tools/sign_packages.sh and verified with
+    # `rpm --checksig`.
+    "no-signature",
+    # Fedora 40+ and RHEL/Rocky 9+ use SPDX license expressions
+    # (`AGPL-3.0-or-later`); Debian's rpmlint ships an older non-SPDX table.
+    "invalid-license AGPL-3.0-or-later",
+    # Fedora and RHEL/Rocky compress manual pages with gzip (.gz), not bzip2.
+    "manpage-not-compressed bz2",
+    # %post creates /var/lib/kerosene (0700, kerosene:kerosene) with install -d
+    # when absent so ownership and permissions are set atomically.
+    "dangerous-command-in-%post install",
+    # %postun removes /var/lib/kerosene ONLY when empty or verified setup-mode
+    # (no vault.header) via the shared is_setup_mode_dir rule from install.sh.
+    "dangerous-command-in-%postun rm",
+]

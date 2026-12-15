@@ -5,6 +5,7 @@
 
 [Unit]
 Description=Check Kerosene LAN listen addresses for changes
+Documentation=https://github.com/kerosenehq/kerosene
 After=network-online.target
 ConditionPathExists=/run/kerosene/listen.env
 

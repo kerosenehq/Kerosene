@@ -86,7 +86,7 @@ if [[ "$SKIP_LINT" -eq 0 ]]; then
   fi
   if command -v rpmlint >/dev/null 2>&1; then
     echo "== Running rpmlint on .rpm packages"
-    rpmlint "$OUT_DIR/kerosene-1.3.0-1.x86_64.rpm" "$OUT_DIR/kerosene-1.3.0-1.aarch64.rpm"
+    rpmlint -c "$ROOT/packaging/rpmlint.toml" "$OUT_DIR/kerosene-1.3.0-1.x86_64.rpm" "$OUT_DIR/kerosene-1.3.0-1.aarch64.rpm"
   else
     echo "== Skipping rpmlint (not installed)"
   fi

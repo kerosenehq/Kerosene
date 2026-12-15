@@ -87,9 +87,9 @@ BIN_STAGED="$WORK/kerosene"
 install -m 0755 "$BINARY" "$BIN_STAGED"
 HOST_ARCH="$(uname -m)"
 if [[ "$RPM_ARCH" == "$HOST_ARCH" ]] && command -v strip >/dev/null 2>&1; then
-  strip --strip-unneeded "$BIN_STAGED"
+  strip --strip-unneeded --remove-section=.comment --remove-section=.note "$BIN_STAGED"
 elif [[ "$RPM_ARCH" == "aarch64" ]] && command -v aarch64-linux-gnu-strip >/dev/null 2>&1; then
-  aarch64-linux-gnu-strip --strip-unneeded "$BIN_STAGED"
+  aarch64-linux-gnu-strip --strip-unneeded --remove-section=.comment --remove-section=.note "$BIN_STAGED"
 fi
 
 # Generate packaged systemd units directly from dist/ (never hand-edit a second copy).
@@ -113,6 +113,7 @@ if [[ "$BUILD_DEB" -eq 1 ]]; then
     "$DEB_ROOT/usr/lib/systemd/system" \
     "$DEB_ROOT/usr/lib/sysusers.d" \
     "$DEB_ROOT/usr/share/doc/kerosene" \
+    "$DEB_ROOT/usr/share/lintian/overrides" \
     "$DEB_ROOT/usr/share/man/man1"
 
   install -m 0755 "$BIN_STAGED" "$DEB_ROOT/usr/bin/kerosene"
@@ -147,6 +148,15 @@ kerosene (${DEB_VER}) stable; urgency=medium
 EOF
   } | gzip -9n > "$DEB_ROOT/usr/share/doc/kerosene/changelog.Debian.gz"
   chmod 0644 "$DEB_ROOT/usr/share/doc/kerosene/changelog.Debian.gz"
+
+  cat > "$DEB_ROOT/usr/share/lintian/overrides/kerosene" <<'EOF'
+# Upstream third-party repository package, not uploaded to Debian (no ITP bug).
+kerosene: initial-upload-closes-no-bugs
+# Kerosene requires systemd and packages are built directly with dpkg-deb
+# without debhelper; every systemctl call is guarded by /run/systemd/system.
+kerosene: maintainer-script-calls-systemctl
+EOF
+  chmod 0644 "$DEB_ROOT/usr/share/lintian/overrides/kerosene"
 
   INSTALLED_KB="$(du -sk "$DEB_ROOT/usr" | awk '{print $1}')"
   cat > "$DEB_ROOT/DEBIAN/control" <<EOF
@@ -199,7 +209,7 @@ case "$1" in
         if systemctl is-active --quiet kerosene.service 2>/dev/null; then
           systemctl restart kerosene.service || true
         fi
-        /usr/bin/kerosene doctor || true
+        kerosene doctor || true
       else
         echo "Run 'sudo kerosene setup' to configure and start Kerosene."
       fi
@@ -303,7 +313,9 @@ EOF
   find "$DEB_ROOT/usr" -type d -exec chmod 0755 {} +
 
   DEB_OUT="$OUT_DIR/kerosene_${DEB_VER}_${DEB_ARCH}.deb"
-  dpkg-deb --root-owner-group --build "$DEB_ROOT" "$DEB_OUT" >/dev/null
+  # Use xz compression (not Ubuntu 22.04's default zstd) so Debian 12+ and
+  # Ubuntu 22.04+ both unpack the archive cleanly.
+  dpkg-deb -Z xz --root-owner-group --build "$DEB_ROOT" "$DEB_OUT" >/dev/null
   echo "Built $DEB_OUT"
 fi
 
@@ -326,7 +338,9 @@ Version:        ${RPM_VER}
 Release:        1
 Summary:        Self-hosted end-to-end encrypted drive for files and photos
 License:        AGPL-3.0-or-later
+Group:          Applications/System
 URL:            https://github.com/kerosenehq/kerosene
+Packager:       kerosenehq <kerosenehq@users.noreply.github.com>
 AutoReqProv:    no
 Requires:       libc.so.6(GLIBC_2.34)(64bit)
 Requires:       libcrypto.so.3()(64bit)
@@ -336,10 +350,10 @@ Recommends:     avahi
 
 %description
 Kerosene is a self-hosted end-to-end encrypted drive for files and photos.
-The server stores only ciphertext and an encrypted index while your browser,
-mobile app, or CLI holds the keys.
+The server stores only encrypted data and an encrypted index while your
+browser, mobile app, or CLI holds the keys.
 
-After installing, run 'sudo kerosene setup' to configure and start the
+After installing, run 'kerosene setup' as root to configure and start the
 hardened systemd service.
 
 %install
