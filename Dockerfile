@@ -47,7 +47,7 @@ FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libssl3t64 libzstd1 \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --home-dir /var/lib/kerosene --shell /usr/sbin/nologin kerosene \
+    && useradd --uid 10001 --user-group --no-create-home --no-log-init --home-dir /var/lib/kerosene --shell /usr/sbin/nologin kerosene \
     && install -d -o kerosene -g kerosene -m 0700 /var/lib/kerosene
 
 COPY --from=fetch /tmp/kerosene /usr/local/bin/kerosene
