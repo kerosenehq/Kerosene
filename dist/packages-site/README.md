@@ -1,3 +1,12 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/banner-on-dark.png">
+  <img src="images/banner.png" alt="Kerosene packages" width="100%">
+</picture>
+
+</div>
+
 # Kerosene packages
 
 Signed `apt` and `dnf` repositories for
