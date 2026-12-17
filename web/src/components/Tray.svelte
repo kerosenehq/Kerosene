@@ -4,6 +4,20 @@
   import { uploads, type Transfer } from '../lib/uploads.svelte';
   import Icon from './Icon.svelte';
 
+  // The tray floats over the file list and Photos while uploads run: a drop
+  // that lands on it must upload like one on the list, not vanish.
+  let {
+    ondragenter,
+    ondragleave,
+    ondragover,
+    ondrop,
+  }: {
+    ondragenter?: (e: DragEvent) => void;
+    ondragleave?: (e: DragEvent) => void;
+    ondragover?: (e: DragEvent) => void;
+    ondrop?: (e: DragEvent) => void;
+  } = $props();
+
   let collapsed = $state(false);
 
   let items = $derived(uploads.items);
@@ -32,7 +46,7 @@
 </script>
 
 {#if items.length > 0}
-  <section class="tray" class:collapsed aria-label={t.transfers}>
+  <section class="tray" class:collapsed aria-label={t.transfers} {ondragenter} {ondragleave} {ondragover} {ondrop}>
     <div class="tray-head-wrap">
       <button type="button" class="tray-head" onclick={() => (collapsed = !collapsed)} aria-expanded={!collapsed}>
         <span class="tray-ring" aria-hidden="true">

@@ -71,6 +71,12 @@
     | { kind: 'search'; q: string };
   const HOME = api.home();
   const DRAG_TYPE = 'application/x-kerosene';
+  /** Set on every drag that starts on this page (the logo, a thumbnail, a
+   * row): the browser may offer it as a file, but it is not one to upload.
+   * A mark on the drag itself, not a page flag: dragend is lost when the
+   * dragged row leaves the DOM (a move reloads the list), and a flag left
+   * set would silently ignore every later drop from outside. */
+  const PAGE_DRAG_TYPE = 'application/x-kerosene-page';
 
   function readPref<T extends string>(key: string, fallback: T, allowed: readonly T[]): T {
     try {
@@ -441,13 +447,8 @@
       const target = e.target as HTMLElement;
       if (!target.closest('.menu-anchor') && !target.closest('.fab-wrap')) closeMenus();
     };
-    const onPageDragStart = () => (pageDrag = true);
-    // dragend can be lost when the dragged row is recycled out of the DOM,
-    // so a drop anywhere also ends it (after this page's own drop handlers).
-    const onPageDragEnd = () => setTimeout(() => (pageDrag = false));
-    document.addEventListener('dragstart', onPageDragStart);
-    document.addEventListener('dragend', onPageDragEnd);
-    document.addEventListener('drop', onPageDragEnd);
+    const onPageDragStart = (e: DragEvent) => e.dataTransfer?.setData(PAGE_DRAG_TYPE, '');
+    document.addEventListener('dragstart', onPageDragStart, true);
     window.addEventListener('popstate', onPop);
     document.addEventListener('click', onDocClick);
     uploads.onFileDone = (parent, addedAlbum) => {
@@ -477,9 +478,7 @@
     });
     return () => {
       window.removeEventListener('popstate', onPop);
-      document.removeEventListener('dragstart', onPageDragStart);
-      document.removeEventListener('dragend', onPageDragEnd);
-      document.removeEventListener('drop', onPageDragEnd);
+      document.removeEventListener('dragstart', onPageDragStart, true);
       document.removeEventListener('click', onDocClick);
       uploads.onFileDone = null;
       uploads.onAlbumAddFailed = null;
@@ -800,21 +799,25 @@
       if (ids.length) await moveItems(ids, folderId, folderName).catch((err) => toasts.error(err));
       return;
     }
-    if (pageDrag) return;
+    if (dt.types.includes(PAGE_DRAG_TYPE)) return;
+    // Read the items now: the browser empties dt once this handler returns.
     const entries = Array.from(dt.items)
       .map((i) => i.webkitGetAsEntry?.())
       .filter((x): x is FileSystemEntry => !!x);
-    if (entries.length) await uploadEntries(entries, folderId);
-    else await uploadFileList(Array.from(dt.files), folderId);
+    const files = Array.from(dt.files);
+    try {
+      if (entries.length) await uploadEntries(entries, folderId);
+      else await uploadFileList(files, folderId);
+    } catch (err) {
+      toasts.error(err);
+    }
   }
 
   let canDrop = $derived(currentFolder !== null || route.kind === 'photos' || route.kind === 'album');
-  /** A drag that started on this page (the logo, a thumbnail, a preview):
-   * the browser offers it as a file, but it is not one to upload. */
-  let pageDrag = false;
   /** Files dragged in from outside the page, to upload. */
   function outsideFiles(e: DragEvent): boolean {
-    return !pageDrag && !!e.dataTransfer?.types.includes('Files');
+    const types = e.dataTransfer?.types ?? [];
+    return types.includes('Files') && !types.includes(PAGE_DRAG_TYPE);
   }
   function onDragEnter(e: DragEvent) {
     if (!canDrop || !outsideFiles(e)) return;
@@ -839,10 +842,15 @@
       const entries = Array.from(dt.items)
         .map((i) => i.webkitGetAsEntry?.())
         .filter((x): x is FileSystemEntry => !!x);
-      await uploadToPhotos(
-        entries.length ? await entryFiles(entries) : Array.from(dt.files),
-        route.kind === 'album' ? route.id : undefined,
-      );
+      const files = Array.from(dt.files);
+      try {
+        await uploadToPhotos(
+          entries.length ? await entryFiles(entries) : files,
+          route.kind === 'album' ? route.id : undefined,
+        );
+      } catch (err) {
+        toasts.error(err);
+      }
       return;
     }
     if (currentFolder === null) return;
@@ -1795,7 +1803,7 @@
   </Viewer>
 {/if}
 
-<Tray />
+<Tray ondragenter={onDragEnter} ondragleave={onDragLeave} ondragover={onDragOver} ondrop={onDrop} />
 <Toasts />
 
 <style>

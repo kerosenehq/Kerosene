@@ -75,15 +75,20 @@ await session('desktop', { viewport: { width: 1440, height: 2800 } }, async (pag
   assert.ok(months.length >= 3, 'photos grouped by EXIF month');
   await page.screenshot({ path: `${out}/photos-01-timeline.png` });
 
-  console.log('- dropping on Photos: the PDF is skipped, the JPEG goes in');
+  // The JPEG lands on the upload tray, which floats over the timeline while
+  // uploads are listed: it must upload like a drop on the timeline itself.
+  console.log('- dropping on Photos: the PDF is skipped, the JPEG (dropped on the upload tray) goes in');
   const jpeg = [...readFileSync(media.find((f) => f.endsWith('.jpg')))];
+  await page.waitForSelector('.tray');
   await page.evaluate(
     ({ jpeg }) => {
-      const dt = new DataTransfer();
-      dt.items.add(new File(['%PDF-1.4'], 'report.pdf', { type: 'application/pdf' }));
-      dt.items.add(new File([new Uint8Array(jpeg)], 'IMG_0099.jpg', { type: 'image/jpeg' }));
-      const main = document.querySelector('.main');
-      for (const type of ['dragenter', 'dragover', 'drop']) main.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
+      const drop = (target, file) => {
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        for (const type of ['dragenter', 'dragover', 'drop']) target.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
+      };
+      drop(document.querySelector('.main'), new File(['%PDF-1.4'], 'report.pdf', { type: 'application/pdf' }));
+      drop(document.querySelector('.tray'), new File([new Uint8Array(jpeg)], 'IMG_0099.jpg', { type: 'image/jpeg' }));
     },
     { jpeg },
   );

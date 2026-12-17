@@ -79,8 +79,19 @@ class UploadManager {
     return this.items.filter((t) => t.active).length;
   }
 
+  /** The batch being added. Batches take turns: one conflict dialog at a
+   * time, or a second drop's question would replace the first's and leave
+   * that batch waiting for an answer that never comes. */
+  private adding: Promise<void> = Promise.resolve();
+
   /** Queues files, asking first about names already taken. */
-  async add(files: { file: File; parent: Id; album?: Id }[]): Promise<void> {
+  add(files: { file: File; parent: Id; album?: Id }[]): Promise<void> {
+    const turn = this.adding.then(() => this.addNow(files));
+    this.adding = turn.catch(() => {});
+    return turn;
+  }
+
+  private async addNow(files: { file: File; parent: Id; album?: Id }[]): Promise<void> {
     const taken = new Map<Id, Map<string, Id>>();
     const existing = async (parent: Id): Promise<Map<string, Id>> => {
       let m = taken.get(parent);
