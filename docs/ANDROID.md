@@ -79,7 +79,7 @@ Rust core (`crates/kerosene-mobile` via UniFFI).
 ## Building & installing locally
 
 One-time toolchain setup (installs JDK 21, Android SDK 35, NDK r27c,
-Gradle 8.10.2, `cargo-ndk`, and `aarch64-linux-android` under `~/Android`
+Gradle 8.14.9, `cargo-ndk`, and `aarch64-linux-android` under `~/Android`
 with no root needed):
 
 ```sh

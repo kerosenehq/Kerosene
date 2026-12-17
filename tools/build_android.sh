@@ -26,7 +26,7 @@ export ANDROID_HOME="${ANDROID_HOME:-$ANDROID_ROOT/Sdk}"
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.2.12479018}"
 export PATH="$JAVA_HOME/bin:$HOME/.cargo/bin:$PATH"
 
-GRADLE_BIN="${GRADLE_BIN:-$ANDROID_ROOT/gradle-8.10.2/bin/gradle}"
+GRADLE_BIN="${GRADLE_BIN:-$ANDROID_ROOT/gradle-8.14.9/bin/gradle}"
 if [[ -x "$ROOT/android/gradlew" ]]; then
   GRADLE_CMD="$ROOT/android/gradlew"
 elif [[ -x "$GRADLE_BIN" ]]; then

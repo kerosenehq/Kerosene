@@ -61,12 +61,14 @@ fi
 
 rustup target add aarch64-linux-android
 
-GRADLE_VER="8.10.2"
+GRADLE_VER="8.14.9"
+GRADLE_SHA256="a74b0d619ee5e00f660528209c00d653b176ff2bdd98f449573c5817c74cb8ff"
 GRADLE_DIR="$ANDROID_ROOT/gradle-$GRADLE_VER"
 if [[ ! -x "$GRADLE_DIR/bin/gradle" ]]; then
   echo "== Downloading Gradle $GRADLE_VER into $GRADLE_DIR"
   TMP_GR="$ANDROID_ROOT/gradle.zip"
   curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip" -o "$TMP_GR"
+  echo "$GRADLE_SHA256  $TMP_GR" | sha256sum -c --quiet -
   rm -rf "$GRADLE_DIR"
   unzip -q "$TMP_GR" -d "$ANDROID_ROOT"
   rm -f "$TMP_GR"

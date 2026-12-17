@@ -223,7 +223,7 @@ jobs:
           save-if: ${{ env.SAVE_CACHE }}
       - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: "8.10.2"
+          gradle-version: "8.14.9"
           cache-read-only: ${{ env.SAVE_CACHE != 'true' }}
       # kerosene-mobile's host tests and lints run in the check job.
       - name: Cross-compile libkerosene_mobile.so & generate UniFFI Kotlin bindings
