@@ -5,17 +5,28 @@ with your computers and phone backing up photos end to end.
 
 ## 1. Install Kerosene
 
-### Option A: Signed `apt` or `dnf` repository (recommended)
+Kerosene runs on Linux (kernel 5.13+ for Landlock filesystem sandboxing; 6.7+
+also restricts TCP ports). Pick **one** of these, then go to
+[section 2](#2-create-your-vault-in-the-browser):
 
-Supported: **Debian 12+**, **Ubuntu 22.04+** (`amd64`, `arm64`), **Fedora 40+**,
-and **RHEL/Rocky 9+** (`x86_64`, `aarch64`). `apt` and `dnf` verify every
-download against Kerosene's offline Ed25519 OpenPGP repository key before
-installing:
+| Your server | Use |
+|---|---|
+| Debian 12+, Ubuntu 22.04+, Fedora 40+, RHEL/Rocky 9+ | [`apt` or `dnf`](#apt-or-dnf-recommended) (recommended) |
+| Another Linux distribution with systemd | [Release tarball](#release-tarball-installsh) |
+| Docker on Linux | [Docker](#docker) |
 
-- Repository OpenPGP key fingerprint: `E592B5CD9D60654D134E86DD26D3C75C3F5EB3F6`
-  (see [docs/release-keys/README.md](release-keys/README.md))
+`apt`, `dnf` and the tarball run Kerosene as a systemd service, which has the
+strongest sandbox.
 
-#### Debian / Ubuntu (`apt`)
+### `apt` or `dnf` (recommended)
+
+Packages are built for `amd64`/`x86_64` and `arm64`/`aarch64`. `apt` and `dnf`
+verify every download against Kerosene's OpenPGP repository key. Check that the
+fingerprint you are shown is
+`E592B5CD9D60654D134E86DD26D3C75C3F5EB3F6`
+(see [docs/release-keys/README.md](release-keys/README.md)).
+
+**Debian / Ubuntu:**
 
 ```sh
 curl -fsSL https://kerosenehq.github.io/packages/kerosene-archive-keyring.gpg \
@@ -24,9 +35,10 @@ gpg --show-keys --with-fingerprint /usr/share/keyrings/kerosene-archive-keyring.
 echo "deb [signed-by=/usr/share/keyrings/kerosene-archive-keyring.gpg] https://kerosenehq.github.io/packages/apt stable main" \
   | sudo tee /etc/apt/sources.list.d/kerosene.list
 sudo apt update && sudo apt install kerosene
+sudo kerosene setup
 ```
 
-#### Fedora / RHEL / Rocky (`dnf`)
+**Fedora / RHEL / Rocky:**
 
 ```sh
 sudo tee /etc/yum.repos.d/kerosene.repo <<'EOF'
@@ -39,48 +51,32 @@ repo_gpgcheck=1
 gpgkey=https://kerosenehq.github.io/packages/kerosene-archive-keyring.asc
 EOF
 sudo dnf install kerosene
-```
-
-Installing the package creates the `kerosene` system user (via `sysusers.d`)
-and installs `/usr/bin/kerosene` and the hardened systemd units in
-`/usr/lib/systemd/system/`. It does **not** start the service automatically.
-
-Next, run:
-
-```sh
 sudo kerosene setup
 ```
 
-`kerosene setup` detects your private LAN address(es), checks for a host mDNS
-responder (offering to restrict `avahi-daemon`'s `allow-interfaces`), enables
-`kerosene.service` and `kerosene-listen-check.timer`, starts Kerosene in
-browser setup mode, prints the setup link, QR code, and one-time setup code,
-and finishes with `kerosene doctor`. Pass `--init` to create the vault in the
-terminal instead, `--listen HOST:PORT` to pin explicit addresses, or
-`--tailscale` to also bind your Tailscale IPv6 address.
+The package does not start anything by itself. `kerosene setup` finds your
+private LAN address(es), starts Kerosene, prints a setup link, a QR code and a
+one-time setup code, and finishes with `kerosene doctor`. Useful options:
 
-- **Upgrades:** `sudo apt upgrade` or `sudo dnf upgrade` reloads systemd,
-  restarts `kerosene.service` only if it was running, and runs
-  `kerosene doctor`. It never touches `/var/lib/kerosene`.
-- **Removal:** `sudo apt remove kerosene` stops and disables the service and
-  timer and keeps `/var/lib/kerosene`. `sudo apt purge kerosene` and
-  `sudo dnf remove kerosene` also keep `/var/lib/kerosene` whenever it holds a
-  vault (printing the exact `sudo rm -rf /var/lib/kerosene` command), and
-  remove `/var/lib/kerosene` automatically only if it is empty or still in
-  setup mode.
-- **Switching from an `install.sh` install:** `/etc/systemd/system/kerosene.service`
-  and `/usr/local/bin/kerosene` from `install.sh` override the packaged unit
-  and binary. Remove them without touching your vault, then run setup:
+- `--init`: create the vault in the terminal instead of the browser.
+- `--listen HOST:PORT`: use a fixed address instead of automatic detection.
+- `--tailscale`: also listen on this machine's Tailscale IPv6 address.
 
-  ```sh
-  sudo ./install.sh --uninstall   # keeps /var/lib/kerosene
-  sudo kerosene setup
-  ```
+**Upgrading:** `sudo apt update && sudo apt upgrade` or `sudo dnf upgrade`. The
+service is restarted only if it was running (which locks the vault), and
+`/var/lib/kerosene` is never touched.
 
-### Option B: Download and verify a release tarball (`install.sh`)
+**Switching from an `install.sh` install:** the files `install.sh` placed in
+`/etc/systemd/system` and `/usr/local/bin` override the packaged ones. Run
+`sudo ./install.sh --uninstall` (keeps your vault), install the package, then
+run `sudo kerosene setup`.
 
-Download the Linux release tarball for your architecture (`x86_64` or `arm64`),
-`SHA256SUMS`, and `SHA256SUMS.sig` from
+### Release tarball (`install.sh`)
+
+#### Download
+
+Get the tarball for your architecture (`x86_64` or `arm64`), `SHA256SUMS`, and
+`SHA256SUMS.sig` from
 [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.3.0):
 
 ```sh
@@ -90,7 +86,10 @@ curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.3.0/SHA256
 curl -fLO https://github.com/kerosenehq/kerosene/releases/download/v1.3.0/SHA256SUMS.sig
 ```
 
-### First install (no trusted binary yet)
+#### Verify a first download
+
+If Kerosene 1.2.0 or later is already installed, skip to
+[Upgrade](#upgrade-a-tarball-install).
 
 Verify `SHA256SUMS.sig` with stock OpenSSL against the three public keys in
 [`docs/release-keys/`](release-keys/README.md) before unpacking anything.
@@ -137,11 +136,23 @@ all three before unpacking on Ubuntu 24.04, run the commands above inside a
 `debian:trixie-slim` container (see [docs/release-keys/README.md](release-keys/README.md)),
 or verify with `kerosene verify-release` once Kerosene is installed.
 
-### Upgrading from an existing install
+#### Install
 
-From **Kerosene 1.2.0 or later**, use your already-installed binary before
-unpacking anything from the new release. It checks all three signatures against
-the release public keys compiled into it, then checks the tarball digest:
+```sh
+tar -xf kerosene-v1.3.0-linux-x86_64.tar.gz
+cd kerosene-v1.3.0-linux-x86_64
+sudo ./install.sh --browser-setup
+```
+
+This installs the binary and the systemd service, then does the same steps as
+`kerosene setup` above. Without `--browser-setup`, it creates the vault in the
+terminal and prints the 24-word recovery phrase once.
+
+#### Upgrade a tarball install
+
+From **Kerosene 1.2.0 or later**, verify the download with your
+already-installed binary before unpacking it. It checks all three signatures
+against the release keys compiled into it, then the tarball's checksum:
 
 ```sh
 kerosene verify-release SHA256SUMS SHA256SUMS.sig kerosene-v1.3.0-linux-x86_64.tar.gz
@@ -150,62 +161,10 @@ cd kerosene-v1.3.0-linux-x86_64
 sudo ./install.sh --upgrade
 ```
 
-(Upgrades from `1.1.0` use the OpenSSL check above because `1.1.0` did not ship
-`verify-release`.)
+Version `1.1.0` has no `verify-release`: use the OpenSSL check
+[above](#verify-a-first-download), then run the last three commands.
 
-## 2. Install the server
-
-Kerosene runs on Linux (kernel 5.13+ for Landlock filesystem sandboxing; 6.7+
-also restricts TCP ports). Choose **systemd** (recommended, strongest sandbox)
-or **Docker**.
-
-### Option A: Linux with systemd (recommended)
-
-Unpack the verified tarball and run `install.sh`.
-
-To create your vault in the browser, pass `--browser-setup`:
-
-```sh
-tar -xf kerosene-v1.3.0-linux-x86_64.tar.gz
-cd kerosene-v1.3.0-linux-x86_64
-sudo ./install.sh --browser-setup
-```
-
-If you prefer to create the vault directly in the terminal instead, omit
-`--browser-setup` (`sudo ./install.sh` runs `kerosene init`, prints the 24-word
-recovery phrase once, starts the service, and finishes with `kerosene doctor`).
-
-`install.sh` creates the `kerosene` system user, installs the binary, hardened
-systemd service, and `kerosene-listen-check.timer`, binds `127.0.0.1:8443` plus
-your detected private LAN address(es) at each start via
-`kerosene detect-listen` (or pin explicit addresses with
-`--listen 192.168.1.20:8443`), checks for a host mDNS responder, enables and
-starts `kerosene.service`, prints the `https://<hostname>.local:8443` setup
-link and QR code (with the LAN IP as a fallback), and runs `kerosene doctor`.
-
-- **mDNS responder for `.local`:** Kerosene stays free of UDP, so the host
-  needs `avahi-daemon` (or `systemd-resolved` with `MulticastDNS=yes`) for
-  `https://<hostname>.local:8443` to resolve on your LAN. `install.sh` checks
-  for one and prints the install/enable command if missing (it never installs
-  packages itself). When `avahi-daemon` is active, `install.sh` asks to set
-  `allow-interfaces=<lan-iface>` (or pass `--configure-avahi` /
-  `--no-configure-avahi`) after backing up `/etc/avahi/avahi-daemon.conf`, so
-  Docker or VPN addresses are not published for the `.local` name.
-- **Surviving DHCP IP changes:** `kerosene-listen-check.timer` runs every 60 s
-  outside the sandbox and restarts `kerosene.service` only when the host's
-  private IP changes (which locks the vault). Devices using
-  `https://<hostname>.local:8443` keep connecting without re-trusting the CA.
-  If your network blocks mDNS, use the fallback IP line shown under the QR code
-  (and set a DHCP reservation on your router).
-- Allow `8443/tcp` from your LAN on the host firewall (for example
-  `sudo ufw allow from 192.168.1.0/24 to any port 8443 proto tcp`).
-- To remove Kerosene later without deleting your vault:
-  `sudo ./install.sh --uninstall` (stops/disables the service and timer,
-  removes the binary and units, and restores any backed-up
-  `/etc/avahi/avahi-daemon.conf`; add `--purge` to delete the data directory
-  and `kerosene` user as well, after confirming the path).
-
-### Option B: Docker (Linux)
+### Docker
 
 Download [`compose.yaml`](../compose.yaml), pull the image, start the server in
 setup mode on your machine's LAN IP, and print the one-time setup code and QR
@@ -222,9 +181,53 @@ Putting `KEROSENE_LISTEN=192.168.1.20:8443` in a `.env` file next to
 [docs/DOCKER.md](DOCKER.md) for image verification, building from `Dockerfile`,
 and the security differences compared with systemd.
 
-## 3. Create your vault in the browser
+### Network: name, address and firewall
 
-If you ran `install.sh --browser-setup` or started Docker without `init`,
+The firewall rule applies to every install. The other two points are for the
+`apt`, `dnf` and tarball installs; for Docker, see [docs/DOCKER.md](DOCKER.md).
+
+- **Firewall:** allow `8443/tcp` from your LAN, or your other devices cannot
+  connect. Use your own subnet in place of `192.168.1.0/24`:
+
+  ```sh
+  # ufw (Ubuntu, Debian)
+  sudo ufw allow from 192.168.1.0/24 to any port 8443 proto tcp
+
+  # firewalld (Fedora, RHEL, Rocky)
+  sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.1.0/24" port port="8443" protocol="tcp" accept'
+  sudo firewall-cmd --reload
+  ```
+
+- **The `.local` name:** devices reach Kerosene at
+  `https://<hostname>.local:8443`. Kerosene itself uses no UDP, so the server
+  needs `avahi-daemon` (or `systemd-resolved` with `MulticastDNS=yes`) to
+  answer for that name. Setup checks for one and prints the command to install
+  or enable it if it is missing. If `avahi-daemon` is active, setup offers to
+  limit it to your LAN interface, so Docker or VPN addresses are not published
+  for the name; it backs up `/etc/avahi/avahi-daemon.conf` first. Answer in
+  advance with `--configure-avahi` or `--no-configure-avahi`.
+- **When the server's IP address changes:** `kerosene-listen-check.timer` checks
+  every 60 s and restarts Kerosene on the new address, which locks the vault.
+  Devices using the `.local` name keep connecting without trusting anything
+  again. If your network blocks mDNS, use the fallback IP address shown under
+  the QR code and reserve that address on your router.
+
+### Removing Kerosene
+
+- **`apt` / `dnf`:** `sudo apt remove kerosene` stops and disables the service and
+  timer and keeps `/var/lib/kerosene`. `sudo apt purge kerosene` and
+  `sudo dnf remove kerosene` also keep `/var/lib/kerosene` whenever it holds a
+  vault (printing the exact `sudo rm -rf /var/lib/kerosene` command), and
+  remove `/var/lib/kerosene` automatically only if it is empty or still in
+  setup mode.
+- **Tarball:** `sudo ./install.sh --uninstall` removes the service, the timer
+  and the binary, restores any backed-up `/etc/avahi/avahi-daemon.conf`, and
+  keeps your vault. Add `--purge` to delete the vault and the `kerosene` user
+  too, after confirming the path.
+
+## 2. Create your vault in the browser
+
+After `kerosene setup`, `install.sh --browser-setup` or a first Docker start,
 Kerosene is running in **setup mode**. It has generated a local TLS certificate
 authority and a 128-bit one-time setup code (`DATA/setup-code`, mode `0600`,
 never written to logs or the journal).
@@ -242,8 +245,9 @@ docker compose run --rm cli setup-code
 
 1. **Open the setup link** (or scan the QR code). Because the browser does not
    trust Kerosene's local CA yet, either install the CA first on `/setup`
-   (step 4 below) or click through the browser warning for this first visit and
-   compare the displayed **Certificate fingerprint** against the one printed by
+   ([section 3](#3-trust-the-local-ca-on-each-device)) or click through the
+   browser warning for this first visit and compare the displayed
+   **Certificate fingerprint** against the one printed by
    `kerosene setup-code`. If they do not match, stop immediately.
 2. **Enter the one-time setup code** (pre-filled automatically if you followed
    the link from `setup-code`, and scrubbed from the URL bar right away).
@@ -265,7 +269,7 @@ Once setup finishes, `DATA/setup-code` is deleted and all `/api/setup` endpoints
 return `404`. A vault created in the browser has the exact same on-disk format
 as one created with `kerosene init` and opens directly with the `kerosene` CLI.
 
-## 4. Trust the local CA on each device
+## 3. Trust the local CA on each device
 
 Kerosene serves HTTPS using its own local certificate authority whose private
 key was deleted immediately after signing the server certificate. Trusting that
@@ -300,7 +304,7 @@ QR code and shows short numbered steps for your device:
 For manual certificate installation without helpers, see
 [docs/DEVICES.md](DEVICES.md).
 
-## 5. Set up the Android app and phone photo backup
+## 4. Set up the Android app and phone photo backup
 
 1. Download `kerosene-v1.3.0-android.apk` from
    [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.3.0) (or
@@ -315,7 +319,7 @@ For manual certificate installation without helpers, see
    **Background camera-roll backup** so new photos are encrypted on your phone
    and uploaded to the server's drop box even while the vault is locked.
 
-## 6. Install Kerosene Verify on desktop browsers
+## 5. Install Kerosene Verify on desktop browsers
 
 Because a browser loads the web app from the server it protects you from,
 install the **Kerosene Verify** extension from
@@ -332,7 +336,7 @@ file against the Ed25519 + ML-DSA-65/87 release manifest before the browser
 executes it. You can also see the server version and web app version anytime
 under **Settings**.
 
-## 7. Configure backups
+## 6. Configure backups
 
 Keep encrypted backups on a separate disk or network share (mounted before
 Kerosene starts):
@@ -350,7 +354,7 @@ Kerosene starts):
 - **Verify periodically**: run `kerosene backup verify /mnt/backup --deep` to
   check hybrid signatures, the rollback counter, and decrypt every chunk.
 
-## 8. Check your installation with `kerosene doctor`
+## 7. Check your installation with `kerosene doctor`
 
 Run `kerosene doctor` anytime (after install, after an upgrade, or when
 something stops connecting). It reads and prints nothing secret and exits `1`
@@ -371,7 +375,7 @@ locked memory (`RLIMIT_MEMLOCK`), kernel Landlock ABI, free disk space, backup
 freshness/signatures, and whether the installed systemd unit matches the
 release.
 
-## 9. Reach Kerosene away from home
+## 8. Reach Kerosene away from home
 
 Kerosene drops connections from public IP addresses before the TLS handshake.
 **Do not expose it with port forwarding or a reverse proxy** (a reverse proxy
@@ -382,9 +386,9 @@ Instead, join your home network over a VPN:
 
 - **WireGuard** on a private RFC 1918 (`10.x` / `192.168.x`) or IPv6 ULA
   (`fd00::/8`) subnet.
-- **Tailscale over IPv6 (`fd7a:...`)**: pass `--tailscale` to `install.sh` (or
-  add `--listen '[fd7a:...]:8443'` and order the unit after
-  `tailscaled.service`).
+- **Tailscale over IPv6 (`fd7a:...`)**: pass `--tailscale` to
+  `kerosene setup` or `install.sh` (or add `--listen '[fd7a:...]:8443'` and
+  order the unit after `tailscaled.service`).
 
 Full VPN instructions are in [section 7 of docs/DEVICES.md](DEVICES.md#7-away-from-home).
 

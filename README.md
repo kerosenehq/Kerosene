@@ -63,7 +63,7 @@ Download the Linux release tarball (`x86_64` or `arm64`), `SHA256SUMS`, and `SHA
   sudo ./install.sh --upgrade
   ```
 
-- **First install (and upgrades from 1.1.0):** verify `SHA256SUMS.sig` with stock OpenSSL against [`docs/release-keys/`](docs/release-keys/README.md) (see [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md#1-download-and-verify-a-release) for exact Debian 13 and Ubuntu 24.04 commands), then unpack and run `sudo ./install.sh` (terminal `init`) or `sudo ./install.sh --browser-setup` (create the vault in the browser). On a first install, these PEM keys come from the same GitHub repository as the tarball, so compare their SHA-256 fingerprints out of band if you have another copy:
+- **First install (and upgrades from 1.1.0):** verify `SHA256SUMS.sig` with stock OpenSSL against [`docs/release-keys/`](docs/release-keys/README.md) (see [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md#verify-a-first-download) for exact Debian 13 and Ubuntu 24.04 commands), then unpack and run `sudo ./install.sh` (terminal `init`) or `sudo ./install.sh --browser-setup` (create the vault in the browser). On a first install, these PEM keys come from the same GitHub repository as the tarball, so compare their SHA-256 fingerprints out of band if you have another copy:
 
   | Key file | SHA-256 |
   |---|---|
@@ -77,7 +77,7 @@ Prefer Docker on Linux? Start in browser setup mode with [`compose.yaml`](compos
 
 ## First steps
 
-1. **Create or unlock your vault:** if you used `--browser-setup` or Docker, open the link/QR from `kerosene setup-code` to create the vault in your browser and save your 24-word recovery phrase; otherwise open the URL printed by `install.sh` and unlock with your `init` password.
+1. **Create or unlock your vault:** if you used `kerosene setup`, `install.sh --browser-setup` or Docker, open the setup link or QR code it printed (`sudo kerosene setup-code`, or `docker compose run --rm cli setup-code`, shows it again) to create the vault in your browser and save your 24-word recovery phrase; if you created the vault in the terminal, open the printed URL and unlock with your password.
 2. **Trust the local CA on each device:** use the setup page's Apple `.mobileconfig` profile (iPhone/iPad/macOS), `kerosene trust` on Linux, or the native Android APK ([docs/ANDROID.md](docs/ANDROID.md), no OS CA setup needed). See [docs/DEVICES.md](docs/DEVICES.md).
 3. **Install Kerosene Verify** from [Releases](https://github.com/kerosenehq/kerosene/releases/tag/v1.3.0) on desktop browsers (Firefox `.xpi` or Chromium unpacked `.zip`) to verify web app release signatures before code runs.
 4. **Configure backups and run `sudo kerosene doctor`** to verify your installation — full walkthrough in [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md).
