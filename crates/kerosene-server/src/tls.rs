@@ -70,11 +70,24 @@ fn err(e: impl std::fmt::Display) -> TlsError {
     TlsError(e.to_string())
 }
 
-/// This machine's `.local` mDNS hostname (e.g. `nas.local`), read from
-/// `/proc/sys/kernel/hostname`, or `None` if unavailable or `localhost`.
+/// The kernel host name, via gethostname(2) rather than
+/// `/proc/sys/kernel/hostname`: kerosene.service runs with `ProcSubset=pid`,
+/// which hides `/proc/sys`, and a certificate created there (browser setup,
+/// packages) would otherwise lack `<hostname>.local`.
+fn kernel_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: buf is writable for buf.len() bytes; gethostname writes at most that many.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0)?;
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+/// This machine's `.local` mDNS hostname (e.g. `nas.local`), or `None` if
+/// unavailable or `localhost`.
 pub fn host_local_name() -> Option<String> {
-    let raw = fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
-    normalize_local_name(&raw)
+    normalize_local_name(&kernel_hostname()?)
 }
 
 /// Normalizes a hostname into `<host>.local`, returning `None` for empty or
@@ -130,7 +143,7 @@ pub fn default_names() -> Vec<String> {
     names.insert("localhost".to_owned());
     names.insert("127.0.0.1".to_owned());
     names.insert("::1".to_owned());
-    if let Ok(host) = fs::read_to_string("/proc/sys/kernel/hostname") {
+    if let Some(host) = kernel_hostname() {
         let host = host.trim();
         if !host.is_empty() && host != "localhost" {
             names.insert(host.to_owned());
@@ -425,6 +438,14 @@ pub fn server_config(data_dir: &Path) -> Result<Arc<ServerConfig>, TlsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_hostname_matches_proc() {
+        let Ok(proc) = fs::read_to_string("/proc/sys/kernel/hostname") else {
+            return;
+        };
+        assert_eq!(kernel_hostname().as_deref(), Some(proc.trim()));
+    }
 
     #[test]
     fn cert_validity_parses_generated_ca_and_leaf() {

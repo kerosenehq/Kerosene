@@ -79,6 +79,13 @@ if sudo journalctl -u kerosene --no-pager -o cat | grep -qF "$code"; then
   echo "FAIL: setup code in the journal"; exit 1
 fi
 echo "setup mode on, setup-code file 0600, listen.env 644, timer active, code not in the journal"
+# The service creates this certificate inside its sandbox (ProcSubset=pid
+# hides /proc/sys); it must still cover <hostname>.local.
+host_local="$(uname -n)"; host_local="${host_local%.local}.local"
+if [[ "$host_local" != localhost.local ]]; then
+  sudo grep -qxiF "$host_local" "$DATA/tls/names.txt" || { echo "FAIL: certificate lacks $host_local"; exit 1; }
+  echo "setup-mode certificate covers $host_local"
+fi
 
 echo "== --purge with a wrong confirmation aborts"
 if echo nope | sudo "$ROOT/dist/install.sh" --uninstall --purge > /dev/null 2>&1; then
