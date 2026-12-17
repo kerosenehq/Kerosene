@@ -197,7 +197,9 @@ assert r["docker"] is True, r
 ids = {c["id"]: c["status"] for c in r["checks"]}
 assert "service" not in ids and "unit_file" not in ids, f"systemd checks should be skipped in Docker: {ids}"
 assert ids["version"] == "OK", ids
-assert ids["addresses"] == "OK", ids
+# The test server listens on loopback only, which doctor must warn about.
+addresses = next(c for c in r["checks"] if c["id"] == "addresses")
+assert addresses["status"] == "WARN" and "loopback only" in addresses["message"], addresses
 assert ids["cert_expiry"] == "OK", ids
 assert ids["memlock"] == "OK", ids
 assert ids["landlock"] in ("OK", "WARN"), ids
