@@ -420,11 +420,12 @@ Each entry below corresponds to a check reported by `kerosene doctor`:
   `<hostname>.local`. Either change the hostname back, or run
   `sudo kerosene --data /var/lib/kerosene tls renew` (every device must trust
   the new CA afterwards).
-- **`mdns` (`WARN`)** — `<hostname>.local` did not resolve on this host, or
-  resolved to an extra address Kerosene does not listen on (such as an IPv6
-  link-local or `docker0` address). Install/enable `avahi-daemon` (plus
-  `libnss-mdns` / `nss-mdns` so this host can resolve `.local` itself) or
-  enable `MulticastDNS=yes` in `systemd-resolved`, and set
+- **`mdns` (`WARN`)** — No mDNS responder is running (so other devices cannot
+  resolve `<hostname>.local`, even if this host can), the name did not resolve
+  on this host, or it resolved to an extra address Kerosene does not listen on
+  (such as an IPv6 link-local or `docker0` address). Install/enable
+  `avahi-daemon` (plus `libnss-mdns` / `nss-mdns` so this host can resolve
+  `.local` itself) or enable `MulticastDNS=yes` in `systemd-resolved`, and set
   `allow-interfaces=<lan-iface>` under `[server]` in
   `/etc/avahi/avahi-daemon.conf`. Devices on networks without mDNS can still
   use the IP fallback line shown under the setup QR code.

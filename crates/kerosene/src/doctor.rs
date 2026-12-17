@@ -14,6 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::setup::{MdnsResponder, RESOLVED_CONF, detect_mdns_responder};
+
 const BINARY_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SHIPPED_UNIT: &str = include_str!("../../../dist/kerosene.service");
 const ETC_UNIT_PATH: &str = "/etc/systemd/system/kerosene.service";
@@ -765,7 +767,15 @@ fn check_mdns(listen_addrs: &[SocketAddr]) -> Check {
         );
     };
     let resolved = resolve_system_ips(&name);
-    evaluate_mdns(&name, listen_addrs, resolved.as_deref().map_err(String::as_str))
+    // A container cannot see the responder running on its host.
+    let no_responder = !is_container_or_no_systemd()
+        && detect_mdns_responder(Path::new(RESOLVED_CONF)) == MdnsResponder::None;
+    evaluate_mdns(
+        &name,
+        listen_addrs,
+        resolved.as_deref().map_err(String::as_str),
+        no_responder,
+    )
 }
 
 fn resolve_system_ips(host: &str) -> Result<Vec<IpAddr>, String> {
@@ -780,7 +790,12 @@ fn resolve_system_ips(host: &str) -> Result<Vec<IpAddr>, String> {
     Ok(ips)
 }
 
-fn evaluate_mdns(local_name: &str, listen_addrs: &[SocketAddr], resolved: Result<&[IpAddr], &str>) -> Check {
+fn evaluate_mdns(
+    local_name: &str,
+    listen_addrs: &[SocketAddr],
+    resolved: Result<&[IpAddr], &str>,
+    no_responder: bool,
+) -> Check {
     let lan_listen_ips: HashSet<IpAddr> = listen_addrs
         .iter()
         .map(SocketAddr::ip)
@@ -812,6 +827,16 @@ fn evaluate_mdns(local_name: &str, listen_addrs: &[SocketAddr], resolved: Result
             "mdns",
             format!("{local_name} resolves to {list}, but no listen addresses are configured"),
             "Check kerosene.service listen configuration.",
+        );
+    }
+
+    // systemd (nss-myhostname, systemd-resolved) answers for this host's own
+    // name without mDNS, so resolving here proves nothing about other devices.
+    if no_responder {
+        return Check::warn(
+            "mdns",
+            format!("no mDNS responder is running, so other devices cannot resolve {local_name}"),
+            "Install/enable `avahi-daemon` (or `systemd-resolved` with MulticastDNS=yes), or use the LAN IP address on your devices.",
         );
     }
 
@@ -1528,26 +1553,31 @@ mod tests {
         let ll6_ip: IpAddr = "fe80::1".parse().unwrap();
 
         // PASS: resolves solely to a listen address.
-        let pass = evaluate_mdns("nas.local", &listen, Ok(&[lan_ip]));
+        let pass = evaluate_mdns("nas.local", &listen, Ok(&[lan_ip]), false);
         assert_eq!(pass.status, Status::Ok);
 
         // WARN: resolves to listen address AND an address Kerosene does not listen on.
-        let extra_v6 = evaluate_mdns("nas.local", &listen, Ok(&[ll6_ip, lan_ip]));
+        let extra_v6 = evaluate_mdns("nas.local", &listen, Ok(&[ll6_ip, lan_ip]), false);
         assert_eq!(extra_v6.status, Status::Warn);
         assert!(extra_v6.message.contains("fe80::1"));
 
-        let extra_docker = evaluate_mdns("nas.local", &listen, Ok(&[lan_ip, docker_ip]));
+        let extra_docker = evaluate_mdns("nas.local", &listen, Ok(&[lan_ip, docker_ip]), false);
         assert_eq!(extra_docker.status, Status::Warn);
         assert!(extra_docker.message.contains("172.17.0.1"));
 
         // WARN: resolves only to non-listen address.
-        let wrong = evaluate_mdns("nas.local", &listen, Ok(&[docker_ip]));
+        let wrong = evaluate_mdns("nas.local", &listen, Ok(&[docker_ip]), false);
         assert_eq!(wrong.status, Status::Warn);
 
         // WARN with nss-mdns hint when host cannot resolve .local itself.
-        let unres = evaluate_mdns("nas.local", &listen, Err("failed to lookup address"));
+        let unres = evaluate_mdns("nas.local", &listen, Err("failed to lookup address"), false);
         assert_eq!(unres.status, Status::Warn);
         assert!(unres.fix.as_deref().unwrap().contains("nss-mdns"));
+
+        // WARN: resolves through systemd alone, with no responder for other devices.
+        let silent = evaluate_mdns("nas.local", &listen, Ok(&[lan_ip]), true);
+        assert_eq!(silent.status, Status::Warn);
+        assert!(silent.message.contains("no mDNS responder"));
     }
 
     #[test]

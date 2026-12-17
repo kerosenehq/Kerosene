@@ -31,7 +31,7 @@ const PKG_BIN_PATH: &str = "/usr/bin/kerosene";
 const SYSUSERS_CONF: &str = "/usr/lib/sysusers.d/kerosene.conf";
 const AVAHI_CONF: &str = "/etc/avahi/avahi-daemon.conf";
 const AVAHI_BACKUP: &str = "/etc/avahi/avahi-daemon.conf.kerosene-bak";
-const RESOLVED_CONF: &str = "/etc/systemd/resolved.conf";
+pub(crate) const RESOLVED_CONF: &str = "/etc/systemd/resolved.conf";
 const HOSTNAME_PATH: &str = "/proc/sys/kernel/hostname";
 
 /// How `kerosene setup` handles initial vault creation when no vault exists yet.
@@ -577,13 +577,13 @@ fn local_mdns_hostname(host_file: &Path) -> Option<String> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MdnsResponder {
+pub(crate) enum MdnsResponder {
     Avahi,
     Resolved,
     None,
 }
 
-fn detect_mdns_responder(resolved_conf: &Path) -> MdnsResponder {
+pub(crate) fn detect_mdns_responder(resolved_conf: &Path) -> MdnsResponder {
     if systemctl_is_active("avahi-daemon.service") {
         return MdnsResponder::Avahi;
     }
