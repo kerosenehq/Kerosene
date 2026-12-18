@@ -30,7 +30,7 @@ pub mod devices;
 pub mod drop;
 mod error;
 mod export;
-mod fsutil;
+pub mod fsutil;
 mod import;
 mod schema;
 pub mod seen;

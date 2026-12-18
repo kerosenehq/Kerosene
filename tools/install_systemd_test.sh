@@ -21,7 +21,8 @@ BIN="$(readlink -f "$1")"
 INSTALL=("$ROOT/dist/install.sh" --binary "$BIN")
 DATA=/var/lib/kerosene
 OUT="$(mktemp -d)"
-trap 'rm -rf "$OUT"' EXIT
+# sudo: the ownership steps leave root-only folders in here.
+trap 'sudo rm -rf "$OUT"' EXIT
 
 [[ -x "$BIN" ]] || { echo "error: not executable: $BIN" >&2; exit 1; }
 if [[ -e "$DATA" || -e /usr/local/bin/kerosene ]]; then
@@ -118,6 +119,72 @@ INV_AFTER="$(systemctl show -p InvocationID --value kerosene)"
 
 echo "== kerosene doctor"
 sudo kerosene doctor || { echo "FAIL: doctor"; exit 1; }
+
+echo "== offline sudo import and change-password preserve kerosene ownership"
+mkdir -p "$OUT/root-import"
+chmod 0700 "$OUT/root-import"
+printf 'hello from root-only dir\n' > "$OUT/root-import/hello.txt"
+sudo chown -R root:root "$OUT/root-import"
+
+PASS1='ci install password one two three'
+PASS2='ci install password four five six'
+
+# While the service runs, root must refuse to open the vault, even locked:
+# a process of the vault's owner could swap paths under root.
+busy_err="$(printf '%s\n' "$PASS1" | sudo /usr/local/bin/kerosene --data "$DATA" --state-dir "$OUT/root-seen" \
+  --allow-unlocked-memory --password-fd 0 import "$OUT/root-import" 2>&1 || true)"
+grep -q 'has processes running' <<<"$busy_err" || { echo "FAIL: expected owner-busy refusal, got: $busy_err" >&2; exit 1; }
+
+# Service stopped: offline import with sudo must succeed and keep kerosene:kerosene ownership.
+sudo systemctl stop kerosene
+printf '%s\n' "$PASS1" | sudo /usr/local/bin/kerosene --data "$DATA" --state-dir "$OUT/root-seen" \
+  --allow-unlocked-memory --password-fd 0 import "$OUT/root-import" > /dev/null
+bad="$(sudo find "$DATA" \( ! -user kerosene -o ! -group kerosene \))"
+if [[ -n "$bad" ]]; then
+  echo "FAIL: wrong ownership after sudo import: $bad" >&2
+  exit 1
+fi
+
+# Rewriting vault.header with sudo change-password must also preserve ownership.
+printf '%s\n' "$PASS2" > "$OUT/new-pw"
+printf '%s\n' "$PASS1" | sudo bash -c 'exec 4<"$1"; /usr/local/bin/kerosene --data "$2" --state-dir "$3" --allow-unlocked-memory --password-fd 0 --new-password-fd 4 change-password' \
+  _ "$OUT/new-pw" "$DATA" "$OUT/root-seen" > /dev/null
+rm -f "$OUT/new-pw"
+bad="$(sudo find "$DATA" \( ! -user kerosene -o ! -group kerosene \))"
+if [[ -n "$bad" ]]; then
+  echo "FAIL: wrong ownership after sudo change-password: $bad" >&2
+  exit 1
+fi
+
+# A sudo backup into the service's backup folder must keep that folder's owner.
+# The snapshot's blobs symlink is left out: nothing depends on its owner.
+sudo install -d -o kerosene -g kerosene -m 0700 "$OUT/backup"
+printf '%s\n' "$PASS2" | sudo /usr/local/bin/kerosene --data "$DATA" --state-dir "$OUT/root-seen" \
+  --allow-unlocked-memory --password-fd 0 backup "$OUT/backup" > /dev/null
+bad="$(sudo find "$OUT/backup" ! -type l \( ! -user kerosene -o ! -group kerosene \))"
+if [[ -n "$bad" ]]; then
+  echo "FAIL: wrong ownership after sudo backup: $bad" >&2
+  exit 1
+fi
+
+sudo systemctl start kerosene
+for _ in $(seq 1 30); do status > /dev/null 2>&1 && break; sleep 1; done
+sudo kerosene doctor || { echo "FAIL: doctor after sudo offline commands"; exit 1; }
+
+# Unlock through the running service (running as kerosene) with the new password.
+# The client state stays in its default place: kerosene cannot enter $OUT (0700).
+printf '%s\n' "$PASS2" | sudo systemd-run --quiet --pipe --wait --uid=kerosene --gid=kerosene \
+  -p LimitMEMLOCK=infinity /usr/local/bin/kerosene --data "$DATA" \
+  --password-fd 0 log --url "https://$(listen_addr)" > /dev/null
+
+
+# Doctor must detect wrongly owned entries and print the exact chown repair command.
+sudo touch "$DATA/blobs/root-owned-marker"
+doc_bad="$(sudo kerosene doctor --json || true)"
+grep -q '"id": "ownership"' <<<"$doc_bad" || { echo "FAIL: doctor missing ownership check" >&2; exit 1; }
+grep -q "sudo chown -R kerosene:kerosene $DATA" <<<"$doc_bad" || { echo "FAIL: doctor missing chown fix: $doc_bad" >&2; exit 1; }
+sudo rm -f "$DATA/blobs/root-owned-marker"
+sudo kerosene doctor || { echo "FAIL: doctor after cleanup"; exit 1; }
 
 echo "== install --upgrade, restart"
 sudo "${INSTALL[@]}" --upgrade > "$OUT/upgrade.log" 2>&1 || { tail -30 "$OUT/upgrade.log"; exit 1; }

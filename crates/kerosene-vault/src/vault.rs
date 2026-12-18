@@ -5,10 +5,9 @@
 //! password, refuses a vault state older than one it has seen, and changes
 //! the vault only through sealed writes that the store applies atomically.
 
-use std::fs::{self, File, OpenOptions as FileOptions};
+use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,7 +24,7 @@ use rand_core::UnwrapErr;
 use crate::devices::{DeviceAuthEntry, read_roster, write_roster_and_auth};
 
 use crate::error::IoContext;
-use crate::fsutil::write_atomic;
+use crate::fsutil::{VaultOwner, open_or_create_private, write_atomic_owned};
 use crate::seen::Seen;
 use crate::store::Store;
 use crate::{Error, Result};
@@ -47,14 +46,8 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn take_lock(dir: &Path) -> Result<File> {
-    let file = FileOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(dir.join(LOCK))
-        .ctx("open lock file")?;
+pub(crate) fn take_lock(dir: &Path, owner: Option<VaultOwner>) -> Result<File> {
+    let file = open_or_create_private(&dir.join(LOCK), false, false, owner).ctx("open lock file")?;
     // SAFETY: flock on a file descriptor we own.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(Error::Busy);
@@ -326,7 +319,7 @@ impl Vault {
         }
         header.set_roster_digest(&self.keys, digest)?;
         let auth = DeviceAuthEntry::from_roster(&roster);
-        write_roster_and_auth(self.dir(), &sealed_roster, &auth)?;
+        write_roster_and_auth(self.dir(), &sealed_roster, &auth, self.store.owner())?;
         self.write_header(header)?;
         if let Some(s) = &self.seen {
             s.raise_all(self.tree.seq(), None, digest.version, None)?;
@@ -360,7 +353,7 @@ impl Vault {
         header.remove_device_slot(&self.keys, device_id)?;
         header.set_roster_digest(&self.keys, digest)?;
         let auth = DeviceAuthEntry::from_roster(&roster);
-        write_roster_and_auth(self.dir(), &sealed_roster, &auth)?;
+        write_roster_and_auth(self.dir(), &sealed_roster, &auth, self.store.owner())?;
         self.write_header(header)?;
         // A revoked device no longer needs a panic block.
         crate::devices::remove_blocked(self.dir(), &[*device_id])?;
@@ -573,7 +566,7 @@ impl Vault {
     }
 
     fn write_header(&mut self, header: VaultHeader) -> Result<()> {
-        write_atomic(self.dir(), HEADER, &header.to_bytes())?;
+        write_atomic_owned(self.dir(), HEADER, &header.to_bytes(), self.store.owner())?;
         self.store.set_header(header);
         Ok(())
     }

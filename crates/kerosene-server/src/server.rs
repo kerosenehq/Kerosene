@@ -382,7 +382,20 @@ pub async fn run(opts: ServeOptions) -> Result<(), Box<dyn std::error::Error + S
     });
 
     let pid_file = opts.data_dir.join(PID_FILE);
-    if let Err(e) = std::fs::write(&pid_file, format!("{}\n", std::process::id())) {
+    let pid_bytes = format!("{}\n", std::process::id());
+    let pid_res = kerosene_vault::fsutil::VaultOwner::from_vault_dir(&opts.data_dir)
+        .map_err(|e| e.to_string())
+        .and_then(|owner| {
+            kerosene_vault::fsutil::write_atomic_file_owned(
+                &opts.data_dir,
+                PID_FILE,
+                pid_bytes.as_bytes(),
+                0o600,
+                owner,
+            )
+            .map_err(|e| e.to_string())
+        });
+    if let Err(e) = pid_res {
         eprintln!("could not write {}: {e}", pid_file.display());
     }
 

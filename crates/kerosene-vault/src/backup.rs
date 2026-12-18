@@ -42,8 +42,8 @@ use crate::blobs::{BlobReader, BlobStore};
 use crate::devices::{DeviceAuthEntry, read_auth_table, read_roster, write_roster_and_auth};
 use crate::error::IoContext;
 use crate::fsutil::{
-    create_private, fsync_dir, is_empty_or_missing, is_within, mkdir_private, write_atomic,
-    write_public_atomic,
+    VaultOwner, create_private_owned, fsync_dir, is_empty_or_missing, is_within, mkdir_private,
+    mkdir_private_owned, reject_symlink_or_non_dir, write_atomic_owned, write_public_atomic_owned,
 };
 use crate::seen::Seen;
 use crate::store::{
@@ -253,30 +253,23 @@ pub fn backup_store_online(
     };
 
     prepare_dest(dest, &src_dir, &vault_id)?;
-    let _lock = take_lock(dest)?;
-    let target = BlobStore::new(dest);
+    let owner = dest_owner(dest)?;
+    let _lock = take_lock(dest, owner)?;
+    let target = BlobStore::with_owner(dest, owner);
     target.create_dirs()?;
     target.clear_staging(&Default::default())?;
     let snaps_dir = dest.join(SNAPSHOTS_DIR);
-    mkdir_private(&snaps_dir)?;
+    mkdir_private_owned(&snaps_dir, owner)?;
     cleanup_temp_snapshots(&snaps_dir);
 
     // Pre-copy blobs without holding `store_mutex`. A blob deleted concurrently
     // before Pass 2 is harmlessly skipped (`ignore_missing = true`).
     let src_blobs = BlobStore::new(&src_dir);
-    copy_missing_blobs(
-        &src_blobs,
-        &target,
-        dest,
-        &initial_blobs,
-        true,
-        &mut report,
-        progress,
-    )?;
+    copy_missing_blobs(&src_blobs, &target, &initial_blobs, true, &mut report, progress)?;
 
     // Pass 2: hold `store_mutex` for the consistent SQLite snapshot + delta blobs.
     let tmp_dir = snaps_dir.join(format!(".tmp-{}", os_rng_u64()));
-    mkdir_private(&tmp_dir)?;
+    mkdir_private_owned(&tmp_dir, owner)?;
     let pass2 = (|| -> Result<Pass2Outcome> {
         let store = store_mutex.lock().unwrap_or_else(|e| e.into_inner());
         let seq = store.seq()?;
@@ -303,9 +296,10 @@ pub fn backup_store_online(
         }
 
         let blobs = store.referenced_blobs_with_len()?;
-        copy_missing_blobs(&src_blobs, &target, dest, &blobs, false, &mut report, progress)?;
+        copy_missing_blobs(&src_blobs, &target, &blobs, false, &mut report, progress)?;
 
         let tmp_index = tmp_dir.join(INDEX);
+        create_private_owned(&tmp_index, owner).ctx("create index snapshot")?;
         store.snapshot_index_to(&tmp_index)?;
         let roster = if let Some(digest) = header.roster_digest()
             && let Some(raw) = read_roster(store.dir())?
@@ -369,6 +363,7 @@ pub fn backup_store_online(
         None,
         keep,
         server_key.as_slice(),
+        owner,
         &mut report,
     );
     if res.is_err() {
@@ -406,14 +401,15 @@ fn snapshot_store_single(
 ) -> Result<BackupReport> {
     let vault_id = store.header().vault_id();
     prepare_dest(dest, store.dir(), &vault_id)?;
-    let _lock = take_lock(dest)?;
-    let target = BlobStore::new(dest);
+    let owner = dest_owner(dest)?;
+    let _lock = take_lock(dest, owner)?;
+    let target = BlobStore::with_owner(dest, owner);
     target.create_dirs()?;
     target.clear_staging(&Default::default())?;
     let snaps_dir = dest.join(SNAPSHOTS_DIR);
 
     let mut report = BackupReport::default();
-    mkdir_private(&snaps_dir)?;
+    mkdir_private_owned(&snaps_dir, owner)?;
     cleanup_temp_snapshots(&snaps_dir);
 
     let seq = store.seq()?;
@@ -441,12 +437,14 @@ fn snapshot_store_single(
     }
 
     let blobs = store.referenced_blobs_with_len()?;
-    copy_missing_blobs(store.blobs(), &target, dest, &blobs, false, &mut report, progress)?;
+    copy_missing_blobs(store.blobs(), &target, &blobs, false, &mut report, progress)?;
 
     let tmp_dir = snaps_dir.join(format!(".tmp-{}", os_rng_u64()));
-    mkdir_private(&tmp_dir)?;
+    mkdir_private_owned(&tmp_dir, owner)?;
     let res = (|| -> Result<()> {
-        store.snapshot_index_to(&tmp_dir.join(INDEX))?;
+        let tmp_index = tmp_dir.join(INDEX);
+        create_private_owned(&tmp_index, owner).ctx("create index snapshot")?;
+        store.snapshot_index_to(&tmp_index)?;
         let roster = if let Some(digest) = header.roster_digest()
             && let Some(raw) = read_roster(store.dir())?
         {
@@ -469,6 +467,7 @@ fn snapshot_store_single(
             signing,
             keep,
             store.server_key().as_slice(),
+            owner,
             &mut report,
         )
     })();
@@ -492,7 +491,7 @@ pub fn write_remote_backup(
     snap: &Snapshot,
     keys: &VaultKeys,
     state_digest: [u8; 32],
-    fetch_blob: &mut dyn FnMut(&BlobId, &Path) -> Result<()>,
+    fetch_blob: &mut dyn FnMut(&BlobId, &mut File) -> Result<()>,
     progress: &mut dyn FnMut(&BackupReport),
 ) -> Result<BackupReport> {
     let keep = keep.max(1);
@@ -504,14 +503,15 @@ pub fn write_remote_backup(
         return Err(Error::NotEmpty);
     }
     mkdir_private(dest)?;
-    let _lock = take_lock(dest)?;
-    let target = BlobStore::new(dest);
+    let owner = dest_owner(dest)?;
+    let _lock = take_lock(dest, owner)?;
+    let target = BlobStore::with_owner(dest, owner);
     target.create_dirs()?;
     target.clear_staging(&Default::default())?;
     let snaps_dir = dest.join(SNAPSHOTS_DIR);
 
     let mut report = BackupReport::default();
-    mkdir_private(&snaps_dir)?;
+    mkdir_private_owned(&snaps_dir, owner)?;
     cleanup_temp_snapshots(&snaps_dir);
 
     if snap.seq == 0 {
@@ -535,19 +535,21 @@ pub fn write_remote_backup(
             report.unchanged += 1;
             continue;
         }
-        let _ = fs::remove_file(target.path(&id));
-        let tmp = dest
-            .join("staging")
-            .join(format!("{}.part", BlobId::generate(&mut rng)));
-        fetch_blob(&id, &tmp)?;
-        let got_len = fs::metadata(&tmp).ctx("stat downloaded backup blob")?.len();
+        target.remove(&id)?;
+        let tmp = target.new_part_path(&mut rng)?;
+        let mut file = create_private_owned(&tmp, owner).ctx("create remote backup blob")?;
+        if let Err(e) = fetch_blob(&id, &mut file) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        let got_len = file.metadata().ctx("stat downloaded backup blob")?.len();
         if got_len != expected_len {
             let _ = fs::remove_file(&tmp);
             return Err(Error::Corrupt("downloaded blob length does not match index"));
         }
-        File::open(&tmp)
-            .and_then(|f| f.sync_all())
-            .ctx("fsync downloaded backup blob")?;
+        file.sync_all().ctx("fsync downloaded backup blob")?;
+        drop(file);
         shards.insert(target.commit(&tmp, &id)?);
         report.copied += 1;
         report.copied_bytes += got_len;
@@ -562,9 +564,11 @@ pub fn write_remote_backup(
     let header_bytes = header.to_bytes();
     let header_sha: [u8; 32] = Sha256::digest(header_bytes.as_bytes()).into();
     let tmp_dir = snaps_dir.join(format!(".tmp-{}", os_rng_u64()));
-    mkdir_private(&tmp_dir)?;
+    mkdir_private_owned(&tmp_dir, owner)?;
     let res = (|| -> Result<()> {
-        write_snapshot_index_from_feed(&tmp_dir.join(INDEX), server_key.as_slice(), snap)?;
+        let tmp_index = tmp_dir.join(INDEX);
+        create_private_owned(&tmp_index, owner).ctx("create index snapshot")?;
+        write_snapshot_index_from_feed(&tmp_index, server_key.as_slice(), snap)?;
         let roster_pair = if let Some(digest) = header.roster_digest()
             && let Some(raw) = roster
         {
@@ -585,6 +589,7 @@ pub fn write_remote_backup(
             Some((keys, state_digest)),
             keep,
             server_key.as_slice(),
+            owner,
             &mut report,
         )
     })();
@@ -610,6 +615,7 @@ fn finalize_snapshot(
     signing: Option<(&VaultKeys, [u8; 32])>,
     keep: usize,
     server_key: &[u8],
+    owner: Option<VaultOwner>,
     report: &mut BackupReport,
 ) -> Result<()> {
     let index_path = tmp_dir.join(INDEX);
@@ -620,9 +626,9 @@ fn finalize_snapshot(
         let _ = fs::remove_file(tmp_dir.join(format!("{INDEX}{stale}")));
     }
     if let Some((ct, auth)) = roster {
-        write_roster_and_auth(tmp_dir, &ct, &auth)?;
+        write_roster_and_auth(tmp_dir, &ct, &auth, owner)?;
     }
-    write_atomic(tmp_dir, HEADER, header_bytes)?;
+    write_atomic_owned(tmp_dir, HEADER, header_bytes, owner)?;
 
     let index_sha = sha256_file(&index_path)?;
     let (blob_count, blobs_sha256) = hash_blob_list(blobs)?;
@@ -639,17 +645,19 @@ fn finalize_snapshot(
         blob_count,
         blobs_sha256,
     };
-    write_public_atomic(tmp_dir, MANIFEST_FILE, &manifest.to_bytes())?;
+    write_public_atomic_owned(tmp_dir, MANIFEST_FILE, &manifest.to_bytes(), owner)?;
     if let Some((keys, _)) = signing {
         let epoch = header.vault_sign_key().map_or(1, |k| k.epoch);
         let kp = keys.vault_sign_keypair(epoch)?;
         let sig = kp.sign_manifest(&manifest)?;
-        write_public_atomic(tmp_dir, MANIFEST_SIG_FILE, &sig.to_bytes())?;
+        write_public_atomic_owned(tmp_dir, MANIFEST_SIG_FILE, &sig.to_bytes(), owner)?;
         report.signed = true;
     }
 
     // Best-effort relative symlink so opening/serving `snapshots/<counter>`
     // finds the shared `blobs/` directly on filesystems that support symlinks.
+    // Its own owner does not matter: nothing checks it, and the directory's
+    // owner can replace or remove it.
     let _ = std::os::unix::fs::symlink("../../blobs", tmp_dir.join("blobs"));
     fsync_dir(tmp_dir)?;
 
@@ -756,10 +764,15 @@ pub fn sign_pending_generation(
     signature: &HybridSignature,
     verify_key: &VaultSignPublicKey,
 ) -> Result<BackupManifest> {
-    let _lock = take_lock(dest)?;
+    let owner = dest_owner(dest)?;
+    let _lock = take_lock(dest, owner)?;
     let dir = dest.join(SNAPSHOTS_DIR).join(counter.to_string());
     if !dir.is_dir() {
         return Err(Error::NotFound);
+    }
+    if owner.is_some() {
+        reject_symlink_or_non_dir(&dest.join(SNAPSHOTS_DIR))?;
+        reject_symlink_or_non_dir(&dir)?;
     }
     let g = read_generation_dir(&dir, counter)?;
     if g.signed {
@@ -772,8 +785,8 @@ pub fn sign_pending_generation(
     let mut finalized = g.manifest;
     finalized.state_digest = state_digest;
     verify_key.verify_manifest(&finalized, signature)?;
-    write_public_atomic(&dir, MANIFEST_FILE, &finalized.to_bytes())?;
-    write_public_atomic(&dir, MANIFEST_SIG_FILE, &signature.to_bytes())?;
+    write_public_atomic_owned(&dir, MANIFEST_FILE, &finalized.to_bytes(), owner)?;
+    write_public_atomic_owned(&dir, MANIFEST_SIG_FILE, &signature.to_bytes(), owner)?;
     Ok(finalized)
 }
 
@@ -1136,9 +1149,10 @@ pub fn restore_backup(
     if is_within(new_dir, &blobs_root)? || is_within(&blobs_root, new_dir)? {
         return Err(Error::Refused("restore destination and backup directory overlap"));
     }
-    let _lock = take_lock(new_dir)?;
+    let owner = VaultOwner::for_offline_vault(new_dir)?;
+    let _lock = take_lock(new_dir, owner)?;
     let src_store = BlobStore::new(&blobs_root);
-    let dst_store = BlobStore::new(new_dir);
+    let dst_store = BlobStore::with_owner(new_dir, owner);
     dst_store.create_dirs()?;
 
     let mut report = RestoreReport {
@@ -1150,10 +1164,8 @@ pub fn restore_backup(
     let mut shards = BTreeSet::new();
     for (id, expected_len) in &blobs {
         let src = src_store.path(id);
-        let tmp = new_dir
-            .join("staging")
-            .join(format!("{}.part", BlobId::generate(&mut rng)));
-        copy_file(&src, &tmp)?;
+        let tmp = dst_store.new_part_path(&mut rng)?;
+        copy_file(&src, &tmp, owner)?;
         let len = fs::metadata(&tmp).ctx("stat restored blob")?.len();
         if len != *expected_len {
             let _ = fs::remove_file(&tmp);
@@ -1170,15 +1182,15 @@ pub fn restore_backup(
         fsync_dir(&dir)?;
     }
 
-    copy_file(&gen_dir.join(INDEX), &new_dir.join(INDEX))?;
+    copy_file(&gen_dir.join(INDEX), &new_dir.join(INDEX), owner)?;
     if let Some(digest) = header.roster_digest()
         && let Some(raw) = read_roster(gen_dir)?
     {
         let ct = check_sealed_roster(&raw, &digest.hash)?;
         let auth = read_auth_table(gen_dir)?;
-        write_roster_and_auth(new_dir, &ct, &auth)?;
+        write_roster_and_auth(new_dir, &ct, &auth, owner)?;
     }
-    write_atomic(new_dir, HEADER, &header.to_bytes())?;
+    write_atomic_owned(new_dir, HEADER, &header.to_bytes(), owner)?;
     fsync_dir(new_dir)?;
 
     // When restoring an older generation with --allow-older, reset seen.rs so
@@ -1289,6 +1301,14 @@ fn prepare_dest(dest: &Path, vault_dir: &Path, vault_id: &[u8; 16]) -> Result<()
     Ok(())
 }
 
+/// Who should own what root writes into the backup directory: the owner of
+/// the directory, so `sudo kerosene backup` does not lock the service out of
+/// the directory its scheduled backups use. A directory root owns stays
+/// root's, out of the service's reach.
+fn dest_owner(dest: &Path) -> Result<Option<VaultOwner>> {
+    VaultOwner::from_vault_dir(dest).ctx("stat backup directory")
+}
+
 fn check_dest_vault_id(dest: &Path, vault_id: &[u8; 16]) -> Result<()> {
     for g in list_generations(dest)? {
         if g.manifest.vault_id != *vault_id {
@@ -1319,7 +1339,6 @@ fn read_generation_dir(dir: &Path, expected_counter: u64) -> Result<BackupGenera
 fn copy_missing_blobs(
     src_store: &BlobStore,
     dst_store: &BlobStore,
-    dest: &Path,
     blobs: &[(BlobId, u64)],
     ignore_missing: bool,
     report: &mut BackupReport,
@@ -1346,11 +1365,9 @@ fn copy_missing_blobs(
             report.unchanged += 1;
             continue;
         }
-        let _ = fs::remove_file(dst_store.path(&id));
-        let tmp = dest
-            .join("staging")
-            .join(format!("{}.part", BlobId::generate(&mut rng)));
-        if let Err(e) = copy_file(&src, &tmp) {
+        dst_store.remove(&id)?;
+        let tmp = dst_store.new_part_path(&mut rng)?;
+        if let Err(e) = copy_file(&src, &tmp, dst_store.owner()) {
             let _ = fs::remove_file(&tmp);
             if ignore_missing
                 && matches!(&e, Error::Io { source, .. } if source.kind() == ErrorKind::NotFound)
@@ -1396,7 +1413,7 @@ pub fn prune_generations(dest: &Path, keep: usize, server_key: &[u8]) -> Result<
         }
     }
 
-    let target = BlobStore::new(dest);
+    let target = BlobStore::with_owner(dest, dest_owner(dest)?);
     let (present, _) = target.scan()?;
     let mut pruned_blobs = 0u64;
     for id in present.iter().filter(|id| !referenced.contains(id)) {
@@ -1420,6 +1437,11 @@ fn cleanup_temp_snapshots(snaps_dir: &Path) {
 }
 
 fn remove_snapshot_dir(dir: &Path) -> Result<()> {
+    // A snapshot entry that is itself a symlink: remove only the link, never
+    // look inside where it points.
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return fs::remove_file(dir).ctx("remove snapshot directory");
+    }
     // Unlink any `blobs` symlink explicitly first (extra defense in depth;
     // `remove_dir_all` never follows symlinks, either).
     let link = dir.join("blobs");
@@ -1458,9 +1480,9 @@ fn os_rng_u64() -> u64 {
 
 /// Copies an existing blob or index file byte for byte. No plaintext passes
 /// through this path.
-fn copy_file(src: &Path, dst: &Path) -> Result<()> {
+fn copy_file(src: &Path, dst: &Path, owner: Option<VaultOwner>) -> Result<()> {
     let mut from = File::open(src).ctx("open file for backup")?;
-    let mut to = create_private(dst).ctx("create backup file")?;
+    let mut to = create_private_owned(dst, owner).ctx("create backup file")?;
     io::copy(&mut from, &mut to).ctx("copy backup file")?;
     to.sync_all().ctx("fsync backup file")?;
     Ok(())

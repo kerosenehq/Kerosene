@@ -21,7 +21,10 @@ use kerosene_crypto::{
 use rand_core::CryptoRng;
 
 use crate::error::IoContext;
-use crate::fsutil::{create_private, fsync_dir, mkdir_private};
+use crate::fsutil::{
+    VaultOwner, create_private_owned, fsync_dir, mkdir_private_owned, open_dir_nofollow,
+    reject_symlink_or_non_dir, unlink_at,
+};
 use crate::{Error, Result};
 
 /// Flush encrypted output to the staging file once this much is buffered.
@@ -32,19 +35,29 @@ const FLUSH_AT: usize = 1 << 20;
 pub struct BlobStore {
     blobs: PathBuf,
     staging: PathBuf,
+    owner: Option<VaultOwner>,
 }
 
 impl BlobStore {
     pub(crate) fn new(data_dir: &Path) -> Self {
+        Self::with_owner(data_dir, None)
+    }
+
+    pub(crate) fn with_owner(data_dir: &Path, owner: Option<VaultOwner>) -> Self {
         BlobStore {
             blobs: data_dir.join("blobs"),
             staging: data_dir.join("staging"),
+            owner,
         }
     }
 
+    pub(crate) fn owner(&self) -> Option<VaultOwner> {
+        self.owner
+    }
+
     pub(crate) fn create_dirs(&self) -> Result<()> {
-        mkdir_private(&self.blobs)?;
-        mkdir_private(&self.staging)?;
+        mkdir_private_owned(&self.blobs, self.owner)?;
+        mkdir_private_owned(&self.staging, self.owner)?;
         Ok(())
     }
 
@@ -66,9 +79,12 @@ impl BlobStore {
 
     /// Starts a new staging file with a random name.
     pub fn stage<R: CryptoRng + ?Sized>(&self, rng: &mut R) -> Result<StagingFile> {
+        if self.owner.is_some() {
+            reject_symlink_or_non_dir(&self.staging)?;
+        }
         let name = format!("{}.part", BlobId::generate(rng));
         let path = self.staging.join(name);
-        let file = create_private(&path).ctx("create staging file")?;
+        let file = create_private_owned(&path, self.owner).ctx("create staging file")?;
         Ok(StagingFile {
             file: Some(file),
             path,
@@ -77,6 +93,7 @@ impl BlobStore {
     }
 
     pub(crate) fn remove(&self, id: &BlobId) -> Result<()> {
+        self.check_shards(id)?;
         match fs::remove_file(self.path(id)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -92,20 +109,64 @@ impl BlobStore {
         self.staging.join(name)
     }
 
+    /// A new random `.part` path in `staging/`, refusing a symlinked
+    /// `staging/` when root writes for another owner.
+    pub(crate) fn new_part_path<R: CryptoRng + ?Sized>(&self, rng: &mut R) -> Result<PathBuf> {
+        if self.owner.is_some() {
+            reject_symlink_or_non_dir(&self.staging)?;
+        }
+        Ok(self.staging.join(format!("{}.part", BlobId::generate(rng))))
+    }
+
+    /// As root for another owner: `blobs/` and the blob's shard directories,
+    /// where they exist, must be real directories, not symlinks.
+    fn check_shards(&self, id: &BlobId) -> Result<()> {
+        if self.owner.is_none() {
+            return Ok(());
+        }
+        let shard = self
+            .path(id)
+            .parent()
+            .expect("blob path has a parent")
+            .to_path_buf();
+        let top = shard.parent().expect("shard has a parent").to_path_buf();
+        for dir in [&self.blobs, &top, &shard] {
+            if fs::symlink_metadata(dir).is_ok() {
+                reject_symlink_or_non_dir(dir)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Deletes everything in `staging/` except the files in `keep`.
     /// Returns how many files went.
     pub(crate) fn clear_staging(&self, keep: &std::collections::HashSet<PathBuf>) -> Result<usize> {
+        // As root in a directory another user owns, delete through a pinned
+        // descriptor: swapping `staging/` for a symlink must not make root
+        // empty some other directory.
+        let pinned = match self.owner {
+            Some(_) => Some(open_dir_nofollow(&self.staging).ctx("open staging directory")?),
+            None => None,
+        };
         let mut n = 0;
         for entry in fs::read_dir(&self.staging).ctx("read staging directory")? {
-            let path = entry.ctx("read staging directory")?.path();
+            let entry = entry.ctx("read staging directory")?;
+            let path = entry.path();
             if keep.contains(&path) {
                 continue;
             }
-            fs::remove_file(&path).ctx("remove staging file")?;
+            match (&pinned, entry.file_name().to_str()) {
+                (Some(dir), Some(name)) => unlink_at(dir, name).ctx("remove staging file")?,
+                (Some(_), None) => continue,
+                (None, _) => fs::remove_file(&path).ctx("remove staging file")?,
+            }
             n += 1;
         }
         if n > 0 {
-            fsync_dir(&self.staging)?;
+            match &pinned {
+                Some(dir) => dir.sync_all().ctx("fsync directory")?,
+                None => fsync_dir(&self.staging)?,
+            }
         }
         Ok(n)
     }
@@ -120,6 +181,9 @@ impl BlobStore {
                 && s.bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         };
+        if self.owner.is_some() {
+            reject_symlink_or_non_dir(&self.blobs)?;
+        }
         for a in fs::read_dir(&self.blobs).ctx("read blobs directory")? {
             let a = a.ctx("read blobs directory")?;
             let an = a.file_name();
@@ -127,6 +191,10 @@ impl BlobStore {
                 unknown += 1;
                 continue;
             };
+            if self.owner.is_some() && !a.file_type().ctx("read blobs directory")?.is_dir() {
+                unknown += 1;
+                continue;
+            }
             for b in fs::read_dir(a.path()).ctx("read blobs directory")? {
                 let b = b.ctx("read blobs directory")?;
                 let bn = b.file_name();
@@ -134,6 +202,10 @@ impl BlobStore {
                     unknown += 1;
                     continue;
                 };
+                if self.owner.is_some() && !b.file_type().ctx("read blobs directory")?.is_dir() {
+                    unknown += 1;
+                    continue;
+                }
                 for f in fs::read_dir(b.path()).ctx("read blobs directory")? {
                     let f = f.ctx("read blobs directory")?;
                     match f.file_name().to_str().and_then(|s| BlobId::from_hex(s).ok()) {
@@ -152,11 +224,14 @@ impl BlobStore {
         let dest = self.path(id);
         let shard = dest.parent().expect("blob path has a parent").to_path_buf();
         let top = shard.parent().expect("shard has a parent");
-        if !shard.exists() {
-            if mkdir_private(top)? {
+        if self.owner.is_some() {
+            reject_symlink_or_non_dir(&self.blobs)?;
+        }
+        if !shard.exists() || self.owner.is_some() {
+            if mkdir_private_owned(top, self.owner)? {
                 fsync_dir(&self.blobs)?;
             }
-            if mkdir_private(&shard)? {
+            if mkdir_private_owned(&shard, self.owner)? {
                 fsync_dir(top)?;
             }
         }

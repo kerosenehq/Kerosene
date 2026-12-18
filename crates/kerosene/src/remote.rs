@@ -814,21 +814,11 @@ impl Remote {
             &snap,
             &self.blobs.keys,
             state_digest,
-            &mut |blob_id, dst_path| {
+            &mut |blob_id, file| {
                 let bytes = http
                     .request("GET", &format!("/api/blobs/{blob_id}"), &[], None, &[])
                     .map_err(|_| kerosene_vault::Error::Corrupt("failed to download blob for backup"))?;
-                use std::os::unix::fs::OpenOptionsExt as _;
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(dst_path)
-                    .map_err(|e| kerosene_vault::Error::Io {
-                        context: "create remote backup blob",
-                        source: e,
-                    })?;
-                std::io::Write::write_all(&mut f, &bytes).map_err(|e| kerosene_vault::Error::Io {
+                std::io::Write::write_all(file, &bytes).map_err(|e| kerosene_vault::Error::Io {
                     context: "write remote backup blob",
                     source: e,
                 })?;

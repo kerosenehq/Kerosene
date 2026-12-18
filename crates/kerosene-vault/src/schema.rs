@@ -6,12 +6,52 @@
 //! file keys and blob file lengths. Names, the folder tree, sizes, times and
 //! media details are inside the sealed records.
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use kerosene_crypto::secret::SecretBuf;
 use rusqlite::{Connection, OpenFlags};
 
+use crate::error::IoContext;
+use crate::fsutil::{VaultOwner, create_private_owned, ensure_file_owner_nofollow, reject_symlink_if_exists};
 use crate::{Error, Result};
+
+const SQLITE_SIDE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+pub(crate) fn side_file_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(db_path.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Records which SQLite side files already existed before opening the database
+/// so we never silently repair pre-existing broken side files.
+pub(crate) fn pre_existing_side_files(db_path: &Path, owner: Option<VaultOwner>) -> [bool; 3] {
+    if owner.is_none() {
+        return [false; 3];
+    }
+    SQLITE_SIDE_SUFFIXES.map(|s| fs::symlink_metadata(side_file_path(db_path, s)).is_ok())
+}
+
+/// Ensures any SQLite side file created after open matches `owner` via
+/// `O_NOFOLLOW` + `fchown`. Pre-existing side files are left untouched.
+pub(crate) fn ensure_side_files_owner(
+    db_path: &Path,
+    owner: Option<VaultOwner>,
+    preexisting: [bool; 3],
+) -> Result<()> {
+    let Some(owner) = owner else {
+        return Ok(());
+    };
+    for (suffix, &was_present) in SQLITE_SIDE_SUFFIXES.iter().zip(&preexisting) {
+        if was_present {
+            continue;
+        }
+        ensure_file_owner_nofollow(&side_file_path(db_path, suffix), owner)?;
+    }
+    Ok(())
+}
 
 /// Index database schema version.
 pub const SCHEMA_VERSION: u32 = 6;
@@ -138,28 +178,56 @@ pub(crate) fn configure(conn: &Connection) -> Result<()> {
 
 /// Opens the E2EE index at `path` with `K_server` (32 raw bytes). With
 /// `create`, a missing file becomes an empty index of schema 6.
-pub(crate) fn open(path: &Path, server_key: &[u8], create: bool) -> Result<Connection> {
+pub(crate) fn open(
+    path: &Path,
+    server_key: &[u8],
+    create: bool,
+    owner: Option<VaultOwner>,
+) -> Result<Connection> {
     let key: &[u8; 32] = server_key
         .try_into()
         .map_err(|_| Error::Refused("the index key must be 32 bytes"))?;
+    if owner.is_some() {
+        reject_symlink_if_exists(path)?;
+        for suffix in SQLITE_SIDE_SUFFIXES {
+            reject_symlink_if_exists(&side_file_path(path, suffix))?;
+        }
+    }
+    let preexisting = pre_existing_side_files(path, owner);
     let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let sides_before = SQLITE_SIDE_SUFFIXES.map(|s| fs::symlink_metadata(side_file_path(path, s)).is_ok());
     if create {
+        // Pre-create with 0600, O_NOFOLLOW, and vault owner before SQLite opens it.
+        let _ = create_private_owned(path, owner).ctx("create index")?;
         flags |= OpenFlags::SQLITE_OPEN_CREATE;
     }
-    initialize()?;
-    let conn = Connection::open_with_flags(path, flags)?;
-    apply_raw_key(&conn, &kerosene_crypto::sqlcipher_key_of(key)?)?;
-    configure(&conn)?;
-    let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    match version {
-        0 if create => conn.execute_batch(&format!(
-            "BEGIN; {SCHEMA_V6} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-        ))?,
-        SCHEMA_VERSION => {}
-        v if v > SCHEMA_VERSION => return Err(Error::SchemaTooNew(v)),
-        _ => return Err(Error::Corrupt("unexpected index schema version")),
+    let res = (|| -> Result<Connection> {
+        initialize()?;
+        let conn = Connection::open_with_flags(path, flags)?;
+        apply_raw_key(&conn, &kerosene_crypto::sqlcipher_key_of(key)?)?;
+        configure(&conn)?;
+        let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        match version {
+            0 if create => conn.execute_batch(&format!(
+                "BEGIN; {SCHEMA_V6} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+            ))?,
+            SCHEMA_VERSION => {}
+            v if v > SCHEMA_VERSION => return Err(Error::SchemaTooNew(v)),
+            _ => return Err(Error::Corrupt("unexpected index schema version")),
+        }
+        ensure_side_files_owner(path, owner, preexisting)?;
+        Ok(conn)
+    })();
+    if res.is_err() && create {
+        // Only reached when this call created `path` (create_new above).
+        let _ = fs::remove_file(path);
+        for (suffix, was_present) in SQLITE_SIDE_SUFFIXES.iter().zip(sides_before) {
+            if !was_present {
+                let _ = fs::remove_file(side_file_path(path, suffix));
+            }
+        }
     }
-    Ok(conn)
+    res
 }
 
 /// Opens an existing E2EE index snapshot read-only with `K_server` (no WAL

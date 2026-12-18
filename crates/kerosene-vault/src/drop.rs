@@ -1,21 +1,24 @@
 //! Sealed drop box storage (`drop/` beside `blobs/`, FORMAT.md section 16).
 //!
 //! Each sealed item is a separate ciphertext file named by a random 16-byte
-//! lowercase hex ID, written atomically with [`write_atomic`]. The directory
+//! lowercase hex ID, written atomically with [`write_atomic_owned`]. The directory
 //! is capped at [`DROP_MAX_ITEMS`] (10,000) items and [`DROP_MAX_BYTES`]
 //! (64 MiB); once full, a single fixed overflow item (`ffff…ffff`) replaces
 //! any further incoming items so disk usage stays bounded.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Write as _};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use kerosene_crypto::{BLOB_HEADER_LEN, BlobId, BlobLayout, Ciphertext, DeviceId, check_blob_header};
 
 use crate::error::IoContext;
-use crate::fsutil::{create_private, fsync_dir, mkdir_private, write_atomic};
+use crate::fsutil::{
+    VaultOwner, create_private_owned, fsync_dir, mkdir_private_owned, open_or_create_private,
+    reject_symlink_or_non_dir, write_atomic_owned, write_public_atomic_owned,
+};
 use crate::vault::{now_ms, os_rng};
 use crate::{Error, Result};
 
@@ -48,6 +51,7 @@ pub struct DropMeta {
 /// server sealing events under public slot 7) and while unlocked.
 #[derive(Debug, Clone)]
 pub struct DropStore {
+    vault_dir: PathBuf,
     dir: PathBuf,
     max_items: usize,
     max_bytes: u64,
@@ -63,6 +67,7 @@ impl DropStore {
     /// Opens a drop store with custom caps (for tests).
     pub fn with_caps(vault_dir: &Path, max_items: usize, max_bytes: u64) -> Self {
         DropStore {
+            vault_dir: vault_dir.to_path_buf(),
             dir: vault_dir.join(DROP_DIR),
             max_items,
             max_bytes,
@@ -143,7 +148,8 @@ impl DropStore {
     /// its item and byte caps. Returns `Ok(None)` when the store is full so
     /// the caller can write or replace the single overflow item instead.
     pub fn write_item(&self, item: &Ciphertext) -> Result<Option<BlobId>> {
-        mkdir_private(&self.dir)?;
+        let owner = VaultOwner::from_vault_dir(&self.vault_dir).ctx("stat vault directory")?;
+        mkdir_private_owned(&self.dir, owner)?;
         let existing = self.list()?;
         let mut count = 0usize;
         let mut bytes = 0u64;
@@ -162,14 +168,15 @@ impl DropStore {
         while id == OVERFLOW_ID {
             id = BlobId::generate(&mut rng);
         }
-        write_atomic(&self.dir, &id.to_string(), item)?;
+        write_atomic_owned(&self.dir, &id.to_string(), item, owner)?;
         Ok(Some(id))
     }
 
     /// Atomically writes or replaces the single overflow item (`OVERFLOW_ID`).
     pub fn write_overflow(&self, item: &Ciphertext) -> Result<BlobId> {
-        mkdir_private(&self.dir)?;
-        write_atomic(&self.dir, &OVERFLOW_ID.to_string(), item)?;
+        let owner = VaultOwner::from_vault_dir(&self.vault_dir).ctx("stat vault directory")?;
+        mkdir_private_owned(&self.dir, owner)?;
+        write_atomic_owned(&self.dir, &OVERFLOW_ID.to_string(), item, owner)?;
         Ok(OVERFLOW_ID)
     }
 
@@ -248,6 +255,7 @@ impl DropUploadMeta {
 /// (`FORMAT.md` 16.5). Works completely without SQLCipher or `K_server`.
 #[derive(Debug, Clone)]
 pub struct DropBlobStore {
+    vault_dir: PathBuf,
     blobs_dir: PathBuf,
     staging_dir: PathBuf,
     quota_bytes: u64,
@@ -259,10 +267,15 @@ impl DropBlobStore {
     pub fn new(vault_dir: &Path, quota_bytes: u64) -> Self {
         let base = vault_dir.join(DROP_DIR);
         DropBlobStore {
+            vault_dir: vault_dir.to_path_buf(),
             blobs_dir: base.join("blobs"),
             staging_dir: base.join("staging"),
             quota_bytes,
         }
+    }
+
+    fn owner(&self) -> Result<Option<VaultOwner>> {
+        VaultOwner::from_vault_dir(&self.vault_dir).ctx("stat vault directory")
     }
 
     /// Configured quota in bytes.
@@ -284,12 +297,12 @@ impl DropBlobStore {
         self.staging_dir.join(format!("{id}.meta"))
     }
 
-    fn ensure_dirs(&self) -> Result<()> {
+    fn ensure_dirs(&self, owner: Option<VaultOwner>) -> Result<()> {
         if let Some(drop_dir) = self.blobs_dir.parent() {
-            mkdir_private(drop_dir)?;
+            mkdir_private_owned(drop_dir, owner)?;
         }
-        mkdir_private(&self.blobs_dir)?;
-        mkdir_private(&self.staging_dir)?;
+        mkdir_private_owned(&self.blobs_dir, owner)?;
+        mkdir_private_owned(&self.staging_dir, owner)?;
         Ok(())
     }
 
@@ -378,24 +391,20 @@ impl DropBlobStore {
         Ok(total)
     }
 
-    fn write_meta(&self, meta: &DropUploadMeta) -> Result<()> {
+    fn write_meta(&self, meta: &DropUploadMeta, owner: Option<VaultOwner>) -> Result<()> {
+        if owner.is_some() {
+            reject_symlink_or_non_dir(&self.staging_dir)?;
+        }
         let name = format!("{}.meta", meta.id);
-        let tmp = self.staging_dir.join(format!("{name}.tmp"));
-        let _ = fs::remove_file(&tmp);
-        let mut f = create_private(&tmp).ctx("create drop upload meta")?;
-        f.write_all(&meta.encode()).ctx("write drop upload meta")?;
-        f.sync_all().ctx("fsync drop upload meta")?;
-        drop(f);
-        fs::rename(&tmp, self.staging_dir.join(&name)).ctx("rename drop upload meta")?;
-        fsync_dir(&self.staging_dir)?;
-        Ok(())
+        write_public_atomic_owned(&self.staging_dir, &name, &meta.encode(), owner)
     }
 
     /// Declares a new resumable drop blob upload owned by `device_id`, enforcing
     /// STREAM length validity and `quota_bytes`.
     pub fn create_upload(&self, device_id: DeviceId, blob: BlobId, length: u64) -> Result<DropUploadMeta> {
         BlobLayout::from_file_len(length).map_err(|_| Error::Refused("length is not a valid blob length"))?;
-        self.ensure_dirs()?;
+        let owner = self.owner()?;
+        self.ensure_dirs(owner)?;
         if self.blob_path(&blob).exists() {
             return Err(Error::Refused("drop blob already exists"));
         }
@@ -417,8 +426,8 @@ impl DropBlobStore {
             touched_at: now_ms(),
         };
         let part = self.staging_part(&id);
-        let _ = create_private(&part).ctx("create drop upload part")?;
-        self.write_meta(&meta)?;
+        let _ = create_private_owned(&part, owner).ctx("create drop upload part")?;
+        self.write_meta(&meta, owner)?;
         Ok(meta)
     }
 
@@ -440,15 +449,13 @@ impl DropBlobStore {
 
     /// Opens the staging file for appending at its durable length.
     pub fn open_writer(&self, id: &BlobId) -> Result<DropBlobWriter> {
+        let owner = self.owner()?;
+        if owner.is_some() {
+            reject_symlink_or_non_dir(&self.staging_dir)?;
+        }
         let meta = self.get_upload(id)?;
         let path = self.staging_part(id);
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(&path)
-            .ctx("open drop upload part")?;
+        let file = open_or_create_private(&path, true, true, owner).ctx("open drop upload part")?;
         let on_disk = file.metadata().ctx("stat drop upload part")?.len();
         let received = meta.received.min(on_disk);
         file.set_len(received).ctx("truncate drop upload part")?;
@@ -463,6 +470,7 @@ impl DropBlobStore {
     /// the file into `drop/blobs/<h[0..2]>/<h[2..4]>/<h>`. Returns `true` when
     /// finalized.
     pub fn checkpoint_upload(&self, w: &mut DropBlobWriter) -> Result<bool> {
+        let owner = self.owner()?;
         w.file.sync_data().ctx("fsync drop upload part")?;
         w.meta.touched_at = now_ms();
         if w.meta.received == w.meta.length {
@@ -474,11 +482,14 @@ impl DropBlobStore {
                 return Err(Error::Refused("blob header does not match its ID"));
             }
             let dest = self.blob_path(&w.meta.blob);
+            if owner.is_some() {
+                reject_symlink_or_non_dir(&self.blobs_dir)?;
+            }
             if let Some(parent) = dest.parent() {
                 if let Some(grandparent) = parent.parent() {
-                    mkdir_private(grandparent)?;
+                    mkdir_private_owned(grandparent, owner)?;
                 }
-                mkdir_private(parent)?;
+                mkdir_private_owned(parent, owner)?;
                 fs::rename(self.staging_part(&w.meta.id), &dest).ctx("commit drop blob")?;
                 fsync_dir(parent)?;
             }
@@ -486,7 +497,7 @@ impl DropBlobStore {
             let _ = fsync_dir(&self.staging_dir);
             return Ok(true);
         }
-        self.write_meta(&w.meta)?;
+        self.write_meta(&w.meta, owner)?;
         Ok(false)
     }
 

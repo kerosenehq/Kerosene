@@ -13,14 +13,14 @@
 //! - Once a vault exists, `SetupState` is `Done`, `DATA/setup-code` is deleted,
 //!   and all `/api/setup*` endpoints return 404.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use kerosene_crypto::secret::SecretBuf;
 use kerosene_crypto::{AuthTarget, VaultHeader};
+use kerosene_vault::fsutil::{VaultOwner, create_file_owned};
 use zeroize::Zeroizing;
 
 /// Filename inside the vault data directory holding the formatted one-time
@@ -131,16 +131,13 @@ pub fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
 
 /// Writes the formatted setup code atomically to `data_dir/setup-code` (0600).
 pub fn write_code_file(data_dir: &Path, code: &[u8; 16]) -> std::io::Result<()> {
+    let owner = VaultOwner::from_vault_dir(data_dir)?;
     let formatted = format_code(code);
     let mut content = Zeroizing::new(format!("{}\n", formatted.as_str()));
     let tmp = data_dir.join("setup-code.tmp");
     let dst = data_dir.join(SETUP_CODE_FILE);
     let _ = fs::remove_file(&tmp);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut f = create_file_owned(&tmp, 0o600, owner)?;
     f.write_all(content.as_bytes())?;
     f.sync_all()?;
     drop(f);

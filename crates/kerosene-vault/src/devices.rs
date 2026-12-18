@@ -22,7 +22,7 @@ use std::path::Path;
 use kerosene_crypto::{Ciphertext, DeviceId, DeviceRole, DeviceRoster, ED25519_PK_LEN, ML_DSA_65_PK_LEN};
 
 use crate::error::IoContext;
-use crate::fsutil::write_atomic;
+use crate::fsutil::{VaultOwner, write_atomic_owned, write_public_atomic_owned};
 use crate::{Error, Result};
 
 /// Sealed device roster ciphertext file in the vault directory.
@@ -185,22 +185,11 @@ pub(crate) fn write_roster_and_auth(
     dir: &Path,
     sealed_roster: &Ciphertext,
     auth_entries: &[DeviceAuthEntry],
+    owner: Option<VaultOwner>,
 ) -> Result<()> {
-    write_atomic(dir, ROSTER, sealed_roster)?;
+    write_atomic_owned(dir, ROSTER, sealed_roster, owner)?;
     let auth_bytes = encode_auth_table(auth_entries)?;
-    write_auth_raw(dir, &auth_bytes)
-}
-
-pub(crate) fn write_auth_raw(dir: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = dir.join(format!("{DEVICES_AUTH}.tmp"));
-    let _ = fs::remove_file(&tmp);
-    let mut f = crate::fsutil::create_private(&tmp).ctx("create temporary devices.auth")?;
-    std::io::Write::write_all(&mut f, bytes).ctx("write devices.auth")?;
-    f.sync_all().ctx("fsync devices.auth")?;
-    drop(f);
-    fs::rename(&tmp, dir.join(DEVICES_AUTH)).ctx("replace devices.auth")?;
-    crate::fsutil::fsync_dir(dir)?;
-    Ok(())
+    write_public_atomic_owned(dir, DEVICES_AUTH, &auth_bytes, owner)
 }
 
 fn encode_blocked(ids: &[DeviceId]) -> Result<Vec<u8>> {
@@ -249,7 +238,7 @@ pub fn read_blocked(dir: &Path) -> Result<Vec<DeviceId>> {
     }
 }
 
-fn write_blocked(dir: &Path, ids: &[DeviceId]) -> Result<()> {
+fn write_blocked(dir: &Path, ids: &[DeviceId], owner: Option<VaultOwner>) -> Result<()> {
     if ids.is_empty() {
         match fs::remove_file(dir.join(DEVICES_BLOCKED)) {
             Ok(()) => return crate::fsutil::fsync_dir(dir),
@@ -263,14 +252,7 @@ fn write_blocked(dir: &Path, ids: &[DeviceId]) -> Result<()> {
         }
     }
     let bytes = encode_blocked(ids)?;
-    let tmp = dir.join(format!("{DEVICES_BLOCKED}.tmp"));
-    let _ = fs::remove_file(&tmp);
-    let mut f = crate::fsutil::create_private(&tmp).ctx("create temporary devices.blocked")?;
-    std::io::Write::write_all(&mut f, &bytes).ctx("write devices.blocked")?;
-    f.sync_all().ctx("fsync devices.blocked")?;
-    drop(f);
-    fs::rename(&tmp, dir.join(DEVICES_BLOCKED)).ctx("replace devices.blocked")?;
-    crate::fsutil::fsync_dir(dir)
+    write_public_atomic_owned(dir, DEVICES_BLOCKED, &bytes, owner)
 }
 
 /// Adds `id` to the blocked list (atomic write). Returns false if it was
@@ -280,8 +262,9 @@ pub fn add_blocked(dir: &Path, id: DeviceId) -> Result<bool> {
     if ids.contains(&id) {
         return Ok(false);
     }
+    let owner = VaultOwner::from_vault_dir(dir).ctx("stat vault directory")?;
     ids.push(id);
-    write_blocked(dir, &ids)?;
+    write_blocked(dir, &ids, owner)?;
     Ok(true)
 }
 
@@ -291,7 +274,8 @@ pub fn remove_blocked(dir: &Path, ids: &[DeviceId]) -> Result<Vec<DeviceId>> {
     let current = read_blocked(dir)?;
     let (gone, kept): (Vec<_>, Vec<_>) = current.into_iter().partition(|id| ids.contains(id));
     if !gone.is_empty() {
-        write_blocked(dir, &kept)?;
+        let owner = VaultOwner::from_vault_dir(dir).ctx("stat vault directory")?;
+        write_blocked(dir, &kept, owner)?;
     }
     Ok(gone)
 }

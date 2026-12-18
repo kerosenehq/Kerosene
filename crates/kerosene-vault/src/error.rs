@@ -18,6 +18,9 @@ pub enum Error {
     Db(rusqlite::Error),
     /// Another Kerosene process holds this vault.
     Busy,
+    /// Root refused an offline command: the vault's owner (this uid) has
+    /// processes running, e.g. the service.
+    OwnerBusy(u32),
     /// The directory is not a Kerosene vault.
     NotAVault,
     /// The target directory already exists and is not empty.
@@ -65,6 +68,11 @@ impl fmt::Display for Error {
             Error::Io { context, source } => write!(f, "{context}: {source}"),
             Error::Db(e) => write!(f, "index database: {e}"),
             Error::Busy => f.write_str("the vault is in use by another Kerosene process"),
+            Error::OwnerBusy(uid) => write!(
+                f,
+                "refusing to run as root while the vault's owner (uid {uid}) has processes running; \
+                 stop the service first (sudo systemctl stop kerosene)"
+            ),
             Error::NotAVault => f.write_str("not a Kerosene vault (no vault.header)"),
             Error::NotEmpty => f.write_str("target directory exists and is not empty"),
             Error::InvalidName(why) => write!(f, "invalid name: {why}"),

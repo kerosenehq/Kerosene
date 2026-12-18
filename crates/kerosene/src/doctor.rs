@@ -3,11 +3,12 @@
 //! Reads and prints nothing secret (no vault password, no keys, no decrypted
 //! filenames). Exits 1 if any check reports `FAIL`.
 
-use std::collections::HashSet;
-use std::ffi::CString;
+use std::collections::{HashSet, VecDeque};
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,6 +30,9 @@ const WARN_FREE_PCT: f64 = 10.0;
 const CERT_WARN_DAYS: i64 = 30;
 const BACKUP_STALE_SECS: i64 = 48 * 3600;
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+/// Above a vault of 100,000 photos with their thumbnails, previews and up to
+/// 65,536 shard folders, so only far larger vaults get a partial scan.
+const OWNERSHIP_SCAN_LIMIT: usize = 1_000_000;
 
 /// Options for [`run`].
 pub struct DoctorOptions {
@@ -123,6 +127,8 @@ struct ServiceInfo {
     active_state: String,
     sub_state: String,
     main_pid: u32,
+    user: Option<String>,
+    group: Option<String>,
     data_dir: Option<PathBuf>,
     listen_addrs: Vec<SocketAddr>,
     backup_dir: Option<PathBuf>,
@@ -182,14 +188,21 @@ pub fn run(opts: &DoctorOptions) -> ExitCode {
     // 8. Free space on data dir: WARN under 10% or 5 GiB.
     checks.push(check_disk_space(&data_dir));
 
-    // 9. Backups: configured or not, age of newest snapshot, pending signatures.
+    // 9. Ownership of the vault directory and its entries. The service's
+    //    User=/Group= only apply to the service's own data directory.
+    let owner_svc = service_info
+        .as_ref()
+        .filter(|s| same_dir(&data_dir, &service_data_dir(s)));
+    checks.push(check_ownership(&data_dir, owner_svc));
+
+    // 10. Backups: configured or not, age of newest snapshot, pending signatures.
     let backup_dir = opts
         .backup_dir
         .clone()
         .or_else(|| service_info.as_ref().and_then(|s| s.backup_dir.clone()));
     checks.push(check_backups(backup_dir.as_deref()));
 
-    // 10. Installed systemd unit matches the unit shipped by this release
+    // 11. Installed systemd unit matches the unit shipped by this release
     //     (packaged /usr/lib unit or install.sh /etc unit), plus dual-install
     //     and stale drop-in warnings.
     if !in_docker {
@@ -297,7 +310,6 @@ fn parse_url_socket_addr(url: &str) -> Option<SocketAddr> {
 }
 
 fn query_systemd_service() -> ServiceInfo {
-    let mut info = ServiceInfo::default();
     let Ok(out) = Command::new("systemctl")
         .args([
             "show",
@@ -310,22 +322,41 @@ fn query_systemd_service() -> ServiceInfo {
             "-p",
             "MainPID",
             "-p",
+            "User",
+            "-p",
+            "Group",
+            "-p",
             "ExecStart",
             "kerosene.service",
         ])
         .output()
     else {
-        return info;
+        return ServiceInfo::default();
     };
     let text = String::from_utf8_lossy(&out.stdout);
+    let mut info = parse_systemctl_show(&text);
+    if info.listen_addrs.is_empty() {
+        info.listen_addrs =
+            crate::detect_listen::read_listen_env(Path::new(crate::detect_listen::DEFAULT_LISTEN_ENV_PATH))
+                .map(|e| e.listen)
+                .unwrap_or_default();
+    }
+    info
+}
+
+fn parse_systemctl_show(text: &str) -> ServiceInfo {
+    let mut info = ServiceInfo::default();
     let mut exec_raw = String::new();
     for line in text.lines() {
         if let Some((k, v)) = line.split_once('=') {
+            let trimmed = v.trim();
             match k {
-                "LoadState" => info.load_state = v.trim().to_owned(),
-                "ActiveState" => info.active_state = v.trim().to_owned(),
-                "SubState" => info.sub_state = v.trim().to_owned(),
-                "MainPID" => info.main_pid = v.trim().parse().unwrap_or(0),
+                "LoadState" => info.load_state = trimmed.to_owned(),
+                "ActiveState" => info.active_state = trimmed.to_owned(),
+                "SubState" => info.sub_state = trimmed.to_owned(),
+                "MainPID" => info.main_pid = trimmed.parse().unwrap_or(0),
+                "User" if !trimmed.is_empty() => info.user = Some(trimmed.to_owned()),
+                "Group" if !trimmed.is_empty() => info.group = Some(trimmed.to_owned()),
                 "ExecStart" => exec_raw = v.to_owned(),
                 _ => {}
             }
@@ -333,13 +364,7 @@ fn query_systemd_service() -> ServiceInfo {
     }
     let parsed = parse_exec_start(&exec_raw);
     info.data_dir = parsed.data_dir;
-    info.listen_addrs = if !parsed.listen_addrs.is_empty() {
-        parsed.listen_addrs
-    } else {
-        crate::detect_listen::read_listen_env(Path::new(crate::detect_listen::DEFAULT_LISTEN_ENV_PATH))
-            .map(|e| e.listen)
-            .unwrap_or_default()
-    };
+    info.listen_addrs = parsed.listen_addrs;
     info.backup_dir = parsed.backup_dir;
     info
 }
@@ -1150,6 +1175,565 @@ fn evaluate_disk_space(data_dir: &Path, avail: u64, total: u64) -> Check {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnerSpec {
+    uid: u32,
+    gid: u32,
+    user: Option<String>,
+    group: Option<String>,
+}
+
+impl OwnerSpec {
+    fn from_ids(uid: u32, gid: u32) -> Self {
+        OwnerSpec {
+            uid,
+            gid,
+            user: lookup_user_by_uid(uid),
+            group: lookup_group_by_gid(gid),
+        }
+    }
+
+    fn display_pair(&self) -> String {
+        let u = self
+            .user
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.uid.to_string());
+        let g = self
+            .group
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.gid.to_string());
+        format!("{u}:{g}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ServiceOwnerLookup {
+    None,
+    Resolved(OwnerSpec),
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnershipScan {
+    dir_owner: Option<OwnerSpec>,
+    service_owner: ServiceOwnerLookup,
+    checked: usize,
+    mismatched: usize,
+    unreadable_dirs: usize,
+    io_error: Option<String>,
+    truncated: bool,
+    missing: bool,
+}
+
+fn lookup_user_by_uid(uid: u32) -> Option<String> {
+    // SAFETY: libc::passwd is a plain C struct for which all-zeros is valid.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 4096];
+    let mut res: *mut libc::passwd = std::ptr::null_mut();
+    // Retry with a bigger buffer on ERANGE.
+    let rc = loop {
+        // SAFETY: getpwuid_r writes into our valid passwd struct and buffer.
+        let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        break rc;
+    };
+    if rc == 0 && !res.is_null() && !pwd.pw_name.is_null() {
+        // SAFETY: pw_name points to a NUL-terminated string inside `buf`.
+        unsafe { CStr::from_ptr(pwd.pw_name) }
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    } else {
+        None
+    }
+}
+
+fn lookup_group_by_gid(gid: u32) -> Option<String> {
+    // SAFETY: libc::group is a plain C struct for which all-zeros is valid.
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 4096];
+    let mut res: *mut libc::group = std::ptr::null_mut();
+    // A long group member list can need more than 4 KiB (ERANGE).
+    let rc = loop {
+        // SAFETY: getgrgid_r writes into our valid group struct and buffer.
+        let rc = unsafe { libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        break rc;
+    };
+    if rc == 0 && !res.is_null() && !grp.gr_name.is_null() {
+        // SAFETY: gr_name points to a NUL-terminated string inside `buf`.
+        unsafe { CStr::from_ptr(grp.gr_name) }
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+    } else {
+        None
+    }
+}
+
+fn lookup_user_by_name(name: &str) -> Option<(u32, u32, String)> {
+    let cname = CString::new(name).ok()?;
+    // SAFETY: libc::passwd is a plain C struct for which all-zeros is valid.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 4096];
+    let mut res: *mut libc::passwd = std::ptr::null_mut();
+    // Retry with a bigger buffer on ERANGE.
+    let rc = loop {
+        // SAFETY: getpwnam_r with valid NUL-terminated name, passwd struct, and buffer.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                cname.as_ptr(),
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        break rc;
+    };
+    if rc == 0 && !res.is_null() && !pwd.pw_name.is_null() {
+        // SAFETY: pw_name points to a NUL-terminated string inside `buf`.
+        let canon = unsafe { CStr::from_ptr(pwd.pw_name) }
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+            .unwrap_or_else(|| name.to_owned());
+        Some((pwd.pw_uid, pwd.pw_gid, canon))
+    } else {
+        None
+    }
+}
+
+fn lookup_group_by_name(name: &str) -> Option<(u32, String)> {
+    let cname = CString::new(name).ok()?;
+    // SAFETY: libc::group is a plain C struct for which all-zeros is valid.
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 4096];
+    let mut res: *mut libc::group = std::ptr::null_mut();
+    // A long group member list can need more than 4 KiB (ERANGE).
+    let rc = loop {
+        // SAFETY: getgrnam_r with valid NUL-terminated name, group struct, and buffer.
+        let rc = unsafe {
+            libc::getgrnam_r(
+                cname.as_ptr(),
+                &mut grp,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut res,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        break rc;
+    };
+    if rc == 0 && !res.is_null() && !grp.gr_name.is_null() {
+        // SAFETY: gr_name points to a NUL-terminated string inside `buf`.
+        let canon = unsafe { CStr::from_ptr(grp.gr_name) }
+            .to_str()
+            .ok()
+            .map(str::to_owned)
+            .unwrap_or_else(|| name.to_owned());
+        Some((grp.gr_gid, canon))
+    } else {
+        None
+    }
+}
+
+fn resolve_service_owner(svc: Option<&ServiceInfo>) -> ServiceOwnerLookup {
+    let Some(info) = svc else {
+        return ServiceOwnerLookup::None;
+    };
+    if info.load_state != "loaded" {
+        return ServiceOwnerLookup::None;
+    }
+    let Some(user_str) = info.user.as_deref() else {
+        return ServiceOwnerLookup::None;
+    };
+    let (uid, primary_gid, user_name) = if let Some((u, g, name)) = lookup_user_by_name(user_str) {
+        (u, g, Some(name))
+    } else if let Ok(num_uid) = user_str.parse::<u32>() {
+        // SAFETY: libc::passwd is a plain C struct for which all-zeros is valid.
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0u8; 4096];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        // Retry with a bigger buffer on ERANGE.
+        let rc = loop {
+            // SAFETY: getpwuid_r writes into our valid passwd struct and buffer.
+            let rc =
+                unsafe { libc::getpwuid_r(num_uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
+            if rc == libc::ERANGE && buf.len() < 1 << 20 {
+                buf.resize(buf.len() * 2, 0);
+                continue;
+            }
+            break rc;
+        };
+        if rc == 0 && !res.is_null() {
+            let name = (!pwd.pw_name.is_null())
+                .then(|| {
+                    // SAFETY: pw_name points to a NUL-terminated string inside `buf`.
+                    unsafe { CStr::from_ptr(pwd.pw_name) }
+                        .to_str()
+                        .ok()
+                        .map(str::to_owned)
+                })
+                .flatten();
+            (num_uid, pwd.pw_gid, name)
+        } else {
+            (num_uid, num_uid, None)
+        }
+    } else {
+        return ServiceOwnerLookup::Unknown(format!(
+            "service user '{user_str}' from kerosene.service does not exist"
+        ));
+    };
+
+    let (gid, group_name) = match info.group.as_deref() {
+        Some(group_str) => {
+            if let Some((g, name)) = lookup_group_by_name(group_str) {
+                (g, Some(name))
+            } else if let Ok(num_gid) = group_str.parse::<u32>() {
+                (num_gid, lookup_group_by_gid(num_gid))
+            } else {
+                return ServiceOwnerLookup::Unknown(format!(
+                    "service group '{group_str}' from kerosene.service does not exist"
+                ));
+            }
+        }
+        None => (primary_gid, lookup_group_by_gid(primary_gid)),
+    };
+
+    ServiceOwnerLookup::Resolved(OwnerSpec {
+        uid,
+        gid,
+        user: user_name,
+        group: group_name,
+    })
+}
+
+/// The data directory `kerosene.service` uses (`--data`, else the default).
+fn service_data_dir(svc: &ServiceInfo) -> PathBuf {
+    svc.data_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/var/lib/kerosene"))
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    // A leading `-` would be read as an option by chown/find.
+    let s = if s.starts_with('-') { format!("./{s}") } else { s };
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'))
+    {
+        s
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn check_ownership(data_dir: &Path, svc: Option<&ServiceInfo>) -> Check {
+    let service_owner = resolve_service_owner(svc);
+    // `chown -R` and `find` do not descend into a symlink given as their
+    // argument, so report (and print commands for) the real directory.
+    let real;
+    let data_dir = if fs::symlink_metadata(data_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        real = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        real.as_path()
+    } else {
+        data_dir
+    };
+    let scan = scan_ownership(data_dir, service_owner, OWNERSHIP_SCAN_LIMIT);
+    evaluate_ownership(data_dir, &scan)
+}
+
+fn scan_ownership(data_dir: &Path, service_owner: ServiceOwnerLookup, scan_limit: usize) -> OwnershipScan {
+    let mut scan = OwnershipScan {
+        dir_owner: None,
+        service_owner,
+        checked: 0,
+        mismatched: 0,
+        unreadable_dirs: 0,
+        io_error: None,
+        truncated: false,
+        missing: false,
+    };
+
+    let dir_meta = match fs::metadata(data_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            scan.missing = true;
+            return scan;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            scan.unreadable_dirs = 1;
+            return scan;
+        }
+        Err(e) => {
+            scan.io_error = Some(e.to_string());
+            return scan;
+        }
+    };
+    if !dir_meta.is_dir() {
+        scan.io_error = Some("not a directory".into());
+        return scan;
+    }
+    if matches!(scan.service_owner, ServiceOwnerLookup::Unknown(_)) {
+        // Reported as FAIL without looking at the entries.
+        return scan;
+    }
+
+    let dir_owner = OwnerSpec::from_ids(dir_meta.uid(), dir_meta.gid());
+    let (expected_uid, expected_gid) = match &scan.service_owner {
+        ServiceOwnerLookup::Resolved(svc) => (svc.uid, svc.gid),
+        _ => (dir_owner.uid, dir_owner.gid),
+    };
+    scan.dir_owner = Some(dir_owner);
+
+    // Breadth-first scan so top-level files (vault.header, index.db, tls/,
+    // devices.*, vault.lock) and shard directories are checked before leaf blobs.
+    let mut queue = VecDeque::new();
+    queue.push_back(data_dir.to_path_buf());
+    while let Some(dir) = queue.pop_front() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                scan.unreadable_dirs += 1;
+                continue;
+            }
+            Err(e) => {
+                scan.io_error.get_or_insert_with(|| e.to_string());
+                continue;
+            }
+        };
+        for entry in entries {
+            if scan.checked >= scan_limit {
+                scan.truncated = true;
+                return scan;
+            }
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    scan.unreadable_dirs += 1;
+                    continue;
+                }
+                Err(e) => {
+                    scan.io_error.get_or_insert_with(|| e.to_string());
+                    continue;
+                }
+            };
+            let path = entry.path();
+            // lstat: never follow symlinks inside the vault directory.
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    scan.unreadable_dirs += 1;
+                    continue;
+                }
+                Err(e) => {
+                    scan.io_error.get_or_insert_with(|| e.to_string());
+                    continue;
+                }
+            };
+            scan.checked += 1;
+            if meta.uid() != expected_uid || meta.gid() != expected_gid {
+                scan.mismatched += 1;
+            }
+            if meta.file_type().is_dir() {
+                queue.push_back(path);
+            }
+        }
+    }
+    scan
+}
+
+fn evaluate_ownership(data_dir: &Path, scan: &OwnershipScan) -> Check {
+    if scan.missing {
+        return Check::fail(
+            "ownership",
+            format!("data directory {} does not exist", data_dir.display()),
+            "Pass --data DIR or initialize the vault first.",
+        );
+    }
+    if let ServiceOwnerLookup::Unknown(why) = &scan.service_owner {
+        return Check::fail(
+            "ownership",
+            why.clone(),
+            "Fix User=/Group= in kerosene.service or create the missing system user/group.",
+        );
+    }
+    let Some(dir_owner) = &scan.dir_owner else {
+        return if scan.unreadable_dirs > 0 {
+            Check::warn(
+                "ownership",
+                format!("cannot inspect {} (permission denied)", data_dir.display()),
+                "Run `sudo kerosene doctor` to check vault ownership.",
+            )
+        } else {
+            Check::fail(
+                "ownership",
+                format!(
+                    "cannot inspect {}: {}",
+                    data_dir.display(),
+                    scan.io_error.as_deref().unwrap_or("unknown error")
+                ),
+                "Check that the data directory exists and is accessible.",
+            )
+        };
+    };
+
+    let (expected, top_dir_mismatch) = match &scan.service_owner {
+        ServiceOwnerLookup::Resolved(svc) => (svc, dir_owner.uid != svc.uid || dir_owner.gid != svc.gid),
+        _ => (dir_owner, false),
+    };
+    let repair = format!(
+        "Run `sudo chown -R {} {}`.",
+        expected.display_pair(),
+        shell_quote_path(data_dir)
+    );
+
+    if top_dir_mismatch {
+        let mut msg = format!(
+            "{} is owned by {}, expected {} (from kerosene.service)",
+            data_dir.display(),
+            dir_owner.display_pair(),
+            expected.display_pair()
+        );
+        if scan.mismatched > 0 {
+            let (noun, verb) = if scan.mismatched == 1 {
+                ("entry", "has")
+            } else {
+                ("entries", "have")
+            };
+            msg.push_str(&format!(
+                "; {} {noun} inside also {verb} a different owner",
+                scan.mismatched
+            ));
+            if scan.truncated {
+                msg.push_str(&format!(" (checked first {} entries)", scan.checked));
+            }
+        } else if scan.unreadable_dirs > 0 {
+            msg.push_str("; could not read entries inside (permission denied)");
+        }
+        return Check::fail("ownership", msg, repair);
+    }
+
+    if scan.mismatched > 0 {
+        let (noun, verb) = if scan.mismatched == 1 {
+            ("entry", "has")
+        } else {
+            ("entries", "have")
+        };
+        let scope = if scan.truncated {
+            format!(" (checked first {} entries)", scan.checked)
+        } else {
+            String::new()
+        };
+        let unread = if scan.unreadable_dirs > 0 {
+            let dir_noun = if scan.unreadable_dirs == 1 {
+                "directory"
+            } else {
+                "directories"
+            };
+            format!("; {} {dir_noun} could not be read", scan.unreadable_dirs)
+        } else {
+            String::new()
+        };
+        return Check::fail(
+            "ownership",
+            format!(
+                "{} {noun} in {} {verb} a different owner than {}{scope}{unread}",
+                scan.mismatched,
+                data_dir.display(),
+                expected.display_pair()
+            ),
+            repair,
+        );
+    }
+
+    if scan.unreadable_dirs > 0 {
+        let msg = if scan.checked == 0 {
+            format!("cannot read {} (permission denied)", data_dir.display())
+        } else {
+            let dir_noun = if scan.unreadable_dirs == 1 {
+                "directory"
+            } else {
+                "directories"
+            };
+            format!(
+                "could not read {} {dir_noun} in {} (permission denied; {} entries checked)",
+                scan.unreadable_dirs,
+                data_dir.display(),
+                scan.checked
+            )
+        };
+        return Check::warn(
+            "ownership",
+            msg,
+            "Run `sudo kerosene doctor` to check vault ownership.",
+        );
+    }
+
+    if let Some(err) = &scan.io_error {
+        return Check::fail(
+            "ownership",
+            format!("could not scan {}: {err}", data_dir.display()),
+            "Check permissions and filesystem health on the data directory.",
+        );
+    }
+
+    if scan.truncated {
+        // Not OK: the entries left out may be the wrong ones.
+        Check::warn(
+            "ownership",
+            format!(
+                "first {} entries in {} match owner {}; the rest were not checked (scan limit)",
+                scan.checked,
+                data_dir.display(),
+                expected.display_pair()
+            ),
+            format!(
+                "To count wrongly owned entries in the whole vault, run `sudo find {} \\( ! -uid {} -o ! -gid {} \\) | wc -l`.",
+                shell_quote_path(data_dir),
+                expected.uid,
+                expected.gid
+            ),
+        )
+    } else {
+        let noun = if scan.checked == 1 { "entry" } else { "entries" };
+        Check::ok(
+            "ownership",
+            format!(
+                "{} owned by {} ({} {noun} checked)",
+                data_dir.display(),
+                expected.display_pair(),
+                scan.checked
+            ),
+        )
+    }
+}
+
 fn check_backups(backup_dir: Option<&Path>) -> Check {
     let Some(dir) = backup_dir else {
         return Check::warn(
@@ -1747,5 +2331,228 @@ mod tests {
         assert!(check_packaged_dropins(&dropin_dir).is_none());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_systemctl_show_reads_user_and_group() {
+        let out = "\
+LoadState=loaded
+ActiveState=active
+SubState=running
+MainPID=1234
+User=vaultsvc
+Group=vaultgrp
+ExecStart={ path=/usr/bin/kerosene ; argv[]=/usr/bin/kerosene --data /srv/kero serve ; ignore_errors=no }
+";
+        let info = parse_systemctl_show(out);
+        assert_eq!(info.load_state, "loaded");
+        assert_eq!(info.active_state, "active");
+        assert_eq!(info.main_pid, 1234);
+        assert_eq!(info.user.as_deref(), Some("vaultsvc"));
+        assert_eq!(info.group.as_deref(), Some("vaultgrp"));
+        assert_eq!(info.data_dir, Some(PathBuf::from("/srv/kero")));
+    }
+
+    #[test]
+    fn evaluate_ownership_all_cases() {
+        let dir = Path::new("/var/lib/kerosene");
+        let kero = OwnerSpec {
+            uid: 999,
+            gid: 999,
+            user: Some("kerosene".into()),
+            group: Some("kerosene".into()),
+        };
+        let root = OwnerSpec {
+            uid: 0,
+            gid: 0,
+            user: Some("root".into()),
+            group: Some("root".into()),
+        };
+        let docker = OwnerSpec {
+            uid: 10001,
+            gid: 10001,
+            user: None,
+            group: None,
+        };
+
+        // 1. All correct.
+        let ok = evaluate_ownership(
+            dir,
+            &OwnershipScan {
+                dir_owner: Some(kero.clone()),
+                service_owner: ServiceOwnerLookup::Resolved(kero.clone()),
+                checked: 42,
+                mismatched: 0,
+                unreadable_dirs: 0,
+                io_error: None,
+                truncated: false,
+                missing: false,
+            },
+        );
+        assert_eq!(ok.id, "ownership");
+        assert_eq!(ok.status, Status::Ok);
+        assert!(ok.message.contains("kerosene:kerosene"));
+        assert!(ok.message.contains("42 entries"));
+
+        // 2. Some wrong entries -> FAIL with count and exact repair command.
+        let wrong = evaluate_ownership(
+            dir,
+            &OwnershipScan {
+                dir_owner: Some(kero.clone()),
+                service_owner: ServiceOwnerLookup::Resolved(kero.clone()),
+                checked: 50,
+                mismatched: 3,
+                unreadable_dirs: 0,
+                io_error: None,
+                truncated: false,
+                missing: false,
+            },
+        );
+        assert_eq!(wrong.status, Status::Fail);
+        assert!(wrong.message.contains("3 entries"));
+        assert_eq!(
+            wrong.fix.as_deref(),
+            Some("Run `sudo chown -R kerosene:kerosene /var/lib/kerosene`.")
+        );
+
+        // 3. Wrong top directory on a service install -> FAIL with service owner repair command.
+        let wrong_top = evaluate_ownership(
+            dir,
+            &OwnershipScan {
+                dir_owner: Some(root.clone()),
+                service_owner: ServiceOwnerLookup::Resolved(kero.clone()),
+                checked: 10,
+                mismatched: 2,
+                unreadable_dirs: 0,
+                io_error: None,
+                truncated: false,
+                missing: false,
+            },
+        );
+        assert_eq!(wrong_top.status, Status::Fail);
+        assert!(wrong_top.message.contains("root:root"));
+        assert!(wrong_top.message.contains("kerosene:kerosene"));
+        assert!(wrong_top.message.contains("2 entries"));
+        assert_eq!(
+            wrong_top.fix.as_deref(),
+            Some("Run `sudo chown -R kerosene:kerosene /var/lib/kerosene`.")
+        );
+
+        // 4. Unreadable directory -> WARN needing sudo (never OK).
+        let unreadable = evaluate_ownership(
+            dir,
+            &OwnershipScan {
+                dir_owner: Some(kero.clone()),
+                service_owner: ServiceOwnerLookup::Resolved(kero.clone()),
+                checked: 0,
+                mismatched: 0,
+                unreadable_dirs: 1,
+                io_error: None,
+                truncated: false,
+                missing: false,
+            },
+        );
+        assert_eq!(unreadable.status, Status::Warn);
+        assert!(
+            unreadable
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("sudo kerosene doctor")
+        );
+
+        // 5. Partially unreadable subdirectory -> still WARN (never OK).
+        let partial_unreadable = evaluate_ownership(
+            dir,
+            &OwnershipScan {
+                dir_owner: Some(kero.clone()),
+                service_owner: ServiceOwnerLookup::None,
+                checked: 15,
+                mismatched: 0,
+                unreadable_dirs: 2,
+                io_error: None,
+                truncated: false,
+                missing: false,
+            },
+        );
+        assert_eq!(partial_unreadable.status, Status::Warn);
+        assert!(partial_unreadable.message.contains("2 directories"));
+
+        // 6. Docker numeric fallback (uid 10001 with no passwd name).
+        let docker_wrong = evaluate_ownership(
+            Path::new("/data"),
+            &OwnershipScan {
+                dir_owner: Some(docker.clone()),
+                service_owner: ServiceOwnerLookup::None,
+                checked: 10,
+                mismatched: 1,
+                unreadable_dirs: 0,
+                io_error: None,
+                truncated: false,
+                missing: false,
+            },
+        );
+        assert_eq!(docker_wrong.status, Status::Fail);
+        assert!(docker_wrong.message.contains("1 entry"));
+        assert!(docker_wrong.message.contains("10001:10001"));
+        assert_eq!(
+            docker_wrong.fix.as_deref(),
+            Some("Run `sudo chown -R 10001:10001 /data`.")
+        );
+
+        // 7. Truncated scan -> WARN, never OK for entries it did not check.
+        let truncated = evaluate_ownership(
+            dir,
+            &OwnershipScan {
+                dir_owner: Some(kero),
+                service_owner: ServiceOwnerLookup::None,
+                checked: OWNERSHIP_SCAN_LIMIT,
+                mismatched: 0,
+                unreadable_dirs: 0,
+                io_error: None,
+                truncated: true,
+                missing: false,
+            },
+        );
+        assert_eq!(truncated.status, Status::Warn);
+        assert!(truncated.message.contains("the rest were not checked"));
+        assert!(
+            truncated
+                .fix
+                .as_deref()
+                .unwrap()
+                .contains("sudo find /var/lib/kerosene \\( ! -uid 999 -o ! -gid 999 \\)")
+        );
+    }
+
+    #[test]
+    fn scan_ownership_does_not_follow_symlinks_and_respects_limit() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).unwrap();
+        let hex: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("kerosene-doctor-own-{hex}"));
+        let outside = std::env::temp_dir().join(format!("kerosene-doctor-out-{hex}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        for i in 0..8 {
+            fs::write(outside.join(format!("ext-{i}")), b"x").unwrap();
+        }
+        fs::write(dir.join("a"), b"1").unwrap();
+        fs::write(dir.join("b"), b"2").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("link-out")).unwrap();
+
+        // Symlink to outside directory must be counted once (lstat) and not traversed.
+        let full = scan_ownership(&dir, ServiceOwnerLookup::None, 100);
+        assert_eq!(full.checked, 3);
+        assert_eq!(full.mismatched, 0);
+        assert!(!full.truncated);
+
+        // Limit stops early and sets truncated.
+        let capped = scan_ownership(&dir, ServiceOwnerLookup::None, 2);
+        assert_eq!(capped.checked, 2);
+        assert!(capped.truncated);
+
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
     }
 }

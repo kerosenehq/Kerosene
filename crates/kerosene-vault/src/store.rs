@@ -10,9 +10,9 @@
 //! about the folder tree is a client rule (see [`crate::tree`]).
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Write as _};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use kerosene_crypto::secret::SecretBuf;
@@ -28,7 +28,10 @@ pub use kerosene_client::model::{BlobRef, DerivativeRef, NodeRow, NodeWrite, Sna
 
 use crate::blobs::BlobStore;
 use crate::error::IoContext;
-use crate::fsutil::{fsync_dir, is_empty_or_missing, mkdir_private, write_atomic};
+use crate::fsutil::{
+    VaultOwner, fsync_dir, is_empty_or_missing, mkdir_private, open_or_create_private,
+    reject_symlink_or_non_dir, write_atomic_owned,
+};
 use crate::vault::{HEADER, INDEX, now_ms, take_lock};
 use crate::{Error, Result, schema};
 
@@ -69,6 +72,8 @@ pub struct Store {
     server_key: SecretBuf,
     key_hash: [u8; 32],
     cleanup: Cleanup,
+    owner: Option<VaultOwner>,
+    preexisting_db_sides: [bool; 3],
     _lock: File,
 }
 
@@ -172,10 +177,13 @@ impl Store {
         // In setup mode `dir` already exists and the server is already inside
         // its Landlock sandbox, which forbids touching `dir`'s parent.
         let res = (|| -> Result<()> {
-            let lock = take_lock(dir)?;
-            let blob_store = BlobStore::new(dir);
+            let owner = VaultOwner::for_offline_vault(dir)?;
+            let lock = take_lock(dir, owner)?;
+            let blob_store = BlobStore::with_owner(dir, owner);
             blob_store.create_dirs()?;
-            let db = schema::open(&dir.join(INDEX), server_key, true)?;
+            let index_path = dir.join(INDEX);
+            let preexisting_db_sides = schema::pre_existing_side_files(&index_path, owner);
+            let db = schema::open(&index_path, server_key, true, owner)?;
             let store = Store {
                 dir: dir.to_path_buf(),
                 header: header.clone(),
@@ -184,6 +192,8 @@ impl Store {
                 server_key: SecretBuf::from_slice(server_key)?,
                 key_hash: Sha256::digest(server_key).into(),
                 cleanup: Cleanup::default(),
+                owner,
+                preexisting_db_sides,
                 _lock: lock,
             };
             store.apply(first_write)?;
@@ -192,7 +202,7 @@ impl Store {
             // `vault.header` and release the lock last.
             let Store { db, _lock: lock, .. } = store;
             db.close().map_err(|(_, e)| Error::from(e))?;
-            write_atomic(dir, HEADER, &header.to_bytes())?;
+            write_atomic_owned(dir, HEADER, &header.to_bytes(), owner)?;
             fsync_dir(dir)?;
             drop(lock);
             Ok(())
@@ -285,11 +295,14 @@ impl Store {
                 fsync_dir(parent)?;
             }
         }
-        let lock = take_lock(dir)?;
-        let store = BlobStore::new(dir);
+        let owner = VaultOwner::for_offline_vault(dir)?;
+        let lock = take_lock(dir, owner)?;
+        let store = BlobStore::with_owner(dir, owner);
         store.create_dirs()?;
-        write_atomic(dir, HEADER, &header.to_bytes())?;
-        let db = schema::open(&dir.join(INDEX), server_key, true)?;
+        write_atomic_owned(dir, HEADER, &header.to_bytes(), owner)?;
+        let index_path = dir.join(INDEX);
+        let preexisting_db_sides = schema::pre_existing_side_files(&index_path, owner);
+        let db = schema::open(&index_path, server_key, true, owner)?;
         fsync_dir(dir)?;
         Ok(Store {
             dir: dir.to_path_buf(),
@@ -299,6 +312,8 @@ impl Store {
             server_key: SecretBuf::from_slice(server_key)?,
             key_hash: Sha256::digest(server_key).into(),
             cleanup: Cleanup::default(),
+            owner,
+            preexisting_db_sides,
             _lock: lock,
         })
     }
@@ -306,7 +321,8 @@ impl Store {
     /// Opens the vault in `dir` with `K_server`, then removes stale staging
     /// files and orphan blobs.
     pub fn open(dir: &Path, server_key: &[u8]) -> Result<Store> {
-        Self::open_index(dir, INDEX, server_key, take_lock(dir)?, true)
+        let owner = VaultOwner::for_offline_vault(dir)?;
+        Self::open_index(dir, INDEX, server_key, take_lock(dir, owner)?, true, owner)
     }
 
     pub(crate) fn open_index(
@@ -315,15 +331,17 @@ impl Store {
         server_key: &[u8],
         lock: File,
         clean: bool,
+        owner: Option<VaultOwner>,
     ) -> Result<Store> {
         let header = crate::vault::read_header(dir)?;
-        let store = BlobStore::new(dir);
+        let store = BlobStore::with_owner(dir, owner);
         store.create_dirs()?;
         let path = dir.join(index);
         if !path.exists() {
             return Err(Error::Corrupt("index.db is missing; restore it from a backup"));
         }
-        let db = schema::open(&path, server_key, false)?;
+        let preexisting_db_sides = schema::pre_existing_side_files(&path, owner);
+        let db = schema::open(&path, server_key, false, owner)?;
         let mut s = Store {
             dir: dir.to_path_buf(),
             header,
@@ -332,6 +350,8 @@ impl Store {
             server_key: SecretBuf::from_slice(server_key)?,
             key_hash: Sha256::digest(server_key).into(),
             cleanup: Cleanup::default(),
+            owner,
+            preexisting_db_sides,
             _lock: lock,
         };
         if clean {
@@ -340,11 +360,16 @@ impl Store {
         Ok(s)
     }
 
+    fn ensure_db_side_files_owner(&self) -> Result<()> {
+        schema::ensure_side_files_owner(&self.dir.join(INDEX), self.owner, self.preexisting_db_sides)
+    }
+
     fn remove_orphans(&self) -> Result<Cleanup> {
         self.db.execute(
             "DELETE FROM uploads WHERE touched_at < ?1",
             [now_ms() - UPLOAD_EXPIRY_MS],
         )?;
+        self.ensure_db_side_files_owner()?;
         let keep: std::collections::HashSet<PathBuf> = self
             .uploads()?
             .iter()
@@ -386,6 +411,10 @@ impl Store {
     /// The blob store.
     pub fn blobs(&self) -> &BlobStore {
         &self.store
+    }
+
+    pub(crate) fn owner(&self) -> Option<VaultOwner> {
+        self.owner
     }
 
     pub(crate) fn set_header(&mut self, header: VaultHeader) {
@@ -479,6 +508,7 @@ impl Store {
         });
         match result {
             Ok(seq) => {
+                self.ensure_db_side_files_owner()?;
                 // The rows are gone and committed; the files are orphans now.
                 // Startup cleanup catches any removal that fails here.
                 for b in &doomed {
@@ -488,6 +518,8 @@ impl Store {
             }
             Err(e) => {
                 let _ = self.db.execute_batch("ROLLBACK");
+                // The failed write may still have created the WAL file.
+                let _ = self.ensure_db_side_files_owner();
                 Err(e)
             }
         }
@@ -779,6 +811,7 @@ impl Store {
                 }
                 e => e.into(),
             })?;
+        self.ensure_db_side_files_owner()?;
         Ok(Upload {
             id,
             blob: *blob,
@@ -824,14 +857,11 @@ impl Store {
     /// Opens the upload's staging file at its durable length, for appending.
     pub fn upload_writer(&self, id: &BlobId) -> Result<UploadWriter> {
         let up = self.upload(id)?;
+        if self.owner.is_some() {
+            reject_symlink_or_non_dir(&self.dir.join("staging"))?;
+        }
         let path = upload_path(&self.store, id);
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(&path)
-            .ctx("open upload staging file")?;
+        let file = open_or_create_private(&path, true, true, self.owner).ctx("open upload staging file")?;
         let on_disk = file.metadata().ctx("stat upload staging file")?.len();
         let received = up.received.min(on_disk);
         file.set_len(received).ctx("truncate upload staging file")?;
@@ -858,6 +888,7 @@ impl Store {
             "UPDATE uploads SET received = ?2, touched_at = ?3 WHERE id = ?1",
             params![&w.upload.id.as_bytes()[..], w.upload.received as i64, now_ms()],
         )?;
+        self.ensure_db_side_files_owner()?;
         Ok(())
     }
 
@@ -866,6 +897,7 @@ impl Store {
         let n = self
             .db
             .execute("DELETE FROM uploads WHERE id = ?1", [&id.as_bytes()[..]])?;
+        self.ensure_db_side_files_owner()?;
         let _ = fs::remove_file(upload_path(&self.store, id));
         if n == 0 { Err(Error::NotFound) } else { Ok(()) }
     }
@@ -942,7 +974,7 @@ impl Store {
                 }
             }
         }
-        write_atomic(&self.dir, HEADER, &h.to_bytes())?;
+        write_atomic_owned(&self.dir, HEADER, &h.to_bytes(), self.owner)?;
         self.header = h;
         Ok(())
     }
@@ -1054,8 +1086,8 @@ impl Store {
             .collect();
         // Write roster and auth mirror before the header so a crash never
         // leaves the header pointing at an unwritten roster.
-        crate::devices::write_roster_and_auth(&self.dir, &roster_ct, auth_entries)?;
-        write_atomic(&self.dir, HEADER, &h.to_bytes())?;
+        crate::devices::write_roster_and_auth(&self.dir, &roster_ct, auth_entries, self.owner)?;
+        write_atomic_owned(&self.dir, HEADER, &h.to_bytes(), self.owner)?;
         self.header = h;
         // A revoked device no longer needs a panic block.
         crate::devices::remove_blocked(&self.dir, &removed)?;

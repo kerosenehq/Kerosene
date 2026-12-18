@@ -12,11 +12,12 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
 use std::net::IpAddr;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use kerosene_vault::fsutil::{VaultOwner, mkdir_private_owned, write_atomic_file_owned};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
@@ -195,18 +196,14 @@ pub fn interface_addresses() -> Vec<IpAddr> {
     out
 }
 
-fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<(), TlsError> {
-    let tmp = path.with_extension("tmp");
-    let _ = fs::remove_file(&tmp);
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp)
-        .map_err(err)?;
-    f.write_all(data).map_err(err)?;
-    f.sync_all().map_err(err)?;
-    fs::rename(&tmp, path).map_err(err)
+fn write_file(
+    dir: &Path,
+    name: &str,
+    data: &[u8],
+    mode: u32,
+    owner: Option<VaultOwner>,
+) -> Result<(), TlsError> {
+    write_atomic_file_owned(dir, name, data, mode, owner).map_err(err)
 }
 
 /// Creates a new CA and server certificate for `names`, replacing any in
@@ -214,11 +211,15 @@ fn write_file(path: &Path, data: &[u8], mode: u32) -> Result<(), TlsError> {
 pub fn generate(data_dir: &Path, names: &[String]) -> Result<String, TlsError> {
     let paths = TlsPaths::new(data_dir);
     let dir = paths.ca_cert.parent().expect("tls dir");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(err)?;
+    if !data_dir.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(data_dir)
+            .map_err(err)?;
+    }
+    let owner = VaultOwner::from_vault_dir(data_dir).map_err(err)?;
+    mkdir_private_owned(dir, owner).map_err(err)?;
     let now = OffsetDateTime::now_utc();
 
     let mut tag = [0u8; 4];
@@ -252,10 +253,22 @@ pub fn generate(data_dir: &Path, names: &[String]) -> Result<String, TlsError> {
     drop(issuer);
     drop(ca_key); // the CA signs nothing else, ever
 
-    write_file(&paths.server_key, server_key.serialize_pem().as_bytes(), 0o600)?;
-    write_file(&paths.server_cert, leaf_cert.pem().as_bytes(), 0o644)?;
-    write_file(&paths.ca_cert, ca_cert.pem().as_bytes(), 0o644)?;
-    write_file(&paths.names, (names.join("\n") + "\n").as_bytes(), 0o644)?;
+    write_file(
+        dir,
+        "server.key",
+        server_key.serialize_pem().as_bytes(),
+        0o600,
+        owner,
+    )?;
+    write_file(dir, "server.crt", leaf_cert.pem().as_bytes(), 0o644, owner)?;
+    write_file(dir, "ca.crt", ca_cert.pem().as_bytes(), 0o644, owner)?;
+    write_file(
+        dir,
+        "names.txt",
+        (names.join("\n") + "\n").as_bytes(),
+        0o644,
+        owner,
+    )?;
     Ok(fingerprint(ca_cert.der()))
 }
 

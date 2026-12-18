@@ -351,6 +351,22 @@ Kerosene starts):
 - **Offline / manual backups**: run `kerosene backup /mnt/backup` (or
   `kerosene backup --url https://192.168.1.20:8443` while the server is
   running).
+  Run with `sudo`, it keeps the backup folder's owner, so the same folder can
+  also take scheduled backups. Create the folder for the service first, because
+  a folder `sudo kerosene backup` creates itself belongs to root and the
+  service cannot write to it:
+
+  ```sh
+  sudo install -d -o kerosene -g kerosene -m 700 /mnt/backup
+  ```
+
+  An offline `sudo kerosene backup` opens the vault, so stop the service first
+  (`sudo systemctl stop kerosene`); as root, Kerosene refuses to open a vault
+  while its owner has processes running. `--url` backups need the service
+  running and do not open the vault. A backup disk whose file system cannot
+  change owners as root asks (some sshfs, SMB or NFS mounts, for example with
+  `root_squash`) fails with a permission error under `sudo`; give the folder
+  to root, or run the backup without `sudo` as the folder's owner.
 - **Verify periodically**: run `kerosene backup verify /mnt/backup --deep` to
   check hybrid signatures, the rollback counter, and decrypt every chunk.
 
@@ -371,9 +387,27 @@ docker compose run --rm cli doctor
 It checks the service state, binary vs running version, listen addresses
 against live interfaces and the TLS certificate, whether the certificate's
 `.local` name matches the host, `.local` mDNS resolution, certificate expiry,
-locked memory (`RLIMIT_MEMLOCK`), kernel Landlock ABI, free disk space, backup
-freshness/signatures, and whether the installed systemd unit matches the
-release.
+locked memory (`RLIMIT_MEMLOCK`), kernel Landlock ABI, free disk space, vault
+file ownership, backup freshness/signatures, and whether the installed systemd
+unit matches the release.
+
+### Importing existing files into a service install
+
+On a systemd install, `/var/lib/kerosene` is owned by the `kerosene` user
+(`0700`), which cannot read files in your private home folder. To import a
+local folder into the vault, stop the service, run `import` with `sudo`, and
+start the service again (Kerosene keeps `/var/lib/kerosene` owned by the
+service user):
+
+```sh
+sudo systemctl stop kerosene
+sudo kerosene --data /var/lib/kerosene import --photos ~/Pictures
+sudo systemctl start kerosene
+```
+
+Drop `--photos` to import regular files and folders into `Files` instead of
+`Photos`. While the service runs, offline commands run with `sudo` are
+refused.
 
 ## 8. Reach Kerosene away from home
 
@@ -444,11 +478,21 @@ Each entry below corresponds to a check reported by `kerosene doctor`:
 - **`disk_space` (`WARN`)** — Free space on the vault data directory is below
   10% or 5 GiB. Empty Trash in Kerosene, check version retention under
   **Settings → Versions**, or move the data directory to a larger volume.
+- **`ownership` (`WARN` / `FAIL`)** — One or more entries inside the vault
+  directory (or the vault directory itself on a systemd service install) belong
+  to a different user or group than the service expects, for example after an
+  older version ran an offline command with `sudo`. Run the exact
+  `sudo chown -R <user>:<group> <path>` command printed by `kerosene doctor`
+  (no data is lost). A `WARN` means `kerosene doctor` did not have permission
+  to read the vault directory (re-run with `sudo kerosene doctor`), or that the
+  vault has more than a million entries and only the first million were checked.
 - **`backups` (`WARN` / `FAIL`)** — Online backups are not configured, the
   newest snapshot is older than 48 hours, or snapshots are waiting for a
   signature. Add `--backup-dir DIR --backup-every 6h` to `kerosene serve` (with
   `ReadWritePaths=DIR` in systemd), unlock Kerosene in the browser to sign
-  pending snapshots, or run `kerosene backup DIR`.
+  pending snapshots, or run `kerosene backup DIR`. If scheduled backups fail
+  after `sudo kerosene backup DIR` with version 1.3.0 or older, give the folder
+  back to the service: `sudo chown -R kerosene:kerosene DIR`.
 - **`unit_file` (`WARN`)** — The installed `kerosene.service` (packaged
   `/usr/lib/systemd/system/kerosene.service` or `install.sh`'s
   `/etc/systemd/system/kerosene.service`) differs from this release, or both
