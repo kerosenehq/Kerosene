@@ -5,7 +5,7 @@
 
 FROM debian:trixie-slim AS fetch
 
-ARG KEROSENE_VERSION=1.3.0
+ARG KEROSENE_VERSION=1.3.1
 ARG KEROSENE_RELEASE_URL=https://github.com/kerosenehq/kerosene/releases/download/v${KEROSENE_VERSION}
 ARG TARGETARCH
 

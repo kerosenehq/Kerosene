@@ -24,7 +24,7 @@ case "$(uname -m)" in
   *) echo "error: unsupported host architecture: $(uname -m)" >&2; exit 1 ;;
 esac
 
-VERSION="1.3.0-test"
+VERSION="1.3.1-test"
 TAG="kerosene-docker-test:$$"
 VOL="kerosene-docker-test-vol-$$"
 VOL_SETUP="kerosene-docker-test-setup-vol-$$"

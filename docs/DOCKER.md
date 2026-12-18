@@ -38,7 +38,7 @@ your 24-word recovery phrase. You can also put
 `docker compose` picks it up automatically.
 
 `compose.yaml` pins the image to a release (for example
-`ghcr.io/kerosenehq/kerosene:1.3.0`), never `latest`, so the image only changes
+`ghcr.io/kerosenehq/kerosene:1.3.1`), never `latest`, so the image only changes
 when you [upgrade](#upgrading).
 
 If you prefer to create the vault in the terminal instead of the browser, run
@@ -100,7 +100,7 @@ attestation. With the [GitHub CLI](https://cli.github.com/), check that an
 image was built there:
 
 ```sh
-gh attestation verify oci://ghcr.io/kerosenehq/kerosene:1.3.0 -R kerosenehq/kerosene
+gh attestation verify oci://ghcr.io/kerosenehq/kerosene:1.3.1 -R kerosenehq/kerosene
 ```
 
 The image adds nothing of its own to Kerosene: it repackages the official
