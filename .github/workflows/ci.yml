@@ -475,6 +475,9 @@ jobs:
         run: |
           set -euo pipefail
           DEB="$(ls target/arm64-packages/kerosene_*_arm64.deb)"
+          # The runner image's package lists go stale: the .deb pulls in
+          # avahi-daemon, whose old version the mirror may no longer serve.
+          sudo apt-get update -q
           sudo apt-get install -y "./$DEB"
           /usr/bin/kerosene --version
           ! systemctl is-active --quiet kerosene.service
