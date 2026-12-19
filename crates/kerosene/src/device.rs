@@ -469,7 +469,10 @@ fn resolve_device_id(roster: Option<&DeviceRoster>, target: &str) -> Result<Devi
 }
 
 fn resolve_ca(data_dir: &Path, ca: Option<&Path>) -> Result<PathBuf> {
-    let p = ca.map_or_else(|| data_dir.join("tls/ca.crt"), Path::to_path_buf);
+    let p = ca.map_or_else(
+        || kerosene_server::tls::default_ca_path(data_dir),
+        Path::to_path_buf,
+    );
     if !p.exists() {
         return Err(format!("no CA certificate at {}: pass --ca", p.display()).into());
     }

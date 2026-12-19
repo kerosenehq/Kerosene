@@ -47,12 +47,19 @@ pub struct Report {
 /// When `backup_dir` is `Some`, it is also added to Landlock (read/write, no
 /// execute); `execve` and `mount` stay denied, so remote targets are mounts
 /// set up before the server starts (e.g. systemd).
-pub fn enter(data_dir: &Path, backup_dir: Option<&Path>, ports: &[u16]) -> Result<Report, String> {
+/// When `tls_dir` is `Some` (e.g. `/etc/kerosene/tls` outside `data_dir`), it
+/// is added to Landlock read-only (no write, no execute).
+pub fn enter(
+    data_dir: &Path,
+    backup_dir: Option<&Path>,
+    tls_dir: Option<&Path>,
+    ports: &[u16],
+) -> Result<Report, String> {
     // SAFETY: plain prctl on this process. Required for unprivileged seccomp.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return Err("PR_SET_NO_NEW_PRIVS failed".into());
     }
-    let landlock = landlock(data_dir, backup_dir, ports)?;
+    let landlock = landlock(data_dir, backup_dir, tls_dir, ports)?;
     let denied_syscalls = seccomp()?;
     Ok(Report {
         landlock,
@@ -60,7 +67,12 @@ pub fn enter(data_dir: &Path, backup_dir: Option<&Path>, ports: &[u16]) -> Resul
     })
 }
 
-fn landlock(data_dir: &Path, backup_dir: Option<&Path>, ports: &[u16]) -> Result<RulesetStatus, String> {
+fn landlock(
+    data_dir: &Path,
+    backup_dir: Option<&Path>,
+    tls_dir: Option<&Path>,
+    ports: &[u16],
+) -> Result<RulesetStatus, String> {
     let abi = ABI::V9;
     let err = |e: landlock::RulesetError| format!("landlock: {e}");
     let rule = |path: &Path, access, required: bool| -> Result<Option<PathBeneath<PathFd>>, String> {
@@ -83,6 +95,10 @@ fn landlock(data_dir: &Path, backup_dir: Option<&Path>, ports: &[u16]) -> Result
     ];
     if let Some(dir) = backup_dir {
         rules.push(rule(dir, rw_no_exec, true)?);
+    }
+    if let Some(dir) = tls_dir {
+        let ro_no_exec = AccessFs::from_read(abi) & !AccessFs::Execute;
+        rules.push(rule(dir, ro_no_exec, true)?);
     }
     for r in rules.into_iter().flatten() {
         ruleset = ruleset.add_rule(r).map_err(err)?;

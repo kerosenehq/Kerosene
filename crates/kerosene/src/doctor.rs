@@ -8,7 +8,7 @@ use std::ffi::{CStr, CString};
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -194,6 +194,16 @@ pub fn run(opts: &DoctorOptions) -> ExitCode {
         .as_ref()
         .filter(|s| same_dir(&data_dir, &service_data_dir(s)));
     checks.push(check_ownership(&data_dir, owner_svc));
+
+    // 9b. Persistent system TLS directory (/etc/kerosene/tls) ownership and modes.
+    if !in_docker
+        && kerosene_server::tls::resolve_dir(&data_dir) == Path::new(kerosene_server::tls::SYSTEM_TLS_DIR)
+    {
+        checks.push(check_system_tls_permissions(
+            Path::new(kerosene_server::tls::SYSTEM_TLS_DIR),
+            owner_svc,
+        ));
+    }
 
     // 10. Backups: configured or not, age of newest snapshot, pending signatures.
     let backup_dir = opts
@@ -532,7 +542,7 @@ fn check_version(
         };
     };
 
-    let ca_path = data_dir.join("tls/ca.crt");
+    let ca_path = kerosene_server::tls::default_ca_path(data_dir);
     if !ca_path.exists() {
         return Check::fail(
             "version",
@@ -1450,6 +1460,126 @@ fn shell_quote_path(path: &Path) -> String {
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
     }
+}
+
+fn check_system_tls_permissions(tls_dir: &Path, svc: Option<&ServiceInfo>) -> Check {
+    let expected_gid = match resolve_service_owner(svc) {
+        ServiceOwnerLookup::Resolved(owner) => {
+            Some((owner.gid, owner.group.unwrap_or_else(|| "kerosene".to_owned())))
+        }
+        _ => crate::setup::lookup_kerosene_ids().map(|(_, gid)| (gid, "kerosene".to_owned())),
+    };
+    let dir_meta = match fs::symlink_metadata(tls_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Check::warn(
+                "tls_permissions",
+                format!("cannot inspect {}: permission denied", tls_dir.display()),
+                "Run `sudo kerosene doctor` to check TLS certificate permissions.",
+            );
+        }
+        Err(e) => {
+            return Check::fail(
+                "tls_permissions",
+                format!("cannot inspect {}: {e}", tls_dir.display()),
+                "Run `sudo kerosene setup` to repair /etc/kerosene/tls.",
+            );
+        }
+    };
+    let key_path = tls_dir.join("server.key");
+    let key_meta = match fs::symlink_metadata(&key_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Check::warn(
+                "tls_permissions",
+                format!("cannot inspect {}: permission denied", key_path.display()),
+                "Run `sudo kerosene doctor` to check TLS key permissions.",
+            );
+        }
+        Err(e) => {
+            return Check::fail(
+                "tls_permissions",
+                format!("cannot inspect {}: {e}", key_path.display()),
+                "Run `sudo kerosene setup` to repair /etc/kerosene/tls.",
+            );
+        }
+    };
+    evaluate_system_tls_permissions(
+        tls_dir,
+        dir_meta.uid(),
+        dir_meta.gid(),
+        dir_meta.permissions().mode() & 0o777,
+        key_meta.uid(),
+        key_meta.gid(),
+        key_meta.permissions().mode() & 0o777,
+        expected_gid.as_ref().map(|(g, name)| (*g, name.as_str())),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_system_tls_permissions(
+    tls_dir: &Path,
+    dir_uid: u32,
+    dir_gid: u32,
+    dir_mode: u32,
+    key_uid: u32,
+    key_gid: u32,
+    key_mode: u32,
+    expected_group: Option<(u32, &str)>,
+) -> Check {
+    let mut problems = Vec::new();
+    if dir_uid != 0 {
+        problems.push(format!(
+            "{} owner uid is {dir_uid}, expected 0 (root)",
+            tls_dir.display()
+        ));
+    }
+    if key_uid != 0 {
+        problems.push(format!("server.key owner uid is {key_uid}, expected 0 (root)"));
+    }
+    if let Some((gid, name)) = expected_group {
+        if dir_gid != gid {
+            problems.push(format!(
+                "{} group gid is {dir_gid}, expected {gid} ({name})",
+                tls_dir.display()
+            ));
+        }
+        if key_gid != gid {
+            problems.push(format!(
+                "server.key group gid is {key_gid}, expected {gid} ({name})"
+            ));
+        }
+    }
+    if dir_mode != 0o750 {
+        problems.push(format!(
+            "{} mode is {dir_mode:04o}, expected 0750",
+            tls_dir.display()
+        ));
+    }
+    if key_mode != 0o640 {
+        problems.push(format!("server.key mode is {key_mode:04o}, expected 0640"));
+    }
+    if !problems.is_empty() {
+        let group_name = expected_group.map_or("kerosene", |(_, n)| n);
+        return Check::fail(
+            "tls_permissions",
+            problems.join("; "),
+            format!(
+                "Run `sudo kerosene setup` or `sudo chown -R root:{group_name} {} && sudo chmod 0750 {} && sudo chmod 0640 {}/server.key`.",
+                tls_dir.display(),
+                tls_dir.display(),
+                tls_dir.display()
+            ),
+        );
+    }
+    let group_name = expected_group.map_or("kerosene", |(_, n)| n);
+    Check::ok(
+        "tls_permissions",
+        format!(
+            "{} owned by root:{group_name} (dir 0750, key 0640)",
+            tls_dir.display()
+        ),
+    )
 }
 
 fn check_ownership(data_dir: &Path, svc: Option<&ServiceInfo>) -> Check {
@@ -2554,5 +2684,25 @@ ExecStart={ path=/usr/bin/kerosene ; argv[]=/usr/bin/kerosene --data /srv/kero s
 
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn evaluate_system_tls_permissions_checks_owner_group_and_modes() {
+        let dir = Path::new("/etc/kerosene/tls");
+        let ok = evaluate_system_tls_permissions(dir, 0, 999, 0o750, 0, 999, 0o640, Some((999, "kerosene")));
+        assert_eq!(ok.status, Status::Ok);
+        assert!(ok.message.contains("root:kerosene"));
+
+        let bad_mode =
+            evaluate_system_tls_permissions(dir, 0, 999, 0o755, 0, 999, 0o644, Some((999, "kerosene")));
+        assert_eq!(bad_mode.status, Status::Fail);
+        assert!(bad_mode.message.contains("0755"));
+        assert!(bad_mode.message.contains("0644"));
+        assert!(bad_mode.fix.as_deref().unwrap().contains("chmod 0640"));
+
+        let bad_gid =
+            evaluate_system_tls_permissions(dir, 0, 998, 0o750, 0, 998, 0o640, Some((999, "kerosene")));
+        assert_eq!(bad_gid.status, Status::Fail);
+        assert!(bad_gid.message.contains("expected 999 (kerosene)"));
     }
 }

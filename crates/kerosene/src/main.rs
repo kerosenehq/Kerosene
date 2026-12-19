@@ -153,7 +153,7 @@ enum Command {
         /// Work against a running server instead of local --data.
         #[arg(long)]
         url: Option<String>,
-        /// The server's CA certificate (default: DATA/tls/ca.crt).
+        /// The server's CA certificate (default: /etc/kerosene/tls/ca.crt, or DATA/tls/ca.crt).
         #[arg(long, value_name = "FILE")]
         ca: Option<PathBuf>,
     },
@@ -207,7 +207,7 @@ enum Command {
         /// Work against a running server instead of local --data.
         #[arg(long)]
         url: Option<String>,
-        /// The server's CA certificate (default: DATA/tls/ca.crt).
+        /// The server's CA certificate (default: /etc/kerosene/tls/ca.crt, or DATA/tls/ca.crt).
         #[arg(long, value_name = "FILE")]
         ca: Option<PathBuf>,
         /// Number of generations to keep (default 7).
@@ -248,7 +248,7 @@ enum Command {
         /// Read and ingest activity from a running server instead of local --data.
         #[arg(long)]
         url: Option<String>,
-        /// The server's CA certificate (default: DATA/tls/ca.crt).
+        /// The server's CA certificate (default: /etc/kerosene/tls/ca.crt, or DATA/tls/ca.crt).
         #[arg(long, value_name = "FILE")]
         ca: Option<PathBuf>,
         /// Maximum number of entries to show (0 for all).
@@ -262,7 +262,7 @@ enum Command {
         /// The server (https://HOST:PORT).
         #[arg(long, required_unless_present = "local")]
         url: Option<String>,
-        /// The server's CA certificate (default: DATA/tls/ca.crt).
+        /// The server's CA certificate (default: /etc/kerosene/tls/ca.crt, or DATA/tls/ca.crt).
         #[arg(long, value_name = "FILE")]
         ca: Option<PathBuf>,
         /// Also block this device (32-hex ID): it cannot unlock or panic
@@ -405,7 +405,7 @@ enum Command {
         #[arg(long)]
         url: String,
         /// The vault's CA certificate (from the device setup page, or
-        /// DATA/tls/ca.crt). Default: the one under --data.
+        /// /etc/kerosene/tls/ca.crt or DATA/tls/ca.crt). Default: system TLS or --data.
         #[arg(long, value_name = "FILE")]
         ca: Option<PathBuf>,
         /// The kerosene-media-worker binary. Default: next to this one, or
@@ -432,7 +432,7 @@ enum Command {
         /// Mount a running Kerosene server over HTTPS instead of local --data.
         #[arg(long)]
         url: Option<String>,
-        /// The server's CA certificate (default: DATA/tls/ca.crt).
+        /// The server's CA certificate (default: /etc/kerosene/tls/ca.crt, or DATA/tls/ca.crt).
         #[arg(long, value_name = "FILE")]
         ca: Option<PathBuf>,
         /// Mount strictly read-only.
@@ -475,7 +475,7 @@ enum RecoveryAction {
         /// Rotate against a running server instead of local --data.
         #[arg(long)]
         url: Option<String>,
-        /// The server's CA certificate (default: DATA/tls/ca.crt).
+        /// The server's CA certificate (default: /etc/kerosene/tls/ca.crt, or DATA/tls/ca.crt).
         #[arg(long, value_name = "FILE")]
         ca: Option<PathBuf>,
     },
@@ -515,7 +515,7 @@ enum DeviceAction {
         /// Enroll against a running server instead of local --data.
         #[arg(long)]
         url: Option<String>,
-        /// The server's CA certificate (default: DATA/tls/ca.crt).
+        /// The server's CA certificate (default: /etc/kerosene/tls/ca.crt, or DATA/tls/ca.crt).
         #[arg(long, value_name = "FILE")]
         ca: Option<PathBuf>,
     },
@@ -524,7 +524,7 @@ enum DeviceAction {
         /// Query a running server instead of local --data.
         #[arg(long)]
         url: Option<String>,
-        /// The server's CA certificate (default: DATA/tls/ca.crt).
+        /// The server's CA certificate (default: /etc/kerosene/tls/ca.crt, or DATA/tls/ca.crt).
         #[arg(long, value_name = "FILE")]
         ca: Option<PathBuf>,
     },
@@ -535,7 +535,7 @@ enum DeviceAction {
         /// Revoke against a running server (also cuts off its active sessions).
         #[arg(long)]
         url: Option<String>,
-        /// The server's CA certificate (default: DATA/tls/ca.crt).
+        /// The server's CA certificate (default: /etc/kerosene/tls/ca.crt, or DATA/tls/ca.crt).
         #[arg(long, value_name = "FILE")]
         ca: Option<PathBuf>,
     },
@@ -547,7 +547,7 @@ enum DeviceAction {
         /// The running server that holds the block.
         #[arg(long)]
         url: String,
-        /// The server's CA certificate (default: DATA/tls/ca.crt).
+        /// The server's CA certificate (default: /etc/kerosene/tls/ca.crt, or DATA/tls/ca.crt).
         #[arg(long, value_name = "FILE")]
         ca: Option<PathBuf>,
     },
@@ -559,7 +559,7 @@ enum DeviceAction {
         /// Read the anchor from a running server instead of local --data.
         #[arg(long)]
         url: Option<String>,
-        /// The server's CA certificate (default: DATA/tls/ca.crt).
+        /// The server's CA certificate (default: /etc/kerosene/tls/ca.crt, or DATA/tls/ca.crt).
         #[arg(long, value_name = "FILE")]
         ca: Option<PathBuf>,
     },
@@ -718,7 +718,10 @@ fn open(cli: &Cli) -> Result<Vault> {
 /// Unlocks a running server as this CLI does everywhere: `--device-key`,
 /// `--hw-secret-fd` with the password, or the password.
 fn open_remote(cli: &Cli, url: &str, ca: Option<&Path>) -> Result<remote::Remote> {
-    let ca = ca.map_or_else(|| cli.data.join("tls/ca.crt"), Path::to_path_buf);
+    let ca = ca.map_or_else(
+        || kerosene_server::tls::default_ca_path(&cli.data),
+        Path::to_path_buf,
+    );
     if !ca.exists() {
         return Err(format!("no CA certificate at {}: pass --ca", ca.display()).into());
     }
@@ -891,7 +894,9 @@ fn run(cli: &Cli) -> Result<ExitCode> {
                     .device_key
                     .as_deref()
                     .ok_or("panic signs with an enrolled device key: pass --device-key FILE")?;
-                let ca = ca.clone().unwrap_or_else(|| cli.data.join("tls/ca.crt"));
+                let ca = ca
+                    .clone()
+                    .unwrap_or_else(|| kerosene_server::tls::default_ca_path(&cli.data));
                 if !ca.exists() {
                     return Err(format!("no CA certificate at {}: pass --ca", ca.display()).into());
                 }
@@ -1088,12 +1093,36 @@ fn init(cli: &Cli) -> Result<ExitCode> {
     let params = calibrate()?;
     let (vault, recovery) = Vault::init(&cli.data, &password, params, &options(cli))?;
     drop(vault);
-    let fingerprint = kerosene_server::tls::generate(&cli.data, &kerosene_server::tls::default_names())?;
-    eprintln!("Created a local certificate authority for HTTPS (fingerprint {fingerprint}).");
-    eprintln!(
-        "Install {} on each device that will use Kerosene.",
-        cli.data.join("tls/ca.crt").display()
-    );
+    let use_sys_tls = cli.data == Path::new(kerosene_server::tls::DEFAULT_SYSTEM_DATA_DIR)
+        || std::env::var_os("KEROSENE_USE_SYSTEM_TLS").is_some();
+    let tls_paths = if use_sys_tls {
+        kerosene_server::tls::TlsPaths::new(&cli.data)
+    } else {
+        kerosene_server::tls::TlsPaths::in_data_dir(&cli.data)
+    };
+    let (reused_tls, fingerprint) =
+        if use_sys_tls && tls_paths.server_cert.exists() && tls_paths.ca_cert.exists() {
+            (true, kerosene_server::tls::ca_fingerprint(&cli.data)?)
+        } else {
+            (
+                false,
+                kerosene_server::tls::generate(&cli.data, &kerosene_server::tls::default_names())?,
+            )
+        };
+    let ca_path = if use_sys_tls {
+        kerosene_server::tls::TlsPaths::new(&cli.data).ca_cert
+    } else {
+        kerosene_server::tls::TlsPaths::in_data_dir(&cli.data).ca_cert
+    };
+    if reused_tls {
+        eprintln!("Using existing local certificate authority for HTTPS (fingerprint {fingerprint}).");
+    } else {
+        eprintln!("Created a local certificate authority for HTTPS (fingerprint {fingerprint}).");
+        eprintln!(
+            "Install {} on each device that will use Kerosene.",
+            ca_path.display()
+        );
+    }
     show_phrase(
         &recovery,
         "Vault created. This is your recovery phrase. It is shown once and is the only way\n\
@@ -1535,7 +1564,10 @@ fn change_password(cli: &Cli, recovery: bool) -> Result<ExitCode> {
 
 fn recovery_rotate(cli: &Cli, url: Option<&str>, ca: Option<&Path>) -> Result<ExitCode> {
     let recovery = if let Some(url) = url {
-        let ca = ca.map_or_else(|| cli.data.join("tls/ca.crt"), Path::to_path_buf);
+        let ca = ca.map_or_else(
+            || kerosene_server::tls::default_ca_path(&cli.data),
+            Path::to_path_buf,
+        );
         if !ca.exists() {
             return Err(format!("no CA certificate at {}: pass --ca", ca.display()).into());
         }
@@ -1755,7 +1787,10 @@ fn serve(
     } else {
         Some(kerosene_server::setup::prepare_setup_dir(&cli.data)?)
     };
-    if !cli.data.join("tls/server.crt").exists() {
+    if !kerosene_server::tls::TlsPaths::new(&cli.data)
+        .server_cert
+        .exists()
+    {
         let mut names = kerosene_server::tls::default_names();
         // Inside systemd (`RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`),
         // `getifaddrs()` cannot open AF_NETLINK; always include every `--listen`
@@ -1775,6 +1810,12 @@ fn serve(
         None
     };
     let data_dir = std::fs::canonicalize(&cli.data)?;
+    let tls_dir = kerosene_server::tls::resolve_dir(&cli.data);
+    let canon_tls = if tls_dir.starts_with(&cli.data) || tls_dir.starts_with(&data_dir) {
+        None
+    } else {
+        Some(std::fs::canonicalize(&tls_dir)?)
+    };
     let canon_backup = if let Some(dir) = backup_dir {
         std::fs::create_dir_all(dir)?;
         let c = std::fs::canonicalize(dir)?;
@@ -1785,7 +1826,10 @@ fn serve(
     } else {
         None
     };
-    eprintln!("CA certificate: {}", cli.data.join("tls/ca.crt").display());
+    eprintln!(
+        "CA certificate: {}",
+        kerosene_server::tls::TlsPaths::new(&cli.data).ca_cert.display()
+    );
     let fingerprint = kerosene_server::tls::ca_fingerprint(&cli.data)?;
     eprintln!("CA fingerprint: {fingerprint}");
     if setup_code.is_some() {
@@ -1813,7 +1857,8 @@ fn serve(
     // Locked memory counts every thread's whole stack: bound the blocking
     // pool (disk writes, SQLite) instead of tokio's 512 threads.
     let ports: Vec<u16> = listen.iter().map(|a| a.port()).collect();
-    let report = kerosene_server::sandbox::enter(&data_dir, canon_backup.as_deref(), &ports)?;
+    let report =
+        kerosene_server::sandbox::enter(&data_dir, canon_backup.as_deref(), canon_tls.as_deref(), &ports)?;
     eprintln!(
         "sandbox: landlock {:?}, seccomp denies {} system calls",
         report.landlock, report.denied_syscalls
@@ -1932,7 +1977,7 @@ fn sandbox_probe(cli: &Cli, port: u16) -> Result<ExitCode> {
     use std::net::{TcpListener, TcpStream, UdpSocket};
     let exe = std::env::current_exe()?;
     let data_dir = std::fs::canonicalize(&cli.data)?;
-    kerosene_server::sandbox::enter(&data_dir, None, &[port])?;
+    kerosene_server::sandbox::enter(&data_dir, None, None, &[port])?;
     let res = |r: std::io::Result<()>| match r {
         Ok(()) => "ok".to_owned(),
         Err(e) => match e.raw_os_error() {
@@ -2055,9 +2100,10 @@ fn sandbox_probe(cli: &Cli, port: u16) -> Result<ExitCode> {
 }
 
 fn tls_show(cli: &Cli) -> Result<ExitCode> {
+    let paths = kerosene_server::tls::TlsPaths::new(&cli.data);
     say(&format!(
         "CA certificate: {}\nfingerprint:    {}\nnames:          {}\n",
-        cli.data.join("tls/ca.crt").display(),
+        paths.ca_cert.display(),
         kerosene_server::tls::ca_fingerprint(&cli.data)?,
         kerosene_server::tls::names(&cli.data)?.join(", ")
     ));
@@ -2072,7 +2118,10 @@ fn media_cmd(
     limit: usize,
     workers: Option<usize>,
 ) -> Result<ExitCode> {
-    let ca = ca.map_or_else(|| cli.data.join("tls/ca.crt"), Path::to_path_buf);
+    let ca = ca.map_or_else(
+        || kerosene_server::tls::default_ca_path(&cli.data),
+        Path::to_path_buf,
+    );
     if !ca.exists() {
         return Err(format!("no CA certificate at {}: pass --ca", ca.display()).into());
     }
@@ -2107,12 +2156,26 @@ fn media_cmd(
 }
 
 fn tls_renew(cli: &Cli, extra: &[String]) -> Result<ExitCode> {
-    kerosene_vault::read_header(&cli.data)?;
+    let tls_dir = kerosene_server::tls::resolve_dir(&cli.data);
+    let is_system = tls_dir == Path::new(kerosene_server::tls::SYSTEM_TLS_DIR);
+    if !is_system {
+        kerosene_vault::read_header(&cli.data)?;
+    }
     let mut names = kerosene_server::tls::default_names();
     names.extend(extra.iter().cloned());
     names.sort();
     names.dedup();
-    let fp = kerosene_server::tls::generate(&cli.data, &names)?;
+    let fp = if is_system {
+        // SAFETY: geteuid has no preconditions and never fails.
+        if unsafe { libc::geteuid() } != 0 {
+            return Err("run `sudo kerosene tls renew` as root to update /etc/kerosene/tls".into());
+        }
+        let (_, gid) = setup::lookup_kerosene_ids()
+            .ok_or("system group 'kerosene' does not exist; run `sudo kerosene setup`")?;
+        kerosene_server::tls::generate_system(&tls_dir, &names, gid)?
+    } else {
+        kerosene_server::tls::generate(&cli.data, &names)?
+    };
     say(&format!(
         "new CA fingerprint {fp}\ncovers: {}\ninstall the new ca.crt on your devices\n",
         names.join(", ")
@@ -2214,7 +2277,10 @@ fn format_log_event(e: &kerosene_crypto::LogEntry, device_name: Option<&str>) ->
 
 fn log_cmd(cli: &Cli, url: Option<&str>, ca: Option<&Path>, limit: usize) -> Result<ExitCode> {
     if let Some(url) = url {
-        let ca = ca.map_or_else(|| cli.data.join("tls/ca.crt"), Path::to_path_buf);
+        let ca = ca.map_or_else(
+            || kerosene_server::tls::default_ca_path(&cli.data),
+            Path::to_path_buf,
+        );
         if !ca.exists() {
             return Err(format!("no CA certificate at {}: pass --ca", ca.display()).into());
         }

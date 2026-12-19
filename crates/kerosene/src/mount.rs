@@ -297,7 +297,7 @@ pub fn run_mount_cmd(
     let exit = if let Some(u) = url {
         let ca_path = ca
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| data_dir.join("tls").join("ca.crt"));
+            .unwrap_or_else(|| kerosene_server::tls::default_ca_path(data_dir));
         let http = Http::new(u, &ca_path)?;
         let seen = SeenOptions {
             dir: seen_dir,
