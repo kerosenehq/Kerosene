@@ -1396,6 +1396,34 @@ impl Core {
         Ok(json!({ "name": format!("{name}.zip"), "entries": entries }).to_string())
     }
 
+    /// The archive plan for an album: its live photos in timeline order,
+    /// named `<album>.zip`.
+    pub fn album_zip_plan(&self, album_id: &str) -> Result<String, JsError> {
+        let t = self.tree()?;
+        let id = node_id(album_id)?;
+        let album = t
+            .get(&id)
+            .filter(|e| e.record.kind == kerosene_crypto::NodeKind::Album)
+            .ok_or_else(|| JsError::new("not found"))?;
+        let entries: Vec<Value> = photos::timeline(t, Some(&id), photos::Filter::All)
+            .into_iter()
+            .filter_map(|(_, pid)| t.get(&pid).filter(|e| e.in_tree()).map(|e| (pid, e)))
+            .map(|(pid, e)| {
+                json!({
+                    "path": e.name(),
+                    "id": hex(pid.as_bytes()),
+                    "dir": false,
+                    "size": e.record.size.unwrap_or(0),
+                    "mtime": (e.record.modified / 1000).max(0),
+                })
+            })
+            .collect();
+        if entries.is_empty() {
+            return Err(JsError::new("album is empty"));
+        }
+        Ok(json!({ "name": format!("{}.zip", album.name()), "entries": entries }).to_string())
+    }
+
     // -----------------------------------------------------------------------
     // Drop box & device activity log (FORMAT.md section 16)
 

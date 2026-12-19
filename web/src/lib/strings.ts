@@ -445,6 +445,7 @@ export const t = {
   addedToAlbum: (n: number, name: string) => (n === 0 ? `Already in ${name}` : `Added ${n} ${n === 1 ? 'item' : 'items'} to ${name}`),
   removedFromAlbum: (n: number, name: string) => `Removed ${n} ${n === 1 ? 'item' : 'items'} from ${name}`,
   albumCreated: (name: string) => `Created ${name}`,
+  downloadAlbum: 'Download album',
   renameAlbum: 'Rename album',
   deleteAlbum: 'Delete album',
   deleteAlbumTitle: (name: string) => `Delete “${name}”?`,

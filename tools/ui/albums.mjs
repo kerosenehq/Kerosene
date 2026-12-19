@@ -9,14 +9,38 @@
 // one video, one DNG, one screenshot PNG and one panorama, over 3+ months.
 import { chromium } from 'playwright-core';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { copyFileSync, readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 
-const [base, password, out, countArg, sampleJpeg] = process.argv.slice(2);
+const [base, password, out, countArg, sampleJpeg, photosDirArg] = process.argv.slice(2);
+const photosDir = photosDirArg || dirname(sampleJpeg);
 const total = Number(countArg);
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM ?? '/usr/bin/chromium-browser', args: ['--ignore-certificate-errors'] });
 const errors = [];
-const ctx = await browser.newContext({ colorScheme: 'dark', ignoreHTTPSErrors: true, viewport: { width: 1440, height: 2200 } });
+const ctx = await browser.newContext({ colorScheme: 'dark', ignoreHTTPSErrors: true, acceptDownloads: true, viewport: { width: 1440, height: 2200 } });
 const page = await ctx.newPage();
+
+function checkZip(zipPath, expectedNames, { ordered = false } = {}) {
+  const script = `
+import json, os, sys, zipfile
+zip_path, photos_dir, expected_json, ordered = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+expected = json.loads(expected_json)
+with zipfile.ZipFile(zip_path) as z:
+    bad = z.testzip()
+    assert bad is None, f"corrupt entry: {bad}"
+    names = z.namelist()
+    if ordered:
+        assert names == expected, f"order mismatch: {names} != {expected}"
+    else:
+        assert sorted(names) == sorted(expected), f"names mismatch: {sorted(names)} != {sorted(expected)}"
+    for name in names:
+        got = z.read(name)
+        want = open(os.path.join(photos_dir, name), "rb").read()
+        assert got == want, f"bytes differ for {name}: {len(got)} != {len(want)}"
+`;
+  execFileSync('python3', ['-I', '-c', script, zipPath, photosDir, JSON.stringify(expectedNames), ordered ? '1' : '0'], { stdio: 'inherit' });
+}
 page.on('console', (m) => m.type() === 'error' && !m.text().includes('401') && errors.push(m.text()));
 page.on('pageerror', (e) => errors.push(e.message));
 
@@ -91,11 +115,31 @@ await clear();
 
 console.log('- shift-click selects the range, across months');
 await tiles().nth(0).locator('.check').click();
+await page.waitForFunction(() => document.querySelectorAll('.photos .tile.sel').length === 1);
+const selBarLabels = await page.$$eval('.selbar .tbtn', (bs) => bs.map((b) => b.getAttribute('aria-label')));
+assert.ok(
+  selBarLabels.indexOf('Download') === 1 && selBarLabels[0].includes('favorite') && selBarLabels[2] === 'Add to album',
+  `Download button should sit between Favorite and Add to album: ${JSON.stringify(selBarLabels)}`,
+);
+const singleName = await tiles().nth(0).getAttribute('aria-label');
+const [singleDl] = await Promise.all([page.waitForEvent('download'), page.click('.bar [aria-label="Download"]')]);
+assert.equal(singleDl.suggestedFilename(), singleName, 'selecting one photo downloads the file directly');
+const singlePath = `${out}/single-${singleName}`;
+await singleDl.saveAs(singlePath);
+assert.ok(readFileSync(singlePath).equals(readFileSync(`${photosDir}/${singleName}`)), `single photo bytes differ for ${singleName}`);
+
 await tiles().nth(4).click({ modifiers: ['Shift'] });
 await page.waitForFunction(() => document.querySelectorAll('.photos .tile.sel').length === 5);
-const rangeIds = await page.$$eval('.photos .tile.sel', (t) => t.length);
-assert.equal(rangeIds, 5);
+const rangeNames = await page.$$eval('.photos .tile.sel', (ts) => ts.map((t) => t.getAttribute('aria-label')));
+assert.equal(rangeNames.length, 5);
 await page.screenshot({ path: `${out}/albums-03-range.png` });
+
+console.log('- downloading multiple selected photos produces Kerosene.zip with exact bytes');
+const [selZipDl] = await Promise.all([page.waitForEvent('download'), page.click('.bar [aria-label="Download"]')]);
+assert.equal(selZipDl.suggestedFilename(), 'Kerosene.zip');
+const selZipPath = `${out}/photos-selection.zip`;
+await selZipDl.saveAs(selZipPath);
+checkZip(selZipPath, rangeNames);
 
 console.log('- favorites: the heart marks them, the filter finds them');
 await page.click('.bar [aria-label="Add to favorites"]');
@@ -129,10 +173,23 @@ assert.match(await page.locator('.albums .card .sub').textContent(), /^6 items/)
 await page.waitForFunction(() => document.querySelector('.albums .card img')?.complete);
 await page.screenshot({ path: `${out}/albums-05-grid.png` });
 
-console.log('- the album: its own timeline, filters work in it');
+console.log('- the album: its own timeline, filters work in it, Download album matches timeline order');
 await page.click('.albums .card .name');
 await page.waitForSelector('.crumb.current:has-text("Yaz 2024")');
 await waitTiles(6);
+const albumOrder = await page.$$eval('.photos .tile[data-loaded="1"]', (ts) =>
+  ts
+    .sort(
+      (a, b) =>
+        b.dataset.month.localeCompare(a.dataset.month) || Number(a.dataset.index) - Number(b.dataset.index),
+    )
+    .map((t) => t.getAttribute('aria-label')),
+);
+const [albumPageDl] = await Promise.all([page.waitForEvent('download'), page.click('.bar [aria-label="Download album"]')]);
+assert.equal(albumPageDl.suggestedFilename(), 'Yaz 2024.zip');
+const albumPageZip = `${out}/album-page.zip`;
+await albumPageDl.saveAs(albumPageZip);
+checkZip(albumPageZip, albumOrder, { ordered: true });
 await chip('Favorites');
 await waitTiles(5);
 await chip('All');
@@ -151,6 +208,7 @@ await page.waitForSelector('.toast:has-text("Album cover changed")');
 await page.waitForSelector('.bar [aria-label="Use the newest photo as cover"]');
 
 console.log('- remove from album: the photo stays in Photos');
+const removedName = await tiles().nth(0).getAttribute('aria-label');
 await tiles().nth(0).locator('.check').click();
 await page.click('.bar [aria-label="Remove from album"]');
 await page.waitForSelector('.toast:has-text("Removed 1 item from Yaz 2024")');
@@ -165,6 +223,17 @@ await page.click('.crumb:has-text("Albums")');
 await page.waitForSelector('.albums .card:has-text("Summer")');
 const cover = await page.$eval('.albums .card img', (i) => i.getAttribute('src').split('/').pop());
 assert.equal(cover, coverId, 'the chosen cover shows on the card');
+
+console.log('- Download album from the album menu matches timeline order and bytes');
+await page.click('.albums .card:has-text("Summer") [aria-label="Album options"]');
+const [albumMenuDl] = await Promise.all([
+  page.waitForEvent('download'),
+  page.click('.menu button:has-text("Download album"), [role=menu] button:has-text("Download album")'),
+]);
+assert.equal(albumMenuDl.suggestedFilename(), 'Summer.zip');
+const albumMenuZip = `${out}/album-menu.zip`;
+await albumMenuDl.saveAs(albumMenuZip);
+checkZip(albumMenuZip, albumOrder.filter((n) => n !== removedName), { ordered: true });
 await page.click('.bar button:has-text("New album")');
 await page.fill('.modal input.field', 'Summer');
 await page.click('.modal button:has-text("Create")');
@@ -173,6 +242,7 @@ await page.fill('.modal input.field', 'Empty one');
 await page.click('.modal button:has-text("Create")');
 await page.waitForSelector('.crumb.current:has-text("Empty one")');
 await page.waitForSelector('.photos .empty:has-text("This album is empty")');
+assert.equal(await page.locator('.bar [aria-label="Download album"]').count(), 0, 'empty album hides Download album');
 await page.screenshot({ path: `${out}/albums-07-empty-album.png` });
 
 console.log('- drop into an open album: overlay names the album, non-media skipped, JPEG added');

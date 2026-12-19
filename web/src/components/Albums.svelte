@@ -10,12 +10,14 @@
     reloadKey = 0,
     onOpen,
     onNew,
+    onDownload,
     onRename,
     onDelete,
   }: {
     reloadKey?: number;
     onOpen: (album: Album) => void;
     onNew: () => void;
+    onDownload: (album: Album) => void;
     onRename: (album: Album) => void;
     onDelete: (album: Album) => void;
   } = $props();
@@ -51,6 +53,7 @@
       y: e.type === 'contextmenu' ? e.clientY : r.bottom + 4,
       items: [
         { label: t.open, icon: 'albums', run: () => onOpen(a) },
+        ...(a.count > 0 ? [{ label: t.downloadAlbum, icon: 'download' as const, run: () => onDownload(a) }] : []),
         { label: t.renameAlbum, icon: 'pencil', run: () => onRename(a) },
         { label: t.deleteAlbum, icon: 'trash', danger: true, run: () => onDelete(a) },
       ],
