@@ -76,6 +76,16 @@ diff -u "$ROOT/dist/kerosene-listen-check.timer" \
 cmp -s "$ROOT/dist/kerosene.sysusers" "$DEB_INSPECT/usr/lib/sysusers.d/kerosene.conf"
 echo "== Verified packaged systemd units and sysusers.d match dist/"
 
+# Verify .deb postrm and .rpm %postun keep /etc/kerosene/tls and print the removal hint.
+grep -qF "sudo rm -rf /etc/kerosene/tls" "$DEB_INSPECT/DEBIAN/postrm"
+! grep -qE '^[[:space:]]*rm[[:space:]].*/etc/kerosene/tls' "$DEB_INSPECT/DEBIAN/postrm"
+! dpkg-deb -c "$OUT_DIR/kerosene_1.3.0-1_amd64.deb" | grep -q '/etc/kerosene/tls'
+RPM_SCRIPTS="$(rpm -qp --scripts "$OUT_DIR/kerosene-1.3.0-1.x86_64.rpm")"
+grep -qF "sudo rm -rf /etc/kerosene/tls" <<< "$RPM_SCRIPTS"
+! grep -qE '^[[:space:]]*rm[[:space:]].*/etc/kerosene/tls' <<< "$RPM_SCRIPTS"
+! rpm -qpl "$OUT_DIR/kerosene-1.3.0-1.x86_64.rpm" | grep -q '/etc/kerosene/tls'
+echo "== Verified .deb and .rpm maintainer scripts keep /etc/kerosene/tls"
+
 # 3. Optional lintian & rpmlint checks (when tools are present).
 if [[ "$SKIP_LINT" -eq 0 ]]; then
   if command -v lintian >/dev/null 2>&1; then

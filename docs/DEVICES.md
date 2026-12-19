@@ -151,11 +151,12 @@ Authorities**, then restart your browser.
 ## 4. Manual certificate setup (fallback)
 
 If you prefer not to use the `.mobileconfig` profile or `kerosene trust`, you
-can copy `tls/ca.crt` from the server and import it by hand. For the installed
-service it lives at `/var/lib/kerosene/tls/ca.crt` (root-readable only):
+can copy `ca.crt` from the server and import it by hand. For the installed
+systemd service it lives at `/etc/kerosene/tls/ca.crt` (owned `root:kerosene`;
+in Docker or manual installs it stays under `DATA/tls/ca.crt`):
 
 ```sh
-sudo cp /var/lib/kerosene/tls/ca.crt ~/kerosene-ca.crt
+sudo cp /etc/kerosene/tls/ca.crt ~/kerosene-ca.crt
 sudo chown "$USER" ~/kerosene-ca.crt
 ```
 

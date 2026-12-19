@@ -86,6 +86,11 @@ Show version information.
 .I /var/lib/kerosene
 Default encrypted vault directory (mode 0700, owned by \fBkerosene\fR).
 .TP
+.I /etc/kerosene/tls
+Persistent local CA and server TLS certificate for the systemd service
+(mode 0750, owned \fBroot:kerosene\fR, server key mode 0640; kept across
+purges and reused on reinstall when valid for this host).
+.TP
 .I /usr/lib/systemd/system/kerosene.service
 Packaged systemd service unit.
 .TP

@@ -885,6 +885,7 @@ perform_uninstall() {
   local check_timer_dest="${7:-/etc/systemd/system/kerosene-listen-check.timer}"
   local avahi_conf="${8:-/etc/avahi/avahi-daemon.conf}"
   local avahi_backup="${9:-${avahi_conf}.kerosene-bak}"
+  local tls_dir="${10:-/etc/kerosene/tls}"
 
   if [[ "$purge" -eq 1 ]]; then
     if ! is_safe_purge_dir "$data_dir"; then
@@ -932,9 +933,16 @@ perform_uninstall() {
       groupdel kerosene
     fi
     echo "Kerosene uninstalled and purged (removed $data_dir and user/group 'kerosene')."
+    if [[ -d "$tls_dir" ]]; then
+      echo "  Kept TLS certificate in: $tls_dir (so devices stay trusted across reinstalls)"
+      echo "  To remove it as well, run: sudo rm -rf $tls_dir"
+    fi
   else
     echo "Kerosene uninstalled."
     echo "  Kept vault data in: $data_dir"
+    if [[ -d "$tls_dir" ]]; then
+      echo "  Kept TLS certificate in: $tls_dir"
+    fi
     echo "  Kept system user/group: kerosene"
     echo "  To remove them as well, re-run with: sudo $0 --uninstall --purge --data $data_dir"
   fi
