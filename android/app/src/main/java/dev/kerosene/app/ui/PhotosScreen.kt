@@ -169,6 +169,9 @@ fun PhotosScreen(
     onOpenMedia: (List<NodeItem>, Int) -> Unit,
     onRefresh: () -> Unit,
     onUploadPhotos: () -> Unit,
+    onExportSingle: (NodeItem) -> Unit,
+    onExportZip: (List<String>, String) -> Unit,
+    onExportAlbum: (AlbumInfo) -> Unit,
     onMoveToFiles: (List<String>) -> Unit,
     onTrash: (List<String>) -> Unit,
     onMessage: (String) -> Unit,
@@ -284,6 +287,20 @@ fun PhotosScreen(
                             tint = if (allFavorite) KeroseneAmber else MaterialTheme.colorScheme.onSurface,
                         )
                     }
+                    IconButton(onClick = {
+                        val sel = selectedItems
+                        selectedIds = emptySet()
+                        if (sel.size == 1) {
+                            onExportSingle(sel[0])
+                        } else if (sel.size > 1) {
+                            onExportZip(sel.map { it.id }, "Kerosene.zip")
+                        }
+                    }) {
+                        Icon(
+                            KeroseneIcons.Download,
+                            contentDescription = if (selectedItems.size == 1) "Download" else "Save as ZIP",
+                        )
+                    }
                     IconButton(onClick = { dialog = AlbumDialog.Add(ids) }) {
                         Icon(KeroseneIcons.LibraryAdd, contentDescription = "Add to album")
                     }
@@ -338,11 +355,22 @@ fun PhotosScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    if (album.count > 0u) {
+                        IconButton(onClick = { onExportAlbum(album) }) {
+                            Icon(KeroseneIcons.Download, contentDescription = "Download album")
+                        }
+                    }
                     Box {
                         IconButton(onClick = { menuOpen = true }) {
                             Icon(Icons.Default.MoreVert, contentDescription = "Album options")
                         }
                         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            if (album.count > 0u) {
+                                DropdownMenuItem(text = { Text("Download album") }, onClick = {
+                                    menuOpen = false
+                                    onExportAlbum(album)
+                                })
+                            }
                             DropdownMenuItem(text = { Text("Rename album") }, onClick = {
                                 menuOpen = false
                                 dialog = AlbumDialog.Rename(album)
@@ -412,6 +440,7 @@ fun PhotosScreen(
                     gridState = albumsGridState,
                     onOpen = { openAlbum = it },
                     onNew = { dialog = AlbumDialog.New },
+                    onDownload = onExportAlbum,
                     onRename = { dialog = AlbumDialog.Rename(it) },
                     onDelete = { dialog = AlbumDialog.Delete(it) },
                 )
@@ -731,6 +760,7 @@ private fun AlbumGrid(
     gridState: LazyGridState,
     onOpen: (AlbumInfo) -> Unit,
     onNew: () -> Unit,
+    onDownload: (AlbumInfo) -> Unit,
     onRename: (AlbumInfo) -> Unit,
     onDelete: (AlbumInfo) -> Unit,
 ) {
@@ -792,6 +822,12 @@ private fun AlbumGrid(
                             Icon(Icons.Default.MoreVert, contentDescription = "Album options", tint = KeroseneMuted)
                         }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            if (a.count > 0u) {
+                                DropdownMenuItem(text = { Text("Download album") }, onClick = {
+                                    menu = false
+                                    onDownload(a)
+                                })
+                            }
                             DropdownMenuItem(text = { Text("Rename album") }, onClick = {
                                 menu = false
                                 onRename(a)
