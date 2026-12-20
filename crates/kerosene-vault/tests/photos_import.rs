@@ -464,3 +464,68 @@ fn plain_folder_import_is_unchanged() {
     assert!(r.time_zone.is_none());
     assert!(v.tree().albums().is_empty());
 }
+
+#[test]
+fn takeout_skips_photos_already_in_vault_under_another_name() {
+    let dir = scratch("in-vault");
+    let mut v = new_vault(&dir);
+    let photos_root = v.tree().photos_root();
+    let part1 = fixtures_dir().join("takeout/part1");
+    let part2 = fixtures_dir().join("takeout/part2");
+    let img1 = fs::read(part1.join("Takeout/Google Photos/Photos from 2023/IMG_0001.jpg")).unwrap();
+
+    // The phone uploaded IMG_0001.jpg earlier under its own name and time,
+    // and another photo of the same size but different bytes.
+    let phone = dir.join("phone");
+    fs::create_dir_all(&phone).unwrap();
+    fs::write(phone.join("PXL_phone_upload.jpg"), &img1).unwrap();
+    let mut other = img1.clone();
+    *other.last_mut().unwrap() ^= 0xff;
+    fs::write(phone.join("PXL_same_size.jpg"), &other).unwrap();
+    let r = import(&mut v, &phone, photos_root, ImportOptions::default(), &mut |_| {}).unwrap();
+    assert_eq!(r.files, 2);
+    let uploaded = photos_by_name(&v)["PXL_phone_upload.jpg"];
+    let same_size = photos_by_name(&v)["PXL_same_size.jpg"];
+
+    let r = import_many(
+        &mut v,
+        &[part1.as_path(), part2.as_path()],
+        photos_root,
+        ImportOptions::default(),
+        &mut |_| {},
+    )
+    .unwrap();
+    // 16 unique photos in the export, one of them already in the vault.
+    assert_eq!(r.files, 15);
+    assert_eq!(r.already_in_vault, 1);
+    let by_name = photos_by_name(&v);
+    assert_eq!(by_name.len(), 17);
+    assert!(!by_name.contains_key("IMG_0001.jpg"), "imported a second copy");
+
+    // The uploaded copy gets the export's albums, favorite and capture time.
+    let e = v.tree().get(&uploaded).unwrap();
+    assert!(e.record.favorite.is_some());
+    assert!(e.record.taken.is_some());
+    assert_eq!(
+        album_names_of(&v, &uploaded),
+        HashSet::from(["Favorites Album".to_owned(), "Summer 2023 — Coast".to_owned()])
+    );
+    // Same size, other content: left alone.
+    let e = v.tree().get(&same_size).unwrap();
+    assert!(e.record.favorite.is_none());
+    assert!(album_names_of(&v, &same_size).is_empty());
+    assert!(verify(&v, true, 2, &mut |_, _| {}).unwrap().is_ok());
+
+    // A second run finds everything and writes nothing.
+    let seq = v.tree().seq();
+    let r = import_many(
+        &mut v,
+        &[part1.as_path(), part2.as_path()],
+        photos_root,
+        ImportOptions::default(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(r.files, 0);
+    assert_eq!(v.tree().seq(), seq);
+}

@@ -443,7 +443,12 @@ docker compose run --rm -e TZ=Europe/Istanbul -v ~/takeout:/import:ro cli \
      marks, and albums (Takeout album folders using `metadata.json` titles
      when present, and iCloud `Albums/*.csv`). Photos that Google Takeout
      places in both a year folder and one or more album folders are imported
-     once and added to each album. Both files of a Live Photo or motion photo
+     once and added to each album. A photo already in Photos with the same
+     content, for example uploaded earlier from your phone under another
+     name, is not imported again: the copy in Photos gets the export's
+     albums and favorite mark, and its capture time if it has none. Google's
+     "Storage saver" copies are recompressed, so they do not match the
+     originals. Both files of a Live Photo or motion photo
      pair are imported with the same date, favorite mark and albums.
    - **Not kept:** descriptions, people/face tags, sidecar `geoData`
      (location continues to come from EXIF), and Live Photo pairing links.

@@ -1199,6 +1199,7 @@ fn import(
         let has_export_counts = total.metadata_matched > 0
             || total.metadata_missing > 0
             || total.duplicates_merged > 0
+            || total.already_in_vault > 0
             || total.albums_created > 0
             || total.album_items_created > 0
             || total.favorites_set > 0
@@ -1206,10 +1207,12 @@ fn import(
         if has_export_counts {
             say(&format!(
                 "metadata matched: {}, no metadata found: {}, duplicates merged: {}\n\
+                 already in Photos under another name: {}\n\
                  albums created: {}, album items created: {}, favorites set: {}\n",
                 total.metadata_matched,
                 total.metadata_missing,
                 total.duplicates_merged,
+                total.already_in_vault,
                 total.albums_created,
                 total.album_items_created,
                 total.favorites_set

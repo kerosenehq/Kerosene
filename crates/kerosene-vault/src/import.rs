@@ -21,7 +21,7 @@
 //! in the run, duplicate copies are merged by content, and capture times,
 //! favorites and album memberships are committed atomically with the files.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
@@ -35,9 +35,9 @@ use kerosene_crypto::secret::SecretBuf;
 use kerosene_crypto::{NodeId, NodeKind, check_name};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::blobs::{BlobWriter, StagedBlob};
+use crate::blobs::{BlobReader, BlobWriter, StagedBlob};
 use crate::fsutil::fsync_dir;
-use crate::photos_import::{PhotosPlan, PlannedPhoto, detect_and_plan};
+use crate::photos_import::{PhotosPlan, PlannedPhoto, detect_and_plan, sha256_file};
 use crate::tz::{TimeZoneInfo, init_local_zone};
 use crate::vault::{Vault, os_rng};
 use crate::{Error, Result};
@@ -98,6 +98,10 @@ pub struct ImportReport {
     pub metadata_missing: u64,
     /// Into Photos (Takeout/iCloud): duplicate copies merged by content.
     pub duplicates_merged: u64,
+    /// Into Photos (Takeout/iCloud): photos skipped because the same content
+    /// is already in Photos under another name or time (also counted in
+    /// `skipped_existing`).
+    pub already_in_vault: u64,
     /// Into Photos (Takeout/iCloud): new albums created.
     pub albums_created: u64,
     /// Into Photos (Takeout/iCloud): new album items created.
@@ -280,6 +284,8 @@ fn import_inner(
             stopped_early: false,
             reserved: HashSet::new(),
             claimed_existing: HashSet::new(),
+            vault_by_size: None,
+            vault_hashes: HashMap::new(),
             report: ImportReport::default(),
             pending_dirs: BTreeSet::new(),
             batch: Vec::new(),
@@ -387,6 +393,11 @@ struct Run<'v, 'p> {
     reserved: HashSet<(NodeId, String)>,
     /// Existing vault nodes already matched by an earlier planned photo in this run.
     claimed_existing: HashSet<NodeId>,
+    /// Live files directly in Photos by size, as they stood before this run;
+    /// built on the first content lookup.
+    vault_by_size: Option<HashMap<u64, Vec<NodeId>>>,
+    /// Content hashes of vault files read so far in this run.
+    vault_hashes: HashMap<NodeId, [u8; 32]>,
     report: ImportReport,
     pending_dirs: BTreeSet<PathBuf>,
     batch: Vec<(Job, StagedBlob)>,
@@ -414,7 +425,14 @@ impl Run<'_, '_> {
             if self.fatal.is_some() || self.stopped_early {
                 break;
             }
-            if let Some(existing_id) = self.find_existing_photo(dest, &photo) {
+            let mut existing = self.find_existing_photo(dest, &photo);
+            if existing.is_none() {
+                existing = self.find_existing_by_content(dest, &photo)?;
+                if existing.is_some() {
+                    self.report.already_in_vault += 1;
+                }
+            }
+            if let Some(existing_id) = existing {
                 self.claimed_existing.insert(existing_id);
                 self.report.skipped_existing += 1 + photo.duplicates_merged;
                 self.queue_existing_photo_updates(existing_id, &photo)?;
@@ -441,6 +459,87 @@ impl Run<'_, '_> {
             )?;
         }
         Ok(())
+    }
+
+    /// Finds a live file directly in `dest` with the same content as `photo`,
+    /// whatever its name and time: the same photo uploaded earlier from a
+    /// phone, or imported from another export. Only files of the same size
+    /// are read, so a vault without such a file costs nothing.
+    fn find_existing_by_content(&mut self, dest: NodeId, photo: &PlannedPhoto) -> Result<Option<NodeId>> {
+        if self.vault_by_size.is_none() {
+            let mut by_size: HashMap<u64, Vec<NodeId>> = HashMap::new();
+            for (id, e) in self.vault.tree().children(&dest) {
+                if e.is_file()
+                    && e.is_live()
+                    && e.blob.is_some()
+                    && let Some(size) = e.record.size
+                {
+                    by_size.entry(size).or_default().push(id);
+                }
+            }
+            self.vault_by_size = Some(by_size);
+        }
+        let candidates: Vec<NodeId> = self
+            .vault_by_size
+            .as_ref()
+            .and_then(|m| m.get(&photo.size))
+            .map(|ids| {
+                ids.iter()
+                    .filter(|id| !self.claimed_existing.contains(*id))
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let want = match photo.content_hash {
+            Some(h) => h,
+            // Unreadable: the import of this file fails and counts it.
+            None => match sha256_file(&photo.path) {
+                Ok(h) => h,
+                Err(_) => return Ok(None),
+            },
+        };
+        for id in candidates {
+            let have = match self.vault_hashes.get(&id) {
+                Some(h) => *h,
+                None => {
+                    let h = self.vault_file_hash(&id)?;
+                    self.vault_hashes.insert(id, h);
+                    h
+                }
+            };
+            if have == want {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// SHA-256 of a vault file's plaintext, decrypted chunk by chunk into
+    /// locked memory. A blob that fails to open or authenticate is an error,
+    /// not a mismatch: it means the vault is damaged.
+    fn vault_file_hash(&self, id: &NodeId) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let e = self.vault.tree().get(id).ok_or(Error::NotFound)?;
+        let blob = e.blob.as_ref().ok_or(Error::Corrupt("file node without blob"))?;
+        let size = e.record.size.unwrap_or(0);
+        let mut reader = BlobReader::open(
+            self.vault.store().blobs(),
+            self.vault.keys(),
+            &blob.id,
+            &blob.key,
+            size,
+        )?;
+        let mut chunk = SecretBuf::new(kerosene_crypto::CHUNK_SIZE)?;
+        let mut hasher = Sha256::new();
+        for i in 0..reader.layout().chunk_count() {
+            reader.read_chunk(i, &mut chunk)?;
+            hasher.update(chunk.as_slice());
+        }
+        chunk.clear();
+        Ok(hasher.finalize().into())
     }
 
     /// Finds an already-imported live photo in `dest` matching any of

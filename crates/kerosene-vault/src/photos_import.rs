@@ -127,6 +127,9 @@ pub(crate) struct PlannedPhoto {
     pub albums: Vec<String>,
     /// True if this photo matched a Takeout sidecar or iCloud CSV row.
     pub metadata_matched: bool,
+    /// SHA-256 of the content, when the plan already hashed it to merge
+    /// duplicates; the import hashes on demand otherwise.
+    pub content_hash: Option<[u8; 32]>,
 }
 
 /// Complete import plan for a detected Google Takeout or iCloud export.
@@ -304,6 +307,7 @@ pub(crate) fn detect_and_plan(sources: &[&Path]) -> Result<Option<PhotosPlan>> {
     }
 
     let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut digests: HashMap<usize, [u8; 32]> = HashMap::new();
     let mut read_errors = scan.read_errors;
     for (_, indices) in by_size {
         if indices.len() == 1 {
@@ -313,7 +317,10 @@ pub(crate) fn detect_and_plan(sources: &[&Path]) -> Result<Option<PhotosPlan>> {
         let mut by_hash: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
         for idx in indices {
             match sha256_file(&scan.media[idx].path) {
-                Ok(digest) => by_hash.entry(digest).or_default().push(idx),
+                Ok(digest) => {
+                    digests.insert(idx, digest);
+                    by_hash.entry(digest).or_default().push(idx)
+                }
                 Err(_) => {
                     read_errors += 1;
                 }
@@ -373,6 +380,7 @@ pub(crate) fn detect_and_plan(sources: &[&Path]) -> Result<Option<PhotosPlan>> {
             favorite,
             albums: albums.into_iter().collect(),
             metadata_matched: matched,
+            content_hash: digests.get(&group[0]).copied(),
         });
     }
 
@@ -1131,7 +1139,7 @@ fn propagate_companion_metadata(media: &[MediaFile], resolved: &mut [ResolvedMet
     }
 }
 
-fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
+pub(crate) fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
