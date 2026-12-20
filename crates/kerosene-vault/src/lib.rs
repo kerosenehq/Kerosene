@@ -32,9 +32,11 @@ mod error;
 mod export;
 pub mod fsutil;
 mod import;
+mod photos_import;
 mod schema;
 pub mod seen;
 pub mod store;
+mod tz;
 mod vault;
 mod verify;
 
@@ -52,8 +54,9 @@ pub use drop::{
 };
 pub use error::{Error, Result};
 pub use export::{ExportOptions, ExportReport, export, export_all, export_all_with, export_with};
-pub use import::{ImportOptions, ImportReport, import};
+pub use import::{ImportOptions, ImportReport, import, import_many};
 pub use kerosene_client::{DropIngest, Edit, Entry, NewFile, OnConflict, Tree, media, tree};
 pub use store::{Store, Write};
+pub use tz::TimeZoneInfo;
 pub use vault::{OpenOptions, Unlock, Vault, os_rng, read_header};
 pub use verify::{VerifyReport, verify};

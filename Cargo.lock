@@ -1598,6 +1598,7 @@ dependencies = [
  "libc",
  "rand_core",
  "rusqlite",
+ "serde_json",
  "sha2",
  "subtle",
  "unicode-normalization",
