@@ -1,0 +1,13 @@
+{
+  "title": "very_long_photo_name_012345678901234567890123456789.jpg",
+  "description": "ignored description text",
+  "photoTakenTime": {
+    "timestamp": "1689428400",
+    "formatted": "ignored"
+  },
+  "favorited": false,
+  "geoData": {
+    "latitude": 41.0,
+    "longitude": 29.0
+  }
+}
