@@ -91,6 +91,13 @@ enum Command {
     /// Create a new vault and show its recovery phrase once.
     Init,
     /// Import files or folders into the vault. Re-running resumes.
+    ///
+    /// With --photos, unpacked Google Takeout and iCloud Photos exports are
+    /// detected automatically (pass all unpacked part folders together so
+    /// sidecars and duplicates match across parts). Sidecar and CSV capture
+    /// times are converted from UTC using the host's local time zone (set TZ,
+    /// e.g. TZ=Europe/Istanbul, if running in a UTC host or container); EXIF
+    /// times extracted later still take precedence.
     Import {
         /// Files or folders to import.
         #[arg(required = true)]
@@ -99,7 +106,9 @@ enum Command {
         #[arg(long, default_value = "/")]
         into: String,
         /// Import into Photos instead: photos and videos only, from every
-        /// folder below the sources (Photos has no folders).
+        /// folder below the sources (Photos has no folders). Automatically
+        /// reads Google Takeout JSON sidecars and iCloud Photos CSVs for
+        /// capture times, favorites, albums and duplicate merging.
         #[arg(long, conflicts_with = "into")]
         photos: bool,
         /// Encryption threads.
@@ -1163,23 +1172,11 @@ fn import(
     }
     let interactive = is_tty(2);
     let start = Instant::now();
-    let mut total = ImportReport::default();
-    for src in sources {
-        let r = kerosene_vault::import(&mut vault, src, dest, opts, &mut |r| {
-            if interactive {
-                progress_line(r)
-            }
-        })?;
-        total.files += r.files;
-        total.bytes += r.bytes;
-        total.folders += r.folders;
-        total.skipped_existing += r.skipped_existing;
-        total.conflicts += r.conflicts;
-        total.unsupported += r.unsupported;
-        total.read_errors += r.read_errors;
-        total.not_media += r.not_media;
-        total.replaced += r.replaced;
-    }
+    let total = kerosene_vault::import_many(&mut vault, sources, dest, opts, &mut |r| {
+        if interactive {
+            progress_line(r)
+        }
+    })?;
     let secs = start.elapsed().as_secs_f64();
     if interactive {
         eprintln!();
@@ -1199,6 +1196,40 @@ fn import(
     ));
     if photos {
         say(&format!("not photos or videos (left out): {}\n", total.not_media));
+        let has_export_counts = total.metadata_matched > 0
+            || total.metadata_missing > 0
+            || total.duplicates_merged > 0
+            || total.albums_created > 0
+            || total.album_items_created > 0
+            || total.favorites_set > 0
+            || total.unrecognized_csv > 0;
+        if has_export_counts {
+            say(&format!(
+                "metadata matched: {}, no metadata found: {}, duplicates merged: {}\n\
+                 albums created: {}, album items created: {}, favorites set: {}\n",
+                total.metadata_matched,
+                total.metadata_missing,
+                total.duplicates_merged,
+                total.albums_created,
+                total.album_items_created,
+                total.favorites_set
+            ));
+        }
+        if total.unrecognized_csv > 0 {
+            say(&format!(
+                "unrecognized CSV layouts (files imported without that metadata): {}\n",
+                total.unrecognized_csv
+            ));
+        }
+        if let Some(tz) = total.time_zone {
+            say(&format!("time zone for sidecar/CSV times: {tz}\n"));
+            if tz.is_utc {
+                say(
+                    "warning: host time zone is UTC, so sidecar/CSV times were stored as UTC; \
+                     set TZ for your local zone (for example: TZ=Europe/Istanbul kerosene import --photos ...)\n",
+                );
+            }
+        }
     }
     if replace {
         say(&format!(
