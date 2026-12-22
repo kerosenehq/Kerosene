@@ -240,6 +240,7 @@ pub fn apply_drop_upload_to_edit<R: CryptoRng + ?Sized>(
             info: MediaInfo {
                 kind: Some(upload.media),
                 taken: upload.taken,
+                taken_fallback: None,
                 width: upload.width,
                 height: upload.height,
                 duration: upload.duration,

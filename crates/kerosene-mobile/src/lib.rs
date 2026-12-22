@@ -2788,6 +2788,7 @@ impl MobileUploader {
                 info: MediaInfo {
                     kind,
                     taken: m.taken_ms,
+                    taken_fallback: None,
                     width: m.width,
                     height: m.height,
                     duration: m.duration_ms,

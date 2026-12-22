@@ -133,7 +133,7 @@ export async function makeMedia(src: Blob | string, name: string, kind: 'photo' 
     if (!made.done) console.warn(`no thumbnail for ${name}: ${made.error}`);
     return made;
   }
-  const boxes = call<{ taken?: number | null; duration?: number | null; width?: number | null; height?: number | null }>('video', { src }).catch(() => ({}));
+  const boxes = call<{ takenFallback?: number | null; duration?: number | null; width?: number | null; height?: number | null }>('video', { src }).catch(() => ({}));
   const url = typeof src === 'string' ? src : URL.createObjectURL(src);
   try {
     let made: Made;
@@ -154,8 +154,8 @@ export async function makeMedia(src: Blob | string, name: string, kind: 'photo' 
       }
     }
     if (!made.done) console.warn(`no thumbnail for ${name}: ${made.error}`);
-    const b = (await boxes) as { taken?: number | null; duration?: number | null; width?: number | null; height?: number | null };
-    made.fields.taken = b.taken ?? null;
+    const b = (await boxes) as { takenFallback?: number | null; duration?: number | null; width?: number | null; height?: number | null };
+    made.fields.takenFallback = b.takenFallback ?? null;
     made.fields.duration = b.duration ?? duration;
     if (b.width && b.height) {
       made.fields.width = b.width;

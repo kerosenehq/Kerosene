@@ -251,6 +251,26 @@ fn takeout_fixture_import_dedup_albums_favorites_and_resume() {
         Some(img2_sidecar_taken)
     );
 
+    // A video's own time is UTC moved to some client's time zone: it only
+    // dates a file that has no date.
+    let undated = by_name["NO_SIDECAR.jpg"];
+    let guess = MediaUpdate {
+        info: MediaInfo {
+            taken_fallback: Some(1_600_000_000_000),
+            ..Default::default()
+        },
+        derivatives: Vec::new(),
+        done: true,
+    };
+    v.change(|e| {
+        e.set_media(&live_mov, &guess)?;
+        e.set_media(&undated, &guess)
+    })
+    .unwrap();
+    let taken = |id| v.tree().get(id).unwrap().record.taken;
+    assert_eq!(taken(&live_mov), taken(&live_heic), "sidecar time stays");
+    assert_eq!(taken(&undated), Some(1_600_000_000_000));
+
     // Full cryptographic verification passes.
     assert!(verify(&v, true, 2, &mut |_, _| {}).unwrap().is_ok());
 

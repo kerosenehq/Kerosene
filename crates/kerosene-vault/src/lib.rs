@@ -57,6 +57,6 @@ pub use export::{ExportOptions, ExportReport, export, export_all, export_all_wit
 pub use import::{ImportOptions, ImportReport, import, import_many};
 pub use kerosene_client::{DropIngest, Edit, Entry, NewFile, OnConflict, Tree, media, tree};
 pub use store::{Store, Write};
-pub use tz::TimeZoneInfo;
+pub use tz::{TimeZoneInfo, init_local_zone, utc_secs_to_local_wall_ms};
 pub use vault::{OpenOptions, Unlock, Vault, os_rng, read_header};
 pub use verify::{VerifyReport, verify};

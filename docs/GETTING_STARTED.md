@@ -439,10 +439,11 @@ docker compose run --rm -e TZ=Europe/Istanbul -v ~/takeout:/import:ro cli \
 3. **What is kept and what is not:**
    - **Kept:** capture times from Takeout JSON sidecars and iCloud
      `Photo Details*.csv` (used for files that lack EXIF timestamps; EXIF
-     `DateTimeOriginal` extracted later still takes precedence), favorite
-     marks, and albums (Takeout album folders using `metadata.json` titles
-     when present, and iCloud `Albums/*.csv`). Photos that Google Takeout
-     places in both a year folder and one or more album folders are imported
+     `DateTimeOriginal` extracted later still takes precedence, but the UTC
+     time inside a video file does not), favorite marks, and albums (Takeout
+     album folders using `metadata.json` titles when present, and iCloud
+     `Albums/*.csv`). Photos that Google Takeout places in both a year
+     folder and one or more album folders are imported
      once and added to each album. A photo already in Photos with the same
      content, for example uploaded earlier from your phone under another
      name, is not imported again: the copy in Photos gets the export's

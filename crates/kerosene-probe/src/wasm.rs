@@ -50,7 +50,7 @@ pub fn mp4_box(head: &[u8]) -> String {
     .to_string()
 }
 
-/// A whole `moov` box: `{taken, duration, width, height}`.
+/// A whole `moov` box: `{taken, duration, width, height}`, `taken` in UTC.
 #[wasm_bindgen]
 pub fn mp4_moov(moov: &[u8]) -> String {
     let v = crate::mp4::parse_moov(moov);

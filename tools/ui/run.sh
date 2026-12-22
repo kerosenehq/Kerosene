@@ -4,8 +4,9 @@
 # on the same vault), the tampered-server test (tools/ui/tamper.mjs), the
 # verified-app test (tools/ui/verify.mjs), the activity log test
 # (tools/ui/activity.mjs), the panic test (tools/ui/panic.mjs), the versions
-# test (tools/ui/versions.mjs) and the albums tour
-# (tools/ui/albums.sh) against throwaway vaults.
+# test (tools/ui/versions.mjs), the albums tour
+# (tools/ui/albums.sh) and the video date test (tools/ui/video_time.sh)
+# against throwaway vaults.
 # The app in web/dist is signed with a throwaway key first (a release
 # signs it again with the release key).
 # Needs Chromium (CHROMIUM=/path to override /usr/bin/chromium-browser).
@@ -123,4 +124,6 @@ node tools/ui/backups.mjs "$B" "$W/backups" "$PASS"
 # upload, lock, unlock, and CLI `kerosene verify`.
 node tools/ui/browser_setup.mjs "$B" "$W/browser-setup" "$PASS"
 tools/ui/albums.sh
+# Video dates: UTC in the file, local time in Photos.
+tools/ui/video_time.sh
 echo "screenshots in $W/shots and target/ui-albums/shots"

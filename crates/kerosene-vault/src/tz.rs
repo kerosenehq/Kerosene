@@ -54,8 +54,8 @@ unsafe extern "C" {
 /// Initializes libc's time-zone tables from `TZ` / `/etc/localtime` and
 /// returns a description of the host's local time zone.
 ///
-/// Must be called on the main thread before spawning import worker threads.
-pub(crate) fn init_local_zone() -> TimeZoneInfo {
+/// Must be called on the main thread before spawning worker threads.
+pub fn init_local_zone() -> TimeZoneInfo {
     // SAFETY: Called on the calling thread before spawning worker threads;
     // tzset initializes process-wide timezone state used by localtime_r.
     unsafe {
@@ -134,7 +134,7 @@ fn describe_zone(now_secs: i64) -> TimeZoneInfo {
 /// Converts a UTC Unix timestamp (seconds) into local wall-clock time encoded
 /// as UTC Unix milliseconds (FORMAT.md field 15), using the host's local
 /// time zone rules at that instant (including historical DST).
-pub(crate) fn utc_secs_to_local_wall_ms(utc_secs: i64) -> Option<i64> {
+pub fn utc_secs_to_local_wall_ms(utc_secs: i64) -> Option<i64> {
     let tm = localtime_at(utc_secs)?;
     let wall_secs = civil_to_unix_secs(
         i64::from(tm.tm_year) + 1900,

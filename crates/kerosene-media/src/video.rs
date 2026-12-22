@@ -189,8 +189,9 @@ pub fn process_video(pipe: Arc<Mutex<Pipe>>, size: u64) -> Result<Output, Proces
     let get = |k: &str| meta.get(k).map(str::to_owned);
     let taken_ms = get("com.apple.quicktime.creationdate")
         .as_deref()
-        .and_then(parse_date)
-        .or_else(|| get("creation_time").as_deref().and_then(parse_date));
+        .and_then(parse_date);
+    // FFmpeg reports every container's own creation time in UTC.
+    let taken_utc_ms = get("creation_time").as_deref().and_then(parse_date);
     let camera = [
         ("com.apple.quicktime.make", "com.apple.quicktime.model"),
         ("com.android.manufacturer", "com.android.model"),
@@ -261,6 +262,7 @@ pub fn process_video(pipe: Arc<Mutex<Pipe>>, size: u64) -> Result<Output, Proces
                 };
                 let mut out = finish(rgba, None, true)?;
                 out.info.taken_ms = taken_ms;
+                out.info.taken_utc_ms = taken_utc_ms;
                 out.info.camera = camera;
                 out.info.gps = gps;
                 out.info.duration_ms = duration_ms;

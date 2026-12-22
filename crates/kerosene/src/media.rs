@@ -70,6 +70,10 @@ fn info_of(out: &Output, kind: MediaType) -> MediaInfo {
             MediaType::Video => MediaKind::Video,
         }),
         taken: i.taken_ms,
+        // Records hold the wall clock (FORMAT.md field 15).
+        taken_fallback: i
+            .taken_utc_ms
+            .and_then(|ms| kerosene_vault::utc_secs_to_local_wall_ms(ms.div_euclid(1000))),
         width: (i.width > 0).then_some(u64::from(i.width)),
         height: (i.height > 0).then_some(u64::from(i.height)),
         duration: i.duration_ms.and_then(|d| u64::try_from(d).ok()),
@@ -237,6 +241,8 @@ pub fn run(
         queue.truncate(limit);
     }
     report.waiting = queue.len() + report.unsupported;
+    // Before the threads below convert video times with it.
+    kerosene_vault::init_local_zone();
     let jobs = Mutex::new(queue.into_iter().map(|(_, j)| j).collect::<VecDeque<Job>>());
     let (tx, rx) = mpsc::channel::<(NodeId, Result<Outcome>, u64, [Duration; 3])>();
     std::thread::scope(|scope| -> Result<()> {
@@ -304,4 +310,35 @@ pub fn summary(r: &Report, took: Instant) -> String {
         took.elapsed().as_secs_f64(),
         r.write_time.as_secs_f64()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `TZ` is process-wide, so the check runs in a child with it set.
+    #[test]
+    fn video_utc_time_becomes_a_local_fallback() {
+        if std::env::var_os("KEROSENE_TZ_CHILD").is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("TZ", "Europe/Berlin")
+                .env("KEROSENE_TZ_CHILD", "1")
+                .args(["--exact", "media::tests::video_utc_time_becomes_a_local_fallback"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            return;
+        }
+        kerosene_vault::init_local_zone();
+        let mut out = Output::default();
+        // 2023-07-15 12:00 UTC is 14:00 in Berlin (summer time).
+        out.info.taken_utc_ms = Some(1_689_422_400_000);
+        let i = info_of(&out, MediaType::Video);
+        assert_eq!(i.taken, None);
+        assert_eq!(i.taken_fallback, Some(1_689_429_600_000));
+        // Apple's local creation date is authoritative.
+        out.info.taken_ms = Some(5);
+        assert_eq!(info_of(&out, MediaType::Video).taken, Some(5));
+    }
 }

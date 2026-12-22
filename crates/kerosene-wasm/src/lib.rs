@@ -1825,8 +1825,8 @@ pub struct Media {
 
 #[wasm_bindgen]
 impl Media {
-    /// From `{kind: "photo"|"video", taken, width, height, duration,
-    /// camera, position: [lat, lon] (10^-7 degree), thumbhash (base64)}`;
+    /// From `{kind: "photo"|"video", taken, takenFallback, width, height,
+    /// duration, camera, position: [lat, lon] (10^-7 degree), thumbhash (base64)}`;
     /// any field may be missing or null.
     #[wasm_bindgen(constructor)]
     pub fn new(fields: &str, done: bool) -> Result<Media, JsError> {
@@ -1844,6 +1844,7 @@ impl Media {
                 _ => None,
             },
             taken: int("taken").map(|x| x as i64),
+            taken_fallback: int("takenFallback").map(|x| x as i64),
             width: uint("width"),
             height: uint("height"),
             duration: uint("duration"),

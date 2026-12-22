@@ -680,6 +680,7 @@ async fn locked_drop_upload_isolation_quota_panic_revocation_and_adopt() {
             info: MediaInfo {
                 kind: Some(verified.media),
                 taken: verified.taken,
+                taken_fallback: None,
                 width: verified.width,
                 height: verified.height,
                 duration: verified.duration,

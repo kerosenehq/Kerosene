@@ -36,6 +36,8 @@ const RAW = ['dng', 'cr2', 'cr3', 'crw', 'nef', 'nrw', 'arw', 'srf', 'sr2', 'raf
 type Fields = {
   kind: 'photo' | 'video';
   taken?: number | null;
+  /** From a UTC time and this browser's time zone: only for a file without a date. */
+  takenFallback?: number | null;
   width?: number | null;
   height?: number | null;
   duration?: number | null;
@@ -290,7 +292,9 @@ async function video(src: Blob | string): Promise<Partial<Fields>> {
   const s = await source(src);
   const moov = await findMoov(s);
   if (!moov) return {};
-  return JSON.parse(mp4_moov(moov)) as { taken: number | null; duration: number | null; width: number | null; height: number | null };
+  const { taken, ...rest } = JSON.parse(mp4_moov(moov)) as { taken: number | null; duration: number | null; width: number | null; height: number | null };
+  // MP4 stores UTC; records hold the wall clock (FORMAT.md field 15).
+  return { ...rest, takenFallback: taken == null ? null : taken - new Date(taken).getTimezoneOffset() * 60_000 };
 }
 
 type HevcPoster = { width: number; height: number; irot: number; offset: number; length: number; hvcc: number[] };
