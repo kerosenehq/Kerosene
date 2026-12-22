@@ -762,3 +762,225 @@ async fn locked_camera_backup_fifty_photos_and_refusals() {
     .await
     .unwrap();
 }
+
+/// Minimal stored-ZIP verifier (checks local headers, data descriptors,
+/// central directory, EOCD, CRC-32, and returns `(name, bytes)` in archive order).
+fn parse_stored_zip(data: &[u8]) -> Vec<(String, Vec<u8>)> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    let u16le = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]);
+    let u32le = |i: usize| u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+
+    // Locate End of Central Directory (no comment).
+    assert!(data.len() >= 22, "zip too short");
+    let eocd = data.len() - 22;
+    assert_eq!(u32le(eocd), 0x0605_4b50, "missing EOCD signature");
+    let total_entries = u16le(eocd + 10) as usize;
+    let cd_size = u32le(eocd + 12) as usize;
+    let cd_offset = u32le(eocd + 16) as usize;
+    assert_eq!(cd_offset + cd_size, eocd, "central directory bounds");
+
+    let mut pos = cd_offset;
+    let mut out = Vec::with_capacity(total_entries);
+    for _ in 0..total_entries {
+        assert_eq!(u32le(pos), 0x0201_4b50, "missing central header signature");
+        let method = u16le(pos + 10);
+        assert_eq!(method, 0, "expected stored entry");
+        let cd_crc = u32le(pos + 16);
+        let cd_size = u32le(pos + 20) as usize;
+        let cd_uncomp = u32le(pos + 24) as usize;
+        assert_eq!(cd_size, cd_uncomp);
+        let name_len = u16le(pos + 28) as usize;
+        let extra_len = u16le(pos + 30) as usize;
+        let comment_len = u16le(pos + 32) as usize;
+        let local_off = u32le(pos + 42) as usize;
+        let name = std::str::from_utf8(&data[pos + 46..pos + 46 + name_len])
+            .unwrap()
+            .to_owned();
+        pos += 46 + name_len + extra_len + comment_len;
+
+        // Read local header + data + data descriptor.
+        assert_eq!(u32le(local_off), 0x0403_4b50, "missing local signature");
+        let flags = u16le(local_off + 6);
+        let l_name_len = u16le(local_off + 26) as usize;
+        let l_extra_len = u16le(local_off + 28) as usize;
+        let l_name = std::str::from_utf8(&data[local_off + 30..local_off + 30 + l_name_len]).unwrap();
+        assert_eq!(l_name, name);
+        let body_start = local_off + 30 + l_name_len + l_extra_len;
+        let body = data[body_start..body_start + cd_size].to_vec();
+        let actual_crc = crc32(&body);
+        assert_eq!(actual_crc, cd_crc, "CRC-32 mismatch for {name}");
+        if flags & (1 << 3) != 0 {
+            let desc = body_start + cd_size;
+            assert_eq!(u32le(desc), 0x0807_4b50, "missing data descriptor");
+            assert_eq!(u32le(desc + 4), cd_crc);
+            assert_eq!(u32le(desc + 8) as usize, cd_size);
+            assert_eq!(u32le(desc + 12) as usize, cd_size);
+        }
+        out.push((name, body));
+    }
+    assert_eq!(pos, eocd);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streaming_zip_200_photos_and_album_timeline_order() {
+    let pw = "streaming zip test password";
+    let srv = start_server(pw).await;
+    let state = temp_dir("zip200");
+    let state_str = state.to_string_lossy().into_owned();
+
+    tokio::task::spawn_blocking(move || {
+        pair_server(state_str.clone(), srv.url, srv.ca_fp, None, Vec::new()).unwrap();
+        let vault = std::sync::Arc::new(MobileVault::new(state_str));
+        let roots = vault.unlock_with_password(pw.to_owned()).unwrap();
+
+        // Upload 200 distinct photos into Photos with deterministic payloads and timestamps.
+        let mut expected: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+        let mut ids = Vec::with_capacity(200);
+        for i in 0u32..200 {
+            let name = format!("IMG_{i:04}.jpg");
+            // Vary sizes (including 0-byte edge case at i == 0 and multi-KiB entries).
+            let len = if i == 0 {
+                0
+            } else {
+                2000 + ((i as usize) * 37) % 5000
+            };
+            let mut bytes = Vec::with_capacity(len);
+            for j in 0..len {
+                bytes.push(((i.wrapping_mul(31) as usize + j.wrapping_mul(17)) & 0xFF) as u8);
+            }
+            let taken_ms = 1_700_000_000_000i64 + i64::from(i) * 60_000;
+            let media = UploadMedia {
+                media_kind: 1,
+                taken_ms: Some(taken_ms),
+                width: Some(1600),
+                height: Some(1200),
+                duration_ms: None,
+                camera: None,
+                lat_e7: None,
+                lon_e7: None,
+                thumbhash: None,
+                thumb_bytes: None,
+                preview_bytes: None,
+            };
+            let id = vault
+                .upload_bytes(
+                    roots.photos_root_id.clone(),
+                    name.clone(),
+                    bytes.clone(),
+                    taken_ms,
+                    Some(media),
+                )
+                .unwrap();
+            expected.insert(name, bytes);
+            ids.push(id);
+        }
+
+        // Empty selection is refused.
+        assert!(matches!(
+            vault.begin_zip(Vec::new()),
+            Err(MobileError::InvalidInput { .. })
+        ));
+
+        // Stream all 200 selected photos into one ZIP without buffering everything in Rust.
+        let zip = vault.begin_zip(ids.clone()).unwrap();
+        assert_eq!(zip.filename(), "Kerosene.zip");
+        assert_eq!(zip.entry_count(), 200);
+        let mut archive = Vec::new();
+        let mut chunk_count = 0usize;
+        let mut max_chunk = 0usize;
+        loop {
+            let chunk = zip.next_chunk().unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            chunk_count += 1;
+            max_chunk = max_chunk.max(chunk.len());
+            archive.extend_from_slice(&chunk);
+        }
+        assert_eq!(zip.completed_entries(), 200);
+        assert!(
+            chunk_count >= 2,
+            "200 photos should stream across multiple chunks"
+        );
+        assert!(
+            max_chunk <= 320 * 1024,
+            "each streamed chunk must stay bounded, got {max_chunk}"
+        );
+
+        let entries = parse_stored_zip(&archive);
+        assert_eq!(entries.len(), 200);
+        for (name, bytes) in &entries {
+            let want = expected
+                .get(name)
+                .unwrap_or_else(|| panic!("unexpected entry {name}"));
+            assert_eq!(bytes, want, "bytes differ for {name}");
+        }
+
+        // Create an album with 5 photos (out of order in input) + 1 photo that will be trashed.
+        let album_picks = vec![
+            ids[5].clone(),
+            ids[190].clone(),
+            ids[42].clone(),
+            ids[100].clone(),
+            ids[12].clone(),
+            ids[77].clone(),
+        ];
+        let album_id = vault.create_album("Summer Trip".into(), album_picks).unwrap();
+        // Trash ids[77]: the album ZIP must omit trashed photos.
+        vault.trash_nodes(vec![ids[77].clone()]).unwrap();
+
+        let album_zip = vault.begin_album_zip(album_id.clone()).unwrap();
+        assert_eq!(album_zip.filename(), "Summer Trip.zip");
+        assert_eq!(album_zip.entry_count(), 5);
+        let mut album_bytes = Vec::new();
+        loop {
+            let chunk = album_zip.next_chunk().unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            album_bytes.extend_from_slice(&chunk);
+        }
+        assert_eq!(album_zip.completed_entries(), 5);
+        let album_entries = parse_stored_zip(&album_bytes);
+        let album_names: Vec<&str> = album_entries.iter().map(|(n, _)| n.as_str()).collect();
+        // Timeline order is newest first: 190 > 100 > 42 > 12 > 5.
+        assert_eq!(
+            album_names,
+            vec![
+                "IMG_0190.jpg",
+                "IMG_0100.jpg",
+                "IMG_0042.jpg",
+                "IMG_0012.jpg",
+                "IMG_0005.jpg",
+            ]
+        );
+        for (name, bytes) in &album_entries {
+            assert_eq!(bytes, expected.get(name).unwrap());
+        }
+
+        // Empty album is refused.
+        let empty_album = vault.create_album("Empty".into(), Vec::new()).unwrap();
+        assert!(matches!(
+            vault.begin_album_zip(empty_album),
+            Err(MobileError::InvalidInput { .. })
+        ));
+
+        // Locking mid-stream aborts with MobileError::Locked.
+        let mid_zip = vault.begin_zip(ids[..10].to_vec()).unwrap();
+        vault.lock();
+        assert!(matches!(mid_zip.next_chunk(), Err(MobileError::Locked)));
+    })
+    .await
+    .unwrap();
+}

@@ -15,16 +15,18 @@ mod http;
 mod pairing;
 mod store;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write as IoWrite};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use kerosene_client::media::{Derivative, MediaInfo, MediaType, MediaUpdate, NewDerivative, media_type};
+use kerosene_client::zip::ZipWriter;
 use kerosene_client::{
     BlobRef, Edit, Entry, NewFile, OnConflict, Tree, apply_drop_upload_to_edit, feed, mime,
     open_drop_items_with_roster, photos, search, time, tree_has_blob, verify_drop_blob_head,
@@ -2518,6 +2520,144 @@ impl MobileVault {
         Ok(off)
     }
 
+    /// Starts a streaming ZIP archive for the selected nodes (files and/or
+    /// folders). Decrypts each blob incrementally in RAM via
+    /// [`MobileZipStream::next_chunk`]; never builds the archive in memory or
+    /// writes plaintext to a temporary file.
+    pub fn begin_zip(self: &Arc<Self>, node_ids: Vec<String>) -> Result<Arc<MobileZipStream>> {
+        if node_ids.is_empty() {
+            return Err(MobileError::InvalidInput {
+                detail: "no files selected".into(),
+            });
+        }
+        let mut parsed = Vec::with_capacity(node_ids.len());
+        let mut seen = HashSet::with_capacity(node_ids.len());
+        for raw in node_ids {
+            let id = parse_node_id(&raw)?;
+            if seen.insert(id) {
+                parsed.push(id);
+            }
+        }
+        let (http, keys, entries, filename) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let sess = guard.as_ref().ok_or(MobileError::Locked)?;
+            let mut entries = VecDeque::new();
+            fn walk(t: &Tree, id: &NodeId, prefix: &str, out: &mut VecDeque<ZipPlanEntry>) {
+                let Some(e) = t.get(id).filter(|e| e.in_tree()) else {
+                    return;
+                };
+                let path = format!("{prefix}{}", e.name());
+                let mtime = (e.record.modified / 1000).max(0) as u32;
+                if e.is_folder() {
+                    out.push_back(ZipPlanEntry {
+                        path: format!("{path}/"),
+                        node_id: *id,
+                        blob: None,
+                        size: 0,
+                        mtime,
+                    });
+                    for (c, _) in t.children(id) {
+                        walk(t, &c, &format!("{path}/"), out);
+                    }
+                } else if let Some(blob) = e.blob.clone() {
+                    out.push_back(ZipPlanEntry {
+                        path,
+                        node_id: *id,
+                        blob: Some(blob),
+                        size: e.record.size.unwrap_or(0),
+                        mtime,
+                    });
+                }
+            }
+            for id in &parsed {
+                walk(&sess.tree, id, "", &mut entries);
+            }
+            if entries.is_empty() {
+                return Err(MobileError::NotFound);
+            }
+            let base = match parsed.as_slice() {
+                [one] => sess
+                    .tree
+                    .get(one)
+                    .filter(|e| e.is_folder())
+                    .map_or("Kerosene".to_owned(), |e| e.name().to_owned()),
+                _ => "Kerosene".to_owned(),
+            };
+            (
+                sess.http.clone(),
+                Arc::clone(&sess.keys),
+                entries,
+                format!("{base}.zip"),
+            )
+        };
+        let entry_count = entries.iter().filter(|e| e.blob.is_some()).count() as u32;
+        Ok(Arc::new(MobileZipStream {
+            vault: Arc::clone(self),
+            filename,
+            entry_count,
+            completed: AtomicU32::new(0),
+            state: Mutex::new(Some(ZipStreamState {
+                http,
+                keys,
+                entries,
+                active: None,
+                zip: Some(ZipWriter::new()),
+            })),
+        }))
+    }
+
+    /// Starts a streaming ZIP archive for an album: all live photos and videos
+    /// in timeline order (newest first), named `<album>.zip`.
+    pub fn begin_album_zip(self: &Arc<Self>, album_id: String) -> Result<Arc<MobileZipStream>> {
+        let id = parse_node_id(&album_id)?;
+        let (http, keys, entries, filename) = {
+            let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            let sess = guard.as_ref().ok_or(MobileError::Locked)?;
+            let album = sess
+                .tree
+                .get(&id)
+                .filter(|e| e.record.kind == NodeKind::Album)
+                .ok_or(MobileError::NotFound)?;
+            let filename = format!("{}.zip", album.name());
+            let mut entries = VecDeque::new();
+            for (_, pid) in photos::timeline(&sess.tree, Some(&id), photos::Filter::All) {
+                let Some(e) = sess.tree.get(&pid).filter(|e| e.in_tree()) else {
+                    continue;
+                };
+                let Some(blob) = e.blob.clone() else {
+                    continue;
+                };
+                entries.push_back(ZipPlanEntry {
+                    path: e.name().to_owned(),
+                    node_id: pid,
+                    blob: Some(blob),
+                    size: e.record.size.unwrap_or(0),
+                    mtime: (e.record.modified / 1000).max(0) as u32,
+                });
+            }
+            if entries.is_empty() {
+                return Err(MobileError::InvalidInput {
+                    detail: "album is empty".into(),
+                });
+            }
+            (sess.http.clone(), Arc::clone(&sess.keys), entries, filename)
+        };
+        let entry_count = entries.len() as u32;
+        Ok(Arc::new(MobileZipStream {
+            vault: Arc::clone(self),
+            filename,
+            entry_count,
+            completed: AtomicU32::new(0),
+            state: Mutex::new(Some(ZipStreamState {
+                http,
+                keys,
+                entries,
+                active: None,
+                zip: Some(ZipWriter::new()),
+            })),
+        }))
+    }
+
     // --- Encrypted padded uploads ------------------------------------------
 
     /// Encrypts `bytes` as a padded STREAM blob, uploads optional thumbnails,
@@ -2700,6 +2840,176 @@ impl UploadState {
             off = end;
         }
         Ok(())
+    }
+}
+
+const ZIP_CHUNK_SIZE: usize = 256 * 1024;
+
+struct ZipPlanEntry {
+    path: String,
+    node_id: NodeId,
+    blob: Option<BlobRef>,
+    size: u64,
+    mtime: u32,
+}
+
+struct ActiveZipEntry {
+    reader: StreamReader,
+    offset: u64,
+    size: u64,
+}
+
+struct ZipStreamState {
+    http: HttpClient,
+    keys: Arc<VaultKeys>,
+    entries: VecDeque<ZipPlanEntry>,
+    active: Option<ActiveZipEntry>,
+    zip: Option<ZipWriter>,
+}
+
+/// Streaming ZIP archive reader created by [`MobileVault::begin_zip`] or
+/// [`MobileVault::begin_album_zip`].
+///
+/// Decrypts one chunk at a time directly into stored ZIP records using
+/// [`kerosene_client::zip::ZipWriter`], keeping memory flat and never writing
+/// plaintext to a cache or temporary file.
+#[derive(uniffi::Object)]
+pub struct MobileZipStream {
+    vault: Arc<MobileVault>,
+    filename: String,
+    entry_count: u32,
+    completed: AtomicU32,
+    state: Mutex<Option<ZipStreamState>>,
+}
+
+#[uniffi::export]
+impl MobileZipStream {
+    /// Suggested file name for the archive (e.g. `"Kerosene.zip"` or `"Summer.zip"`).
+    pub fn filename(&self) -> String {
+        self.filename.clone()
+    }
+
+    /// Total number of file entries in the archive.
+    pub fn entry_count(&self) -> u32 {
+        self.entry_count
+    }
+
+    /// Number of file entries completely written so far.
+    pub fn completed_entries(&self) -> u32 {
+        self.completed.load(Ordering::Relaxed)
+    }
+
+    /// Produces the next chunk of ZIP bytes, or an empty vector at EOF.
+    ///
+    /// Callers should write the returned bytes directly to the destination
+    /// `OutputStream` and wipe the byte array in a `finally` block.
+    pub fn next_chunk(&self) -> Result<Vec<u8>> {
+        if !self.vault.is_unlocked() {
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return Err(MobileError::Locked);
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = guard.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        let res: Result<bool> = (|| {
+            while out.len() < ZIP_CHUNK_SIZE {
+                if let Some(active) = st.active.as_mut() {
+                    let budget = (ZIP_CHUNK_SIZE - out.len()).max(1);
+                    let want = (active.size - active.offset).min(budget as u64) as usize;
+                    let mut buf = vec![0u8; want];
+                    let n = match active.reader.read_at(active.offset, &mut buf) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            buf.zeroize();
+                            return Err(e);
+                        }
+                    };
+                    if n == 0 {
+                        buf.zeroize();
+                        return Err(MobileError::Tampered {
+                            detail: "unexpected EOF while archiving".into(),
+                        });
+                    }
+                    if let Err(e) = st.zip.as_mut().expect("zip active").data(&buf[..n]) {
+                        buf.zeroize();
+                        return Err(e.into());
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                    buf.zeroize();
+                    active.offset += n as u64;
+                    if active.offset >= active.size {
+                        st.active = None;
+                        let desc = st.zip.as_mut().expect("zip active").end_file()?;
+                        out.extend_from_slice(&desc);
+                        self.completed.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if let Some(entry) = st.entries.pop_front() {
+                    if let Some(blob) = entry.blob {
+                        let hdr = st.zip.as_mut().expect("zip active").begin_file(
+                            &entry.path,
+                            entry.size,
+                            entry.mtime,
+                        )?;
+                        out.extend_from_slice(&hdr);
+                        if entry.size == 0 {
+                            let desc = st.zip.as_mut().expect("zip active").end_file()?;
+                            out.extend_from_slice(&desc);
+                            self.completed.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            let reader = StreamReader::open(
+                                st.http.clone(),
+                                &st.keys,
+                                entry.node_id,
+                                &blob,
+                                entry.size,
+                            )?;
+                            st.active = Some(ActiveZipEntry {
+                                reader,
+                                offset: 0,
+                                size: entry.size,
+                            });
+                        }
+                    } else {
+                        let hdr = st
+                            .zip
+                            .as_mut()
+                            .expect("zip active")
+                            .add_dir(&entry.path, entry.mtime)?;
+                        out.extend_from_slice(&hdr);
+                    }
+                } else {
+                    if !out.is_empty() {
+                        return Ok(false);
+                    }
+                    if let Some(zip) = st.zip.take() {
+                        let tail = zip.finish()?;
+                        out.extend_from_slice(&tail);
+                    }
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        match res {
+            Ok(done) => {
+                if done {
+                    *guard = None;
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                out.zeroize();
+                *guard = None;
+                Err(e)
+            }
+        }
+    }
+
+    /// Aborts the stream and immediately drops any open decryptor and keys.
+    pub fn cancel(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 

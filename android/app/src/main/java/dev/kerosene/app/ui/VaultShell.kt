@@ -51,6 +51,7 @@ import androidx.fragment.app.FragmentActivity
 import dev.kerosene.app.KeroseneApp
 import dev.kerosene.app.media.NativeMedia
 import dev.kerosene.app.media.RamFileViewerDialog
+import dev.kerosene.app.media.streamZipToOutput
 import dev.kerosene.app.ui.theme.KeroseneAmber
 import dev.kerosene.app.ui.theme.KeroseneDanger
 import dev.kerosene.app.ui.theme.KeroseneSurface
@@ -68,6 +69,12 @@ private enum class Tab(val label: String) {
     PHOTOS("Photos"),
     TRASH("Trash"),
     SETTINGS("Settings"),
+}
+
+private sealed interface PendingZipExport {
+    val fileName: String
+    data class Selection(val ids: List<String>, override val fileName: String) : PendingZipExport
+    data class Album(val albumId: String, override val fileName: String) : PendingZipExport
 }
 
 @Composable
@@ -94,6 +101,7 @@ fun VaultShell(
     var viewingList by remember { mutableStateOf<Pair<List<NodeItem>, Int>?>(null) }
     var pendingUploadFolderId by remember { mutableStateOf(roots.filesRootId) }
     var pendingExportItem by remember { mutableStateOf<NodeItem?>(null) }
+    var pendingZipExport by remember { mutableStateOf<PendingZipExport?>(null) }
     var pendingMoveIds by remember { mutableStateOf<List<String>?>(null) }
     var transferStatus by remember { mutableStateOf<String?>(null) }
     var reloadTrigger by remember { mutableIntStateOf(0) }
@@ -229,6 +237,42 @@ fun VaultShell(
     fun startExport(item: NodeItem) {
         pendingExportItem = item
         exportLauncher.launch(item.name)
+    }
+
+    // SAF ZIP export launcher: streams decrypted ZIP bytes directly from Rust into
+    // the user-picked OutputStream without buffering in RAM or touching temp files.
+    val zipExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { destUri: Uri? ->
+        val req = pendingZipExport ?: return@rememberLauncherForActivityResult
+        pendingZipExport = null
+        if (destUri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            transferStatus = "Preparing ${req.fileName}…"
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val zip = when (req) {
+                        is PendingZipExport.Selection -> app.vault.beginZip(req.ids)
+                        is PendingZipExport.Album -> app.vault.beginAlbumZip(req.albumId)
+                    }
+                    zip.use { stream ->
+                        activity.contentResolver.openOutputStream(destUri)?.use { out ->
+                            streamZipToOutput(stream, out) { done, total ->
+                                scope.launch { transferStatus = "Saving ${req.fileName} ($done / $total)…" }
+                            }
+                        } ?: error("Cannot open destination")
+                    }
+                }
+            }
+            transferStatus = null
+            res.onSuccess { showMessage("Saved ${req.fileName}") }
+                .onFailure { showMessage("Export failed: ${it.message}") }
+        }
+    }
+
+    fun startZipExport(req: PendingZipExport) {
+        pendingZipExport = req
+        zipExportLauncher.launch(req.fileName)
     }
 
     // Handle Android system back gesture cleanly instead of immediately exiting the app.
@@ -424,6 +468,13 @@ fun VaultShell(
                         onUploadPhotos = {
                             pendingUploadFolderId = roots.photosRootId
                             uploadPicker.launch(arrayOf("image/*", "video/*"))
+                        },
+                        onExportSingle = ::startExport,
+                        onExportZip = { ids, fileName ->
+                            startZipExport(PendingZipExport.Selection(ids, fileName))
+                        },
+                        onExportAlbum = { album ->
+                            startZipExport(PendingZipExport.Album(album.id, "${album.name}.zip"))
                         },
                         onMoveToFiles = { ids ->
                             scope.launch {
