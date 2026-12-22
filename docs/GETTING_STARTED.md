@@ -419,6 +419,57 @@ Drop `--photos` to import regular files and folders into `Files` instead of
 `Photos`. While the service runs, offline commands run with `sudo` are
 refused.
 
+### Importing from Google Takeout or iCloud Photos
+
+`kerosene import --photos` automatically detects unpacked Google Takeout and
+iCloud Photos exports — no extra flag is needed.
+
+1. **Export and unpack:**
+   - **Google Takeout:** go to [takeout.google.com](https://takeout.google.com),
+     select **Google Photos**, download all archive parts, and unpack them
+     (either merged into one folder or into separate part folders).
+   - **iCloud Photos:** go to [privacy.apple.com](https://privacy.apple.com),
+     request a copy of **iCloud Photos**, download all parts, and unpack them
+     keeping the `Photos/`, `Photo Details*.csv`, and `Albums/*.csv` files
+     together.
+2. **Import in one run** (pass all unpacked part folders together so sidecars
+   and duplicate copies match across parts):
+
+```sh
+# systemd install (stop the service first, start it again after)
+sudo systemctl stop kerosene
+sudo kerosene --data /var/lib/kerosene import --photos ~/takeout-part-1 ~/takeout-part-2
+sudo systemctl start kerosene
+
+# Docker (set TZ so sidecar/CSV timestamps are not stored as UTC)
+docker compose run --rm -e TZ=Europe/Istanbul -v ~/takeout:/import:ro cli \
+  import --photos /import
+```
+
+3. **What is kept and what is not:**
+   - **Kept:** capture times from Takeout JSON sidecars and iCloud
+     `Photo Details*.csv` (used for files that lack EXIF timestamps; EXIF
+     `DateTimeOriginal` extracted later still takes precedence, but the UTC
+     time inside a video file does not), favorite marks, and albums (Takeout
+     album folders using `metadata.json` titles when present, and iCloud
+     `Albums/*.csv`). Photos that Google Takeout places in both a year
+     folder and one or more album folders are imported
+     once and added to each album. A photo already in Photos with the same
+     content, for example uploaded earlier from your phone under another
+     name, is not imported again: the copy in Photos gets the export's
+     albums and favorite mark, and its capture time if it has none. Google's
+     "Storage saver" copies are recompressed, so they do not match the
+     originals. Both files of a Live Photo or motion photo
+     pair are imported with the same date, favorite mark and albums.
+   - **Not kept:** descriptions, people/face tags, sidecar `geoData`
+     (location continues to come from EXIF), and Live Photo pairing links.
+   - **Time zone:** sidecar and CSV capture times are UTC instants and are
+     converted once at import time using the importing host's local time zone.
+     If the host or container defaults to `UTC`, set `TZ` (for example
+     `TZ=Europe/Istanbul kerosene import --photos ...`). Re-running the
+     command resumes safely without creating duplicates or duplicate album
+     entries.
+
 ## 8. Reach Kerosene away from home
 
 Kerosene drops connections from public IP addresses before the TLS handshake.

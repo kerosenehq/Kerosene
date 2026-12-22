@@ -56,6 +56,10 @@ pub struct MediaInfo {
     pub kind: Option<kerosene_crypto::MediaKind>,
     /// Capture time, Unix milliseconds (camera wall clock read as UTC).
     pub taken: Option<i64>,
+    /// Capture time worked out from a UTC one with this client's time zone
+    /// (videos store UTC), Unix milliseconds like `taken`. A guess at where
+    /// the camera was, so it never replaces a time the record already has.
+    pub taken_fallback: Option<i64>,
     /// Width in pixels, as displayed.
     pub width: Option<u64>,
     /// Height in pixels, as displayed.

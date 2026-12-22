@@ -1467,7 +1467,7 @@ impl<'t> Edit<'t> {
         if i.kind.is_some() {
             r.media = i.kind;
         }
-        r.taken = i.taken.or(r.taken);
+        r.taken = i.taken.or(r.taken).or(i.taken_fallback);
         r.width = i.width.filter(|w| *w > 0).or(r.width);
         r.height = i.height.filter(|h| *h > 0).or(r.height);
         r.duration = i.duration.or(r.duration);

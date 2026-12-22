@@ -79,12 +79,14 @@ pub fn encode_output(o: &Output) -> Vec<u8> {
     let mut out = Vec::with_capacity(o.thumb.len() + o.preview.len() + 128);
     out.extend_from_slice(&o.info.width.to_le_bytes());
     out.extend_from_slice(&o.info.height.to_le_bytes());
-    match o.info.taken_ms {
-        Some(t) => {
-            out.push(1);
-            out.extend_from_slice(&t.to_le_bytes());
+    for taken in [o.info.taken_ms, o.info.taken_utc_ms] {
+        match taken {
+            Some(t) => {
+                out.push(1);
+                out.extend_from_slice(&t.to_le_bytes());
+            }
+            None => out.push(0),
         }
-        None => out.push(0),
     }
     put_bytes(&mut out, o.info.camera.as_deref().unwrap_or("").as_bytes());
     match o.info.gps {
@@ -144,6 +146,7 @@ pub fn decode_output(body: &[u8]) -> io::Result<Output> {
     let width = c.u32()?;
     let height = c.u32()?;
     let taken_ms = if c.u8()? == 1 { Some(c.i64()?) } else { None };
+    let taken_utc_ms = if c.u8()? == 1 { Some(c.i64()?) } else { None };
     let camera = String::from_utf8(c.bytes()?).map_err(|_| io::Error::other("camera not UTF-8"))?;
     let gps = if c.u8()? == 1 {
         Some((c.f64()?, c.f64()?))
@@ -163,6 +166,7 @@ pub fn decode_output(body: &[u8]) -> io::Result<Output> {
             width,
             height,
             taken_ms,
+            taken_utc_ms,
             camera: (!camera.is_empty()).then_some(camera),
             gps,
             duration_ms: duration_ms.filter(|d| *d >= 0),
@@ -193,6 +197,7 @@ mod tests {
                 width: 4,
                 height: 3,
                 taken_ms: Some(-5),
+                taken_utc_ms: Some(7),
                 camera: Some("Pixel 9".into()),
                 gps: Some((41.0, 29.0)),
                 duration_ms: Some(12_345),

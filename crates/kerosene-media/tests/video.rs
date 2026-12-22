@@ -82,7 +82,8 @@ fn webm_vp9_poster_duration_and_date() {
     assert_eq!((out.info.width, out.info.height), (640, 360));
     let d = out.info.duration_ms.unwrap();
     assert!((2900..=3100).contains(&d), "duration {d}");
-    assert_eq!(out.info.taken_ms, Some(1_683_356_889_000));
+    assert_eq!(out.info.taken_ms, None, "WebM stores UTC only");
+    assert_eq!(out.info.taken_utc_ms, Some(1_683_356_889_000));
     let t = image::load_from_memory(&out.thumb).unwrap();
     assert_eq!((t.width(), t.height()), (569, 320));
     assert!(!out.thumbhash.is_empty());
@@ -165,7 +166,8 @@ fn mkv_and_3gp_posters() {
         assert_eq!((out.info.width, out.info.height), (352, 288), "{name}");
         let d = out.info.duration_ms.unwrap();
         assert!((1900..=2100).contains(&d), "{name}: duration {d}");
-        assert_eq!(out.info.taken_ms, Some(1_641_092_645_000), "{name}");
+        assert_eq!(out.info.taken_ms, None, "{name}: UTC only");
+        assert_eq!(out.info.taken_utc_ms, Some(1_641_092_645_000), "{name}");
         assert!(!out.thumbhash.is_empty());
     }
 }

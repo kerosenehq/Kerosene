@@ -31,6 +31,9 @@ pub struct ImageInfo {
     /// Capture time from EXIF: local wall-clock time of the camera, encoded
     /// as milliseconds since 1970 as if it were UTC.
     pub taken_ms: Option<i64>,
+    /// Capture time of a video that stores only UTC, in milliseconds. The
+    /// worker does not know the time zone; its caller converts.
+    pub taken_utc_ms: Option<i64>,
     /// Camera make and model.
     pub camera: Option<String>,
     /// GPS latitude and longitude in degrees.

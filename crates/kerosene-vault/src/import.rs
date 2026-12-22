@@ -15,8 +15,13 @@
 //! are flattened (Photos has none). Flattening can bring two files of one
 //! name together, so a clash gets " (1)" and so on rather than being
 //! skipped; resume then also matches those suffixed names.
+//!
+//! When importing into Photos from an unpacked Google Takeout or iCloud
+//! Photos export, sidecar JSON / CSV metadata is matched across all sources
+//! in the run, duplicate copies are merged by content, and capture times,
+//! favorites and album memberships are committed atomically with the files.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
@@ -30,8 +35,10 @@ use kerosene_crypto::secret::SecretBuf;
 use kerosene_crypto::{NodeId, NodeKind, check_name};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::blobs::{BlobWriter, StagedBlob};
+use crate::blobs::{BlobReader, BlobWriter, StagedBlob};
 use crate::fsutil::fsync_dir;
+use crate::photos_import::{PhotosPlan, PlannedPhoto, detect_and_plan, sha256_file};
+use crate::tz::{TimeZoneInfo, init_local_zone};
 use crate::vault::{Vault, os_rng};
 use crate::{Error, Result};
 use kerosene_client::{NewFile, OnConflict};
@@ -85,6 +92,28 @@ pub struct ImportReport {
     pub read_errors: u64,
     /// Into Photos: files that are not photos or videos, skipped.
     pub not_media: u64,
+    /// Into Photos (Takeout/iCloud): imported files matched to a sidecar or CSV row.
+    pub metadata_matched: u64,
+    /// Into Photos (Takeout/iCloud): imported files with no sidecar or CSV row found.
+    pub metadata_missing: u64,
+    /// Into Photos (Takeout/iCloud): duplicate copies merged by content.
+    pub duplicates_merged: u64,
+    /// Into Photos (Takeout/iCloud): photos skipped because the same content
+    /// is already in Photos under another name or time (also counted in
+    /// `skipped_existing`).
+    pub already_in_vault: u64,
+    /// Into Photos (Takeout/iCloud): new albums created.
+    pub albums_created: u64,
+    /// Into Photos (Takeout/iCloud): new album items created.
+    pub album_items_created: u64,
+    /// Into Photos (Takeout/iCloud): files marked as favorite.
+    pub favorites_set: u64,
+    /// Into Photos (iCloud): CSV files whose column layout was not recognized.
+    pub unrecognized_csv: u64,
+    /// Into Photos (Takeout/iCloud): files that received a capture time from a sidecar or CSV.
+    pub taken_from_metadata: u64,
+    /// Host local time zone used when `taken_from_metadata > 0`.
+    pub time_zone: Option<TimeZoneInfo>,
 }
 
 struct Job {
@@ -95,11 +124,49 @@ struct Job {
     modified_ms: i64,
     /// The file this job replaces (`--replace`), if any.
     replaces: Option<NodeId>,
+    /// Capture time from Takeout/iCloud metadata (local wall clock as UTC ms).
+    taken_ms: Option<i64>,
+    /// Mark as favorite from Takeout/iCloud metadata.
+    favorite: bool,
+    /// Validated NFC album names for this photo.
+    albums: Vec<String>,
+    /// True when scheduled from a detected Takeout/iCloud plan.
+    from_export: bool,
+    /// True when matched to a Takeout sidecar or iCloud CSV row.
+    metadata_matched: bool,
+    /// Extra duplicate copies merged into this job.
+    duplicates_merged: u64,
+}
+
+/// Missing metadata or album memberships to apply to an already-imported photo
+/// on resume or after an interrupted import.
+struct ExistingPhotoUpdate {
+    id: NodeId,
+    taken_ms: Option<i64>,
+    favorite: bool,
+    albums: Vec<String>,
 }
 
 struct Done {
     job: Job,
     result: Result<StagedBlob>,
+}
+
+/// Internal commit tuning; tests use this to simulate crashes between commits.
+#[derive(Clone, Copy)]
+struct CommitPolicy {
+    max_files: usize,
+    /// Stop right after this many non-empty commits (for crash tests).
+    stop_after_commits: Option<usize>,
+}
+
+impl Default for CommitPolicy {
+    fn default() -> Self {
+        CommitPolicy {
+            max_files: COMMIT_FILES,
+            stop_after_commits: None,
+        }
+    }
 }
 
 fn modified_ms(meta: &fs::Metadata) -> i64 {
@@ -121,6 +188,31 @@ pub fn import(
     opts: ImportOptions,
     progress: &mut dyn FnMut(&ImportReport),
 ) -> Result<ImportReport> {
+    import_many(vault, &[src], dest, opts, progress)
+}
+
+/// Imports one or more `sources` (files or folder trees) into `dest` in one
+/// run. Into Photos, Google Takeout sidecars and iCloud CSVs are matched
+/// across all sources together and duplicate copies are merged by content.
+pub fn import_many<P: AsRef<Path>>(
+    vault: &mut Vault,
+    sources: &[P],
+    dest: NodeId,
+    opts: ImportOptions,
+    progress: &mut dyn FnMut(&ImportReport),
+) -> Result<ImportReport> {
+    let paths: Vec<&Path> = sources.iter().map(AsRef::as_ref).collect();
+    import_inner(vault, &paths, dest, opts, CommitPolicy::default(), progress)
+}
+
+fn import_inner(
+    vault: &mut Vault,
+    sources: &[&Path],
+    dest: NodeId,
+    opts: ImportOptions,
+    policy: CommitPolicy,
+    progress: &mut dyn FnMut(&ImportReport),
+) -> Result<ImportReport> {
     if !vault
         .tree()
         .get(&dest)
@@ -128,9 +220,18 @@ pub fn import(
     {
         return Err(Error::WrongKind);
     }
-    if crate::fsutil::is_within(src, vault.dir())? || crate::fsutil::is_within(vault.dir(), src)? {
-        return Err(Error::Refused("source and vault directories overlap"));
+    for &src in sources {
+        if crate::fsutil::is_within(src, vault.dir())? || crate::fsutil::is_within(vault.dir(), src)? {
+            return Err(Error::Refused("source and vault directories overlap"));
+        }
     }
+
+    let photos = dest == vault.tree().photos_root();
+    // Initialize libc's local time zone once on the main thread before any
+    // worker threads start, so `localtime_r` honors `TZ` safely.
+    let local_tz = photos.then(init_local_zone);
+    let plan = if photos { detect_and_plan(sources)? } else { None };
+
     let (job_tx, job_rx) = mpsc::sync_channel::<Job>(opts.workers * 4);
     let job_rx = Arc::new(Mutex::new(job_rx));
     let (done_tx, done_rx) = mpsc::channel::<Done>();
@@ -173,28 +274,61 @@ pub fn import(
         }
         drop(done_tx);
 
-        let photos = dest == vault.tree().photos_root();
         let mut run = Run {
             vault,
             photos,
             replace: opts.replace,
+            local_tz,
+            policy,
+            commits: 0,
+            stopped_early: false,
             reserved: HashSet::new(),
+            claimed_existing: HashSet::new(),
+            vault_by_size: None,
+            vault_hashes: HashMap::new(),
             report: ImportReport::default(),
             pending_dirs: BTreeSet::new(),
             batch: Vec::new(),
+            existing_updates: Vec::new(),
             last_commit: Instant::now(),
             last_progress: Instant::now(),
             done_rx,
             progress,
             fatal: None,
         };
-        let walk = run.walk(src, dest, &job_tx);
+
+        let walk = match plan {
+            Some(plan) => run.run_photos_plan(plan, dest, &job_tx),
+            None => {
+                let mut res = Ok(());
+                for &src in sources {
+                    if run.fatal.is_some() || run.stopped_early {
+                        break;
+                    }
+                    res = run.walk(src, dest, &job_tx);
+                    if res.is_err() {
+                        break;
+                    }
+                }
+                res
+            }
+        };
         drop(job_tx); // workers finish the queue, then exit
         while let Ok(done) = run.done_rx.recv() {
+            if run.stopped_early {
+                // Leave any in-flight staged blobs uncommitted to mimic a
+                // crash right after the commit boundary.
+                continue;
+            }
             run.finish_one(done)?;
         }
         walk?;
-        run.commit()?;
+        if !run.stopped_early {
+            run.commit()?;
+        }
+        if run.report.taken_from_metadata > 0 {
+            run.report.time_zone = run.local_tz;
+        }
         (run.progress)(&run.report);
         match run.fatal {
             Some(e) => Err(e),
@@ -250,11 +384,24 @@ struct Run<'v, 'p> {
     photos: bool,
     /// Replace changed files instead of counting conflicts.
     replace: bool,
+    /// Host local time zone initialized before workers started.
+    local_tz: Option<TimeZoneInfo>,
+    policy: CommitPolicy,
+    commits: usize,
+    stopped_early: bool,
     /// Names handed to jobs not yet committed.
     reserved: HashSet<(NodeId, String)>,
+    /// Existing vault nodes already matched by an earlier planned photo in this run.
+    claimed_existing: HashSet<NodeId>,
+    /// Live files directly in Photos by size, as they stood before this run;
+    /// built on the first content lookup.
+    vault_by_size: Option<HashMap<u64, Vec<NodeId>>>,
+    /// Content hashes of vault files read so far in this run.
+    vault_hashes: HashMap<NodeId, [u8; 32]>,
     report: ImportReport,
     pending_dirs: BTreeSet<PathBuf>,
     batch: Vec<(Job, StagedBlob)>,
+    existing_updates: Vec<ExistingPhotoUpdate>,
     last_commit: Instant,
     last_progress: Instant,
     done_rx: mpsc::Receiver<Done>,
@@ -263,6 +410,238 @@ struct Run<'v, 'p> {
 }
 
 impl Run<'_, '_> {
+    fn run_photos_plan(
+        &mut self,
+        plan: PhotosPlan,
+        dest: NodeId,
+        jobs: &mpsc::SyncSender<Job>,
+    ) -> Result<()> {
+        self.report.not_media += plan.not_media;
+        self.report.unsupported += plan.unsupported;
+        self.report.read_errors += plan.read_errors;
+        self.report.unrecognized_csv += plan.unrecognized_csv;
+
+        for photo in plan.photos {
+            if self.fatal.is_some() || self.stopped_early {
+                break;
+            }
+            let mut existing = self.find_existing_photo(dest, &photo);
+            if existing.is_none() {
+                existing = self.find_existing_by_content(dest, &photo)?;
+                if existing.is_some() {
+                    self.report.already_in_vault += 1;
+                }
+            }
+            if let Some(existing_id) = existing {
+                self.claimed_existing.insert(existing_id);
+                self.report.skipped_existing += 1 + photo.duplicates_merged;
+                self.queue_existing_photo_updates(existing_id, &photo)?;
+                continue;
+            }
+            let name = self.allocate_photos_name(dest, &photo.name)?;
+            self.reserved.insert((dest, name.clone()));
+            self.send(
+                Job {
+                    path: photo.path,
+                    parent: dest,
+                    name,
+                    size: photo.size,
+                    modified_ms: photo.modified_ms,
+                    replaces: None,
+                    taken_ms: photo.taken_ms,
+                    favorite: photo.favorite,
+                    albums: photo.albums,
+                    from_export: true,
+                    metadata_matched: photo.metadata_matched,
+                    duplicates_merged: photo.duplicates_merged,
+                },
+                jobs,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Finds a live file directly in `dest` with the same content as `photo`,
+    /// whatever its name and time: the same photo uploaded earlier from a
+    /// phone, or imported from another export. Only files of the same size
+    /// are read, so a vault without such a file costs nothing.
+    fn find_existing_by_content(&mut self, dest: NodeId, photo: &PlannedPhoto) -> Result<Option<NodeId>> {
+        if self.vault_by_size.is_none() {
+            let mut by_size: HashMap<u64, Vec<NodeId>> = HashMap::new();
+            for (id, e) in self.vault.tree().children(&dest) {
+                if e.is_file()
+                    && e.is_live()
+                    && e.blob.is_some()
+                    && let Some(size) = e.record.size
+                {
+                    by_size.entry(size).or_default().push(id);
+                }
+            }
+            self.vault_by_size = Some(by_size);
+        }
+        let candidates: Vec<NodeId> = self
+            .vault_by_size
+            .as_ref()
+            .and_then(|m| m.get(&photo.size))
+            .map(|ids| {
+                ids.iter()
+                    .filter(|id| !self.claimed_existing.contains(*id))
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let want = match photo.content_hash {
+            Some(h) => h,
+            // Unreadable: the import of this file fails and counts it.
+            None => match sha256_file(&photo.path) {
+                Ok(h) => h,
+                Err(_) => return Ok(None),
+            },
+        };
+        for id in candidates {
+            let have = match self.vault_hashes.get(&id) {
+                Some(h) => *h,
+                None => {
+                    let h = self.vault_file_hash(&id)?;
+                    self.vault_hashes.insert(id, h);
+                    h
+                }
+            };
+            if have == want {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// SHA-256 of a vault file's plaintext, decrypted chunk by chunk into
+    /// locked memory. A blob that fails to open or authenticate is an error,
+    /// not a mismatch: it means the vault is damaged.
+    fn vault_file_hash(&self, id: &NodeId) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let e = self.vault.tree().get(id).ok_or(Error::NotFound)?;
+        let blob = e.blob.as_ref().ok_or(Error::Corrupt("file node without blob"))?;
+        let size = e.record.size.unwrap_or(0);
+        let mut reader = BlobReader::open(
+            self.vault.store().blobs(),
+            self.vault.keys(),
+            &blob.id,
+            &blob.key,
+            size,
+        )?;
+        let mut chunk = SecretBuf::new(kerosene_crypto::CHUNK_SIZE)?;
+        let mut hasher = Sha256::new();
+        for i in 0..reader.layout().chunk_count() {
+            reader.read_chunk(i, &mut chunk)?;
+            hasher.update(chunk.as_slice());
+        }
+        chunk.clear();
+        Ok(hasher.finalize().into())
+    }
+
+    /// Finds an already-imported live photo in `dest` matching any of
+    /// `photo`'s `(name, modified_ms)` aliases (or their `" (n)"` variants).
+    fn find_existing_photo(&self, dest: NodeId, photo: &PlannedPhoto) -> Option<NodeId> {
+        for (alias_name, alias_mtime) in &photo.aliases {
+            let (stem, ext) = match alias_name.rfind('.') {
+                Some(i) if i > 0 => (&alias_name[..i], &alias_name[i..]),
+                _ => (alias_name.as_str(), ""),
+            };
+            for n in 0..10_000 {
+                let candidate = if n == 0 {
+                    alias_name.clone()
+                } else {
+                    format!("{stem} ({n}){ext}")
+                };
+                if check_name(&candidate).is_err() {
+                    continue;
+                }
+                let Some(id) = self.vault.tree().find_child(&dest, &candidate) else {
+                    // Names are assigned sequentially without gaps; stop scanning
+                    // higher suffixes once a free slot is reached (unless reserved).
+                    if !self.reserved.contains(&(dest, candidate)) {
+                        break;
+                    }
+                    continue;
+                };
+                if self.claimed_existing.contains(&id) {
+                    continue;
+                }
+                let r = &self.vault.tree().get(&id).expect("found").record;
+                if r.kind == NodeKind::File && r.size == Some(photo.size) && r.modified == *alias_mtime {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    /// Picks the next free name (or `"name (n).ext"`) in `dest` without
+    /// treating existing files as matches (resume was already checked).
+    fn allocate_photos_name(&self, dest: NodeId, name: &str) -> Result<String> {
+        let (stem, ext) = match name.rfind('.') {
+            Some(i) if i > 0 => (&name[..i], &name[i..]),
+            _ => (name, ""),
+        };
+        for n in 0..10_000 {
+            let candidate = if n == 0 {
+                name.to_owned()
+            } else {
+                format!("{stem} ({n}){ext}")
+            };
+            if check_name(&candidate).is_err() || self.reserved.contains(&(dest, candidate.clone())) {
+                continue;
+            }
+            if self.vault.tree().find_child(&dest, &candidate).is_none() {
+                return Ok(candidate);
+            }
+        }
+        Err(Error::InvalidName("too many files with this name"))
+    }
+
+    /// Checks whether an already-imported photo is missing any albums,
+    /// `taken` (only when currently unset), or `favorite` mark, and queues
+    /// the repair so resumed/crash-recovered runs finish all albums cleanly.
+    fn queue_existing_photo_updates(&mut self, id: NodeId, photo: &PlannedPhoto) -> Result<()> {
+        let entry = self.vault.tree().get(&id).expect("existing photo");
+        let need_taken = if entry.record.taken.is_none() {
+            photo.taken_ms
+        } else {
+            None
+        };
+        let need_favorite = photo.favorite && entry.record.favorite.is_none();
+
+        let current_album_names: HashSet<&str> = self
+            .vault
+            .tree()
+            .albums_of(&id)
+            .into_iter()
+            .filter_map(|aid| self.vault.tree().get(&aid).map(|e| e.name()))
+            .collect();
+        let missing_albums: Vec<String> = photo
+            .albums
+            .iter()
+            .filter(|a| !current_album_names.contains(a.as_str()))
+            .cloned()
+            .collect();
+
+        if need_taken.is_some() || need_favorite || !missing_albums.is_empty() {
+            self.existing_updates.push(ExistingPhotoUpdate {
+                id,
+                taken_ms: need_taken,
+                favorite: need_favorite,
+                albums: missing_albums,
+            });
+            if self.existing_updates.len() >= self.policy.max_files {
+                self.commit()?;
+            }
+        }
+        Ok(())
+    }
+
     fn walk(&mut self, path: &Path, parent: NodeId, jobs: &mpsc::SyncSender<Job>) -> Result<()> {
         let meta = fs::symlink_metadata(path).map_err(|e| Error::Io {
             context: "stat source",
@@ -286,7 +665,7 @@ impl Run<'_, '_> {
             };
             entries.sort();
             for entry in entries {
-                if self.fatal.is_some() {
+                if self.fatal.is_some() || self.stopped_early {
                     break;
                 }
                 self.walk(&entry, parent, jobs)?;
@@ -316,7 +695,7 @@ impl Run<'_, '_> {
             };
             entries.sort();
             for entry in entries {
-                if self.fatal.is_some() {
+                if self.fatal.is_some() || self.stopped_early {
                     break;
                 }
                 self.walk(&entry, id, jobs)?;
@@ -340,6 +719,12 @@ impl Run<'_, '_> {
                     size: meta.len(),
                     modified_ms,
                     replaces: None,
+                    taken_ms: None,
+                    favorite: false,
+                    albums: Vec::new(),
+                    from_export: false,
+                    metadata_matched: false,
+                    duplicates_merged: 0,
                 },
                 jobs,
             )?;
@@ -361,6 +746,12 @@ impl Run<'_, '_> {
                             size: meta.len(),
                             modified_ms,
                             replaces: Some(existing),
+                            taken_ms: None,
+                            favorite: false,
+                            albums: Vec::new(),
+                            from_export: false,
+                            metadata_matched: false,
+                            duplicates_merged: 0,
                         },
                         jobs,
                     )?;
@@ -381,6 +772,12 @@ impl Run<'_, '_> {
                     size: meta.len(),
                     modified_ms,
                     replaces: None,
+                    taken_ms: None,
+                    favorite: false,
+                    albums: Vec::new(),
+                    from_export: false,
+                    metadata_matched: false,
+                    duplicates_merged: 0,
                 },
                 jobs,
             )?;
@@ -424,6 +821,9 @@ impl Run<'_, '_> {
     /// is full.
     fn send(&mut self, mut job: Job, jobs: &mpsc::SyncSender<Job>) -> Result<()> {
         loop {
+            if self.stopped_early {
+                return Ok(());
+            }
             match jobs.try_send(job) {
                 Ok(()) => break,
                 Err(mpsc::TrySendError::Full(j)) => {
@@ -448,6 +848,9 @@ impl Run<'_, '_> {
             }
         }
         while let Ok(done) = self.done_rx.try_recv() {
+            if self.stopped_early {
+                break;
+            }
             self.finish_one(done)?;
         }
         Ok(())
@@ -477,7 +880,7 @@ impl Run<'_, '_> {
                 }
             }
         }
-        if self.batch.len() >= COMMIT_FILES || self.last_commit.elapsed() >= COMMIT_EVERY {
+        if self.batch.len() >= self.policy.max_files || self.last_commit.elapsed() >= COMMIT_EVERY {
             self.commit()?;
         }
         if self.last_progress.elapsed() >= Duration::from_millis(500) {
@@ -487,18 +890,21 @@ impl Run<'_, '_> {
         Ok(())
     }
 
-    /// Makes this batch's blobs durable, then commits them in one write.
+    /// Makes this batch's blobs durable, then commits them (together with
+    /// their metadata, favorites, albums and album items) in one sealed write.
     fn commit(&mut self) -> Result<()> {
         self.last_commit = Instant::now();
-        if self.batch.is_empty() {
+        if self.batch.is_empty() && self.existing_updates.is_empty() {
             return Ok(());
         }
         for dir in std::mem::take(&mut self.pending_dirs) {
             fsync_dir(&dir)?;
         }
         let batch = std::mem::take(&mut self.batch);
-        let (files, bytes, replaced) = self.vault.change(|e| {
-            let (mut files, mut bytes, mut replaced) = (0, 0, 0);
+        let existing_updates = std::mem::take(&mut self.existing_updates);
+
+        let delta = self.vault.change(|e| {
+            let mut delta = CommitDelta::default();
             for (job, staged) in &batch {
                 let f = NewFile {
                     size: staged.size,
@@ -507,26 +913,239 @@ impl Run<'_, '_> {
                     key: staged.wrapped_key.clone(),
                     padded: true,
                 };
-                match job.replaces {
+                let id = match job.replaces {
                     Some(id) => {
                         e.replace_file_content(&id, f)?;
-                        replaced += 1;
+                        delta.replaced += 1;
+                        id
                     }
-                    None => {
-                        e.add_file(&job.parent, &job.name, f, OnConflict::Rename)?;
-                    }
+                    None => e.add_file(&job.parent, &job.name, f, OnConflict::Rename)?.0,
+                };
+                if let Some(taken_ms) = job.taken_ms {
+                    e.update_record(&id, |r| {
+                        if r.taken.is_none() {
+                            r.taken = Some(taken_ms);
+                        }
+                    })?;
+                    delta.taken_from_metadata += 1;
                 }
-                files += 1;
-                bytes += staged.size;
+                if job.favorite {
+                    e.set_favorite(&[id], true)?;
+                    delta.favorites_set += 1;
+                }
+                for album_name in &job.albums {
+                    let album_id = match e.find_album(album_name) {
+                        Some(aid) => aid,
+                        None => {
+                            delta.albums_created += 1;
+                            e.create_album(album_name)?
+                        }
+                    };
+                    delta.album_items_created += e.album_add(&album_id, &[id])? as u64;
+                }
+                if job.from_export {
+                    if job.metadata_matched {
+                        delta.metadata_matched += 1;
+                    } else {
+                        delta.metadata_missing += 1;
+                    }
+                    delta.duplicates_merged += job.duplicates_merged;
+                }
+                delta.files += 1;
+                delta.bytes += staged.size;
             }
-            Ok::<_, kerosene_client::Error>((files, bytes, replaced))
+
+            for upd in &existing_updates {
+                if let Some(taken_ms) = upd.taken_ms
+                    && e.record(&upd.id).is_some_and(|r| r.taken.is_none())
+                {
+                    e.update_record(&upd.id, |r| r.taken = Some(taken_ms))?;
+                    delta.taken_from_metadata += 1;
+                }
+                if upd.favorite && e.record(&upd.id).is_some_and(|r| r.favorite.is_none()) {
+                    e.set_favorite(&[upd.id], true)?;
+                    delta.favorites_set += 1;
+                }
+                for album_name in &upd.albums {
+                    let album_id = match e.find_album(album_name) {
+                        Some(aid) => aid,
+                        None => {
+                            delta.albums_created += 1;
+                            e.create_album(album_name)?
+                        }
+                    };
+                    delta.album_items_created += e.album_add(&album_id, &[upd.id])? as u64;
+                }
+            }
+            Ok::<_, kerosene_client::Error>(delta)
         })?;
-        self.report.replaced += replaced;
+
         for (job, _) in batch {
             self.reserved.remove(&(job.parent, job.name));
         }
-        self.report.files += files;
-        self.report.bytes += bytes;
+        self.report.files += delta.files;
+        self.report.bytes += delta.bytes;
+        self.report.replaced += delta.replaced;
+        self.report.metadata_matched += delta.metadata_matched;
+        self.report.metadata_missing += delta.metadata_missing;
+        self.report.duplicates_merged += delta.duplicates_merged;
+        self.report.albums_created += delta.albums_created;
+        self.report.album_items_created += delta.album_items_created;
+        self.report.favorites_set += delta.favorites_set;
+        self.report.taken_from_metadata += delta.taken_from_metadata;
+
+        self.commits += 1;
+        if self
+            .policy
+            .stop_after_commits
+            .is_some_and(|limit| self.commits >= limit)
+        {
+            self.stopped_early = true;
+        }
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct CommitDelta {
+    files: u64,
+    bytes: u64,
+    replaced: u64,
+    metadata_matched: u64,
+    metadata_missing: u64,
+    duplicates_merged: u64,
+    albums_created: u64,
+    album_items_created: u64,
+    favorites_set: u64,
+    taken_from_metadata: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{OpenOptions, Unlock, verify};
+    use kerosene_crypto::{KdfParams, Password, testing};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn scratch(name: &str) -> PathBuf {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kerosene-import-crash-{name}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn open_opts(dir: &Path) -> OpenOptions {
+        OpenOptions {
+            seen_dir: Some(dir.join("seen")),
+            enforce_kdf_floor: false,
+            accept_older_state: false,
+        }
+    }
+
+    /// Simulates a crash right after the first batch commit during a Takeout
+    /// import with albums, then reopens the vault and resumes.
+    #[test]
+    fn crash_between_commits_finishes_albums_on_resume() {
+        let dir = scratch("between-commits");
+        let pw = Password::new("pw").unwrap();
+        let kdf: KdfParams = testing::insecure_params(256, 1, 1).unwrap();
+        let mut v = Vault::init(&dir.join("data"), &pw, kdf, &open_opts(&dir))
+            .unwrap()
+            .0;
+
+        // Build a 6-photo Takeout tree across a year folder and two albums,
+        // with one photo duplicated across the year folder and both albums.
+        let gp = dir.join("takeout/Takeout/Google Photos");
+        let year = gp.join("Photos from 2023");
+        let alb1 = gp.join("Summer Trip");
+        let alb2 = gp.join("Best Shots");
+        fs::create_dir_all(&year).unwrap();
+        fs::create_dir_all(&alb1).unwrap();
+        fs::create_dir_all(&alb2).unwrap();
+        fs::write(alb1.join("metadata.json"), r#"{"title": "Summer 2023"}"#).unwrap();
+
+        for i in 1..=6u8 {
+            let bytes = vec![0xFF, 0xD8, 0xFF, 0xE0, i, i.wrapping_mul(17), 0xFF, 0xD9];
+            let name = format!("IMG_000{i}.jpg");
+            let sidecar = format!(
+                r#"{{"title":"{name}","photoTakenTime":{{"timestamp":"{}"}},"favorited":{}}}"#,
+                1_689_400_000 + i64::from(i) * 3600,
+                i % 2 == 0
+            );
+            fs::write(year.join(&name), &bytes).unwrap();
+            fs::write(year.join(format!("{name}.json")), &sidecar).unwrap();
+            if i <= 4 {
+                fs::write(alb1.join(&name), &bytes).unwrap();
+            }
+            if i >= 3 {
+                fs::write(alb2.join(&name), &bytes).unwrap();
+            }
+        }
+
+        let photos_root = v.tree().photos_root();
+        let src = dir.join("takeout");
+        let opts = ImportOptions {
+            workers: 1,
+            replace: false,
+        };
+
+        // Crash right after commit #1 (2 files committed, 4 left).
+        let partial = import_inner(
+            &mut v,
+            &[src.as_path()],
+            photos_root,
+            opts,
+            CommitPolicy {
+                max_files: 2,
+                stop_after_commits: Some(1),
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(partial.files, 2);
+        drop(v);
+
+        // Reopen (orphan staged blobs from in-flight workers are cleaned up).
+        let mut v = Vault::open(&dir.join("data"), Unlock::Password(&pw), &open_opts(&dir)).unwrap();
+        assert!(verify(&v, true, 2, &mut |_, _| {}).unwrap().is_ok());
+
+        // Resume to completion.
+        let resumed = import(&mut v, &src, photos_root, opts, &mut |_| {}).unwrap();
+        assert_eq!(resumed.files, 4);
+        assert!(resumed.skipped_existing >= 2);
+
+        // Check final state: 6 unique photos, 2 albums with exact memberships, 3 favorites.
+        assert_eq!(v.tree().children(&photos_root).len(), 6);
+        let albums = v.tree().albums();
+        assert_eq!(albums.len(), 2);
+        let summer = albums.iter().find(|(_, e)| e.name() == "Summer 2023").unwrap().0;
+        let best = albums.iter().find(|(_, e)| e.name() == "Best Shots").unwrap().0;
+        assert_eq!(v.tree().album_photos(&summer).len(), 4);
+        assert_eq!(v.tree().album_photos(&best).len(), 4);
+        let favs = v
+            .tree()
+            .children(&photos_root)
+            .into_iter()
+            .filter(|(_, e)| e.record.favorite.is_some())
+            .count();
+        assert_eq!(favs, 3);
+        assert!(verify(&v, true, 2, &mut |_, _| {}).unwrap().is_ok());
+
+        // A third run changes nothing at all.
+        let seq_before = v.tree().seq();
+        let again = import(&mut v, &src, photos_root, opts, &mut |_| {}).unwrap();
+        assert_eq!(again.files, 0);
+        assert_eq!(again.albums_created, 0);
+        assert_eq!(again.album_items_created, 0);
+        assert_eq!(again.favorites_set, 0);
+        assert_eq!(again.duplicates_merged, 0);
+        assert_eq!(again.taken_from_metadata, 0);
+        assert!(again.time_zone.is_none());
+        assert_eq!(v.tree().seq(), seq_before);
     }
 }
