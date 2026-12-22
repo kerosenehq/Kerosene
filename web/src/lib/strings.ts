@@ -407,6 +407,8 @@ export const t = {
   zoomIn: 'Zoom in',
   zoomOut: 'Zoom out',
   fitScreen: 'Fit to screen',
+  actualSize: 'Actual size (100%)',
+  zoomControls: 'Zoom controls',
   previous: 'Previous',
   next: 'Next',
   page: (n: number, total: number) => `Page ${n} of ${total}`,

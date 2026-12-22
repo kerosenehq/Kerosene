@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack, type Snippet } from 'svelte';
+  import { tick, untrack, type Snippet } from 'svelte';
   import { api, startDownload, type Id, type NodeItem } from '../lib/api';
   import { browserDraws, fileKindLabel, fileType, formatDate, formatSize } from '../lib/format';
   import { typeIcon } from '../lib/icons';
@@ -10,7 +10,7 @@
   import PdfView from './PdfView.svelte';
   import TextView from './TextView.svelte';
 
-  export type ViewerFile = NodeItem & { favorite?: boolean };
+  export type ViewerFile = NodeItem & { favorite?: boolean; width?: number | null; height?: number | null };
 
   let {
     files: initial,
@@ -43,6 +43,7 @@
   let isCsv = $derived(item.name.toLowerCase().endsWith('.csv'));
   let zoom = $state<number | null>(null);
   let natural = $state({ w: 0, h: 0 });
+  let loadedOrig = $state<{ w: number; h: number } | null>(null);
 
   type ImgStage = 'preview' | 'thumb' | 'original' | 'blob';
   let imgStage = $state<ImgStage>('original');
@@ -175,6 +176,8 @@
     const curCsv = untrack(() => isCsv);
     const token = ++decodeToken;
     natural = { w: 0, h: 0 };
+    loadedOrig = null;
+    resetGestures();
     imgFailed = false;
     imgDecoding = false;
     videoFailed = false;
@@ -259,7 +262,7 @@
     const next = index + d;
     if (next < 0 || next >= files.length) return;
     index = next;
-    zoom = null;
+    setZoom(null);
   }
 
   function key(e: KeyboardEvent) {
@@ -269,9 +272,9 @@
     }
     else if (e.key === 'ArrowRight' && type !== 'video' && type !== 'audio') go(1);
     else if (e.key === 'ArrowLeft' && type !== 'video' && type !== 'audio') go(-1);
-    else if (type === 'image' && (e.key === '+' || e.key === '=')) zoomBy(1.25);
-    else if (type === 'image' && e.key === '-') zoomBy(0.8);
-    else if (type === 'image' && e.key === '0') zoom = null;
+    else if (showZoomBar && (e.key === '+' || e.key === '=')) zoomBy(1.25);
+    else if (showZoomBar && e.key === '-') zoomBy(0.8);
+    else if (showZoomBar && e.key === '0') setZoom(null);
     else if (e.key === 'Delete' && onTrash) void trashCurrent();
     else return;
     e.preventDefault();
@@ -290,7 +293,7 @@
       if (files.length === 1) return onClose();
       files = files.filter((_, j) => j !== i);
       index = Math.min(i, files.length - 1);
-      zoom = null;
+      setZoom(null);
     } finally {
       trashing = false;
     }
@@ -307,21 +310,247 @@
     }
   }
 
-  function zoomBy(f: number) {
-    const base = zoom ?? fitScale();
-    zoom = Math.min(8, Math.max(0.05, base * f));
-  }
+  const MAX_ZOOM = 8;
+  const MIN_ZOOM_FLOOR = 0.05;
 
   let stage: HTMLDivElement | undefined = $state();
+  let imgEl: HTMLImageElement | undefined = $state();
+  let fitBox = $state({ w: 0, h: 0 });
+  let fitPad = { x: 0, y: 0 };
+  let panning = $state(false);
+
+  let base = $derived(loadedOrig ?? (item.width && item.height ? { w: item.width, h: item.height } : natural));
+  let showZoomBar = $derived(type === 'image' && !imgFailed && !(imgDecoding && !imgSrc) && !!imgSrc && natural.w > 0);
+
+  function measureStage() {
+    const el = stage;
+    if (!el) return;
+    if (zoom === null) {
+      const s = getComputedStyle(el);
+      fitPad = {
+        x: parseFloat(s.paddingLeft) + parseFloat(s.paddingRight),
+        y: parseFloat(s.paddingTop) + parseFloat(s.paddingBottom),
+      };
+    }
+    const w = Math.max(0, el.clientWidth - fitPad.x);
+    const h = Math.max(0, el.clientHeight - fitPad.y);
+    if (w !== fitBox.w || h !== fitBox.h) fitBox = { w, h };
+  }
+
+  $effect(() => {
+    const el = stage;
+    if (!el) return;
+    measureStage();
+    const ro = new ResizeObserver(measureStage);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  $effect(() => {
+    void showZoomBar;
+    void tick().then(measureStage);
+  });
+
   function fitScale(): number {
-    if (!stage || !natural.w) return 1;
-    return Math.min(1, stage.clientWidth / natural.w, stage.clientHeight / natural.h);
+    if (!fitBox.w || !fitBox.h || !base.w || !base.h) return 1;
+    // When showing a capped preview on a stage larger than the preview itself,
+    // CSS max-width/max-height does not upscale past natural pixels.
+    const maxFit = natural.w && base.w ? Math.min(1, natural.w / base.w) : 1;
+    return Math.min(maxFit, fitBox.w / base.w, fitBox.h / base.h);
+  }
+
+  let fitScaleVal = $derived(fitScale());
+  let minZoom = $derived(Math.min(MIN_ZOOM_FLOOR, fitScaleVal));
+  let displayScale = $derived(zoom ?? fitScaleVal);
+  let zoomPct = $derived(Math.max(1, Math.round(displayScale * 100)));
+  let isAtFit = $derived(zoom === null || (fitScaleVal < 0.99 && Math.abs(zoom - fitScaleVal) < 0.02));
+
+  function clampZoom(v: number): number {
+    return Math.min(MAX_ZOOM, Math.max(minZoom, v));
+  }
+
+  let zoomSeq = 0;
+  function setZoom(next: number | null, clientX?: number, clientY?: number) {
+    if (next === null) {
+      zoom = null;
+      zoomSeq++;
+      if (stage) {
+        stage.scrollLeft = 0;
+        stage.scrollTop = 0;
+      }
+      return;
+    }
+    const clamped = clampZoom(next);
+    if (!stage || !imgEl) {
+      zoom = clamped;
+      return;
+    }
+    const stageRect = stage.getBoundingClientRect();
+    const imgRect = imgEl.getBoundingClientRect();
+    const fx = clientX ?? stageRect.left + stageRect.width / 2;
+    const fy = clientY ?? stageRect.top + stageRect.height / 2;
+    const relX = imgRect.width > 0 ? (fx - imgRect.left) / imgRect.width : 0.5;
+    const relY = imgRect.height > 0 ? (fy - imgRect.top) / imgRect.height : 0.5;
+    zoom = clamped;
+    const seq = ++zoomSeq;
+    void tick().then(() => {
+      if (seq !== zoomSeq || !stage || !imgEl || zoom === null) return;
+      const r = imgEl.getBoundingClientRect();
+      stage.scrollLeft += r.left + relX * r.width - fx;
+      stage.scrollTop += r.top + relY * r.height - fy;
+    });
+  }
+
+  function zoomBy(f: number, clientX?: number, clientY?: number) {
+    if (!showZoomBar) return;
+    setZoom((zoom ?? fitScaleVal) * f, clientX, clientY);
+  }
+
+  function toggleZoom(e?: MouseEvent) {
+    if (!showZoomBar) return;
+    if (isAtFit) setZoom(1, e?.clientX, e?.clientY);
+    else setZoom(null);
   }
 
   function wheel(e: WheelEvent) {
-    if (type !== 'image' || !(e.ctrlKey || e.metaKey)) return;
+    if (!showZoomBar || !(e.ctrlKey || e.metaKey)) return;
     e.preventDefault();
-    zoomBy(e.deltaY < 0 ? 1.1 : 0.9);
+    zoomBy(e.deltaY < 0 ? 1.1 : 0.9, e.clientX, e.clientY);
+  }
+
+  type PinchState = {
+    startDist: number;
+    startScale: number;
+    relX: number;
+    relY: number;
+    midX: number;
+    midY: number;
+  };
+  type PanState = { pointerId: number; lastX: number; lastY: number; moved: boolean };
+
+  const pointers = new Map<number, { x: number; y: number }>();
+  let pinch: PinchState | null = null;
+  let pan: PanState | null = null;
+  let pinchScheduled = false;
+
+  function resetGestures() {
+    pointers.clear();
+    pinch = null;
+    pan = null;
+    panning = false;
+    pinchScheduled = false;
+  }
+
+  function schedulePinchScroll() {
+    if (pinchScheduled) return;
+    pinchScheduled = true;
+    const seq = ++zoomSeq;
+    void tick().then(() => {
+      pinchScheduled = false;
+      if (seq !== zoomSeq || !stage || !imgEl || !pinch || zoom === null) return;
+      const r = imgEl.getBoundingClientRect();
+      stage.scrollLeft += r.left + pinch.relX * r.width - pinch.midX;
+      stage.scrollTop += r.top + pinch.relY * r.height - pinch.midY;
+    });
+  }
+
+  function onStagePointerDown(e: PointerEvent) {
+    if (!showZoomBar || !stage) return;
+    if (e.pointerType === 'touch') {
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      try {
+        stage.setPointerCapture(e.pointerId);
+      } catch {
+        /* synthetic events have no active pointer */
+      }
+      if (pointers.size === 2 && imgEl) {
+        const [a, b] = [...pointers.values()];
+        const dist = Math.hypot(b.x - a.x, b.y - a.y);
+        const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+        const rect = imgEl.getBoundingClientRect();
+        if (dist > 0 && rect.width > 0 && rect.height > 0) {
+          pinch = {
+            startDist: dist,
+            startScale: zoom ?? fitScaleVal,
+            relX: (mid.x - rect.left) / rect.width,
+            relY: (mid.y - rect.top) / rect.height,
+            midX: mid.x,
+            midY: mid.y,
+          };
+          pan = null;
+          panning = false;
+        }
+      } else if (pointers.size === 1 && zoom !== null) {
+        pan = { pointerId: e.pointerId, lastX: e.clientX, lastY: e.clientY, moved: false };
+      }
+      return;
+    }
+    if (e.button === 0 && zoom !== null && e.target === imgEl) {
+      pan = { pointerId: e.pointerId, lastX: e.clientX, lastY: e.clientY, moved: false };
+    }
+  }
+
+  function onStagePointerMove(e: PointerEvent) {
+    if (!stage) return;
+    if (pointers.has(e.pointerId)) {
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+    if (pointers.size === 2 && pinch) {
+      const [a, b] = [...pointers.values()];
+      const dist = Math.hypot(b.x - a.x, b.y - a.y);
+      const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+      if (dist > 0) {
+        pinch.midX = mid.x;
+        pinch.midY = mid.y;
+        zoom = clampZoom(pinch.startScale * (dist / pinch.startDist));
+        schedulePinchScroll();
+      }
+      return;
+    }
+    if (pan && pan.pointerId === e.pointerId && zoom !== null) {
+      const dx = e.clientX - pan.lastX;
+      const dy = e.clientY - pan.lastY;
+      if (!pan.moved && Math.hypot(dx, dy) >= 3) {
+        pan.moved = true;
+        panning = true;
+        try {
+          stage.setPointerCapture(e.pointerId);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (pan.moved) {
+        stage.scrollLeft -= dx;
+        stage.scrollTop -= dy;
+        pan.lastX = e.clientX;
+        pan.lastY = e.clientY;
+      }
+    }
+  }
+
+  function onStagePointerUp(e: PointerEvent) {
+    pointers.delete(e.pointerId);
+    try {
+      stage?.releasePointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    if (pan?.pointerId === e.pointerId) {
+      pan = null;
+      panning = false;
+    }
+    if (pointers.size < 2) {
+      pinch = null;
+      if (pointers.size === 1 && zoom !== null) {
+        const [[id, pt]] = [...pointers.entries()];
+        pan = { pointerId: id, lastX: pt.x, lastY: pt.y, moved: true };
+        panning = true;
+      }
+    }
+  }
+
+  function onStagePointerCancel() {
+    resetGestures();
   }
 
   function fmtSec(s: number): string {
@@ -403,7 +632,20 @@
     </div>
   </header>
 
-  <div class="v-stage" class:zoomed={zoom !== null} bind:this={stage} onwheel={wheel}>
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div
+    class="v-stage"
+    class:zoomed={zoom !== null}
+    class:has-zoom={type === 'image' && !imgFailed}
+    class:is-image={type === 'image'}
+    class:panning
+    bind:this={stage}
+    onwheel={wheel}
+    onpointerdown={onStagePointerDown}
+    onpointermove={onStagePointerMove}
+    onpointerup={onStagePointerUp}
+    onpointercancel={onStagePointerCancel}
+  >
     {#key item.id}
       {#if type === 'image'}
         {#if imgFailed}
@@ -423,15 +665,25 @@
         {:else if imgSrc}
           <img
             class="v-media"
+            bind:this={imgEl}
             src={imgSrc}
             alt={item.name}
-            style:width={zoom !== null && natural.w ? `${natural.w * zoom}px` : null}
+            draggable="false"
+            style:width={zoom !== null && base.w ? `${base.w * zoom}px` : null}
             onload={(e) => {
               const img = e.currentTarget as HTMLImageElement;
+              const prevBaseW = base.w;
               natural = { w: img.naturalWidth, h: img.naturalHeight };
+              if (imgSrc === api.contentUrl(item.id)) {
+                loadedOrig = { w: img.naturalWidth, h: img.naturalHeight };
+                // Keep visual size steady when zooming a Files image upgrades preview -> original.
+                if (zoom !== null && zoom !== 1 && prevBaseW > 0 && prevBaseW !== img.naturalWidth) {
+                  zoom = clampZoom(zoom * (prevBaseW / img.naturalWidth));
+                }
+              }
             }}
             onerror={onImgError}
-            ondblclick={() => (zoom = zoom === null ? 1 : null)}
+            ondblclick={(e) => toggleZoom(e)}
           />
         {/if}
       {:else if type === 'video'}
@@ -564,6 +816,44 @@
     {/key}
   </div>
 
+  {#if type === 'image' && !imgFailed}
+    <div class="v-zoom-wrap">
+      {#if showZoomBar}
+        <div class="v-zoom" role="group" aria-label={t.zoomControls}>
+          <button
+            type="button"
+            class="v-zbtn"
+            aria-label={t.zoomOut}
+            title={t.zoomOut}
+            disabled={displayScale <= minZoom + 1e-4}
+            onclick={() => zoomBy(0.8)}
+          >
+            <Icon name="minus" size={16} />
+          </button>
+          <button
+            type="button"
+            class="v-zpct"
+            aria-label={isAtFit ? t.actualSize : t.fitScreen}
+            title={isAtFit ? t.actualSize : t.fitScreen}
+            onclick={() => toggleZoom()}
+          >
+            {zoomPct}%
+          </button>
+          <button
+            type="button"
+            class="v-zbtn"
+            aria-label={t.zoomIn}
+            title={t.zoomIn}
+            disabled={displayScale >= MAX_ZOOM - 1e-4}
+            onclick={() => zoomBy(1.25)}
+          >
+            <Icon name="plus" size={16} />
+          </button>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
   {#if index > 0}
     <button type="button" class="v-nav prev" aria-label={t.previous} onclick={() => go(-1)}>
       <Icon name="chevronLeft" size={20} />
@@ -594,8 +884,9 @@
     position: relative;
     flex: 1;
     min-width: 0;
+    min-height: 0;
     display: grid;
-    grid-template-rows: auto 1fr;
+    grid-template-rows: auto minmax(0, 1fr) auto;
   }
   .viewer :global(.details.open) {
     margin: 12px 12px 12px 0;
@@ -659,29 +950,93 @@
   .v-stage {
     margin: 0;
     display: grid;
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
     place-items: center;
     padding: 0 84px 32px;
+    min-width: 0;
     min-height: 0;
     overflow: hidden;
   }
+  .v-stage.has-zoom {
+    padding-bottom: 12px;
+  }
+  .v-stage.is-image {
+    touch-action: none;
+  }
   .v-stage.zoomed {
-    display: block;
+    display: flex;
     overflow: auto;
     padding: 0 24px 24px;
   }
   .v-media {
     max-width: 100%;
     max-height: 100%;
+    min-width: 0;
+    min-height: 0;
     border-radius: 4px;
     box-shadow: 0 30px 80px -20px rgba(0, 0, 0, 0.8);
     object-fit: contain;
     user-select: none;
+    -webkit-user-drag: none;
   }
   .v-stage.zoomed .v-media {
     max-width: none;
     max-height: none;
+    flex: none;
     display: block;
     margin: auto;
+    cursor: grab;
+  }
+  .v-stage.zoomed.panning .v-media {
+    cursor: grabbing;
+  }
+  .v-zoom-wrap {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 64px;
+    padding: 6px 16px 16px;
+  }
+  .v-zoom {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 999px;
+    background: #15161a;
+    box-shadow: 0 0 0 1px #24262c;
+  }
+  .v-zbtn {
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 999px;
+    color: #c9ccd3;
+    transition: background 0.15s, color 0.15s;
+  }
+  .v-zbtn:hover:not(:disabled) {
+    background: #24262c;
+    color: #fff;
+  }
+  .v-zbtn:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+  .v-zpct {
+    min-width: 56px;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 999px;
+    color: #eceef2;
+    font-size: 13px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    transition: background 0.15s, color 0.15s;
+  }
+  .v-zpct:hover {
+    background: #24262c;
+    color: #fff;
   }
   .v-video-el {
     max-width: min(100%, 1280px);
@@ -830,6 +1185,16 @@
   @media (max-width: 760px) {
     .v-stage {
       padding: 0 0 24px;
+    }
+    .v-stage.has-zoom {
+      padding: 0 8px 8px;
+    }
+    .v-stage.zoomed {
+      padding: 0;
+    }
+    .v-zoom-wrap {
+      min-height: 60px;
+      padding: 6px 12px max(12px, env(safe-area-inset-bottom));
     }
     .v-nav {
       display: none;

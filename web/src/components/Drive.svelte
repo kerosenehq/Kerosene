@@ -1002,6 +1002,8 @@
       thumb: p.thumb,
       hash: p.hash ?? undefined,
       favorite: p.favorite,
+      width: p.width,
+      height: p.height,
     }));
     viewer = { files, index, isPhoto: true };
   }

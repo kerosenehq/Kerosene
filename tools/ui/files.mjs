@@ -70,6 +70,7 @@ await shot('files-02-context-menu');
 await page.click('.menu [role=menuitem]:has-text("Preview")');
 await page.waitForSelector('.viewer img');
 await page.waitForFunction(() => document.querySelector('.viewer img')?.complete);
+await page.waitForSelector('.viewer .v-zoom');
 await shot('files-03-viewer-image');
 await page.keyboard.press('+');
 await page.keyboard.press('+');
@@ -84,12 +85,14 @@ await page.waitForFunction(() => {
   return c && c.width > 300;
 }, null, { timeout: 20_000 });
 await page.waitForTimeout(400);
+assert.equal(await page.locator('.viewer .v-zoom').count(), 0, 'zoom bar hidden for PDF');
 await shot('files-05-viewer-pdf');
 
 step('text viewer and arrow navigation');
 await page.keyboard.press('Escape');
 await row('notes.md').dblclick();
 await page.waitForSelector('.text pre');
+assert.equal(await page.locator('.viewer .v-zoom').count(), 0, 'zoom bar hidden for text');
 await shot('files-06-viewer-text');
 await page.keyboard.press('Escape');
 
@@ -110,6 +113,7 @@ const seeked = await page.evaluate(async () => {
   return v.currentTime;
 });
 assert.ok(seeked > 1, `seek landed at ${seeked}`);
+assert.equal(await page.locator('.viewer .v-zoom').count(), 0, 'zoom bar hidden for video');
 await shot('files-06b-viewer-video');
 await page.keyboard.press('Escape');
 

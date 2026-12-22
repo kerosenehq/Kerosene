@@ -95,14 +95,117 @@ await session('desktop', { viewport: { width: 1440, height: 2800 } }, async (pag
   await page.waitForSelector('.toast.error:has-text("Skipped report.pdf")');
   await page.waitForFunction(tilesWithThumbs, media.length + k + 1, { timeout: 60_000 });
 
-  console.log('- viewer shows the preview first');
-  await page.click('.photos .tile:not(:has(.badge)) >> nth=0'); // a photo, not the video
+  console.log('- viewer shows the preview first, fits portrait and landscape photos, and zoom bar works');
+  const readZoom = async () => {
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    return page.evaluate(() => {
+      const img = document.querySelector('.viewer img');
+      const stage = document.querySelector('.viewer .v-stage');
+      const pctText = document.querySelector('.viewer .v-zpct')?.textContent?.trim() ?? '';
+      return {
+        pct: parseInt(pctText, 10),
+        width: img ? img.getBoundingClientRect().width : 0,
+        zoomed: !!stage?.classList.contains('zoomed'),
+        scrollW: stage?.scrollWidth ?? 0,
+        scrollH: stage?.scrollHeight ?? 0,
+        clientW: stage?.clientWidth ?? 0,
+        clientH: stage?.clientHeight ?? 0,
+      };
+    });
+  };
+  const checkFit = async (label) => {
+    await page.waitForSelector('.viewer img');
+    await page.waitForFunction(() => {
+      const i = document.querySelector('.viewer img');
+      return i && i.complete && i.naturalWidth > 0;
+    });
+    await page.waitForSelector('.viewer .v-zoom');
+    // Wait two frames so ResizeObserver and layout settle after any viewport change.
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const m = await page.evaluate(() => {
+      const img = document.querySelector('.viewer img');
+      const stage = document.querySelector('.viewer .v-stage');
+      const bar = document.querySelector('.viewer .v-zoom');
+      const pctText = document.querySelector('.viewer .v-zpct')?.textContent?.trim() ?? '';
+      const ir = img.getBoundingClientRect();
+      const sr = stage.getBoundingClientRect();
+      const br = bar.getBoundingClientRect();
+      return {
+        ir: { left: ir.left, right: ir.right, top: ir.top, bottom: ir.bottom, width: ir.width, height: ir.height },
+        sr: { left: sr.left, right: sr.right, top: sr.top, bottom: sr.bottom, cw: stage.clientWidth, ch: stage.clientHeight, sw: stage.scrollWidth, sh: stage.scrollHeight },
+        br: { top: br.top, bottom: br.bottom },
+        vp: { w: window.innerWidth, h: window.innerHeight },
+        pct: parseInt(pctText, 10),
+        zoomed: stage.classList.contains('zoomed'),
+      };
+    });
+    assert.equal(m.zoomed, false, `${label}: should open in fit mode`);
+    assert.ok(m.ir.width > 10 && m.ir.height > 10, `${label}: image visible ${JSON.stringify(m.ir)}`);
+    assert.ok(m.ir.left >= m.sr.left - 1 && m.ir.right <= m.sr.right + 1, `${label}: fits stage width ${JSON.stringify(m)}`);
+    assert.ok(m.ir.top >= m.sr.top - 1 && m.ir.bottom <= m.sr.bottom + 1, `${label}: fits stage height ${JSON.stringify(m)}`);
+    assert.ok(m.ir.bottom <= m.br.top + 1, `${label}: image sits above zoom bar ${JSON.stringify(m)}`);
+    assert.ok(m.br.bottom <= m.vp.h + 1, `${label}: zoom bar fits inside viewport ${JSON.stringify(m)}`);
+    assert.ok(m.sr.sh <= m.sr.ch + 1 && m.sr.sw <= m.sr.cw + 1, `${label}: stage does not clip ${JSON.stringify(m.sr)}`);
+    return m;
+  };
+
+  // Portrait photo (IMG_0002.jpg, 1200x1600): preview first, fits 1366x768 & 1920x1080, zoom bar controls.
+  await page.click('.photos .tile[aria-label="IMG_0002.jpg"]');
   await page.waitForSelector('.viewer img');
   const src = await page.$eval('.viewer img', (i) => i.getAttribute('src'));
   assert.ok(src.startsWith('/vault/preview/'), src);
-  await page.waitForFunction(() => document.querySelector('.viewer img')?.complete);
+  await page.setViewportSize({ width: 1366, height: 768 });
+  const p1366 = await checkFit('portrait 1366x768');
+  assert.ok(p1366.pct < 100, `portrait should scale down at 1366x768, got ${p1366.pct}%`);
   await page.screenshot({ path: `${out}/photos-02-viewer.png` });
-  await page.keyboard.press('ArrowRight');
+
+  // Mouse-only zoom bar: +, -, and percentage toggle (fit <-> 100%).
+  await page.click('.viewer [aria-label="Zoom in"]');
+  const zPlus = await readZoom();
+  assert.ok(zPlus.zoomed && zPlus.pct > p1366.pct && zPlus.width > p1366.ir.width, `zoom in: ${JSON.stringify(zPlus)} vs ${p1366.pct}%`);
+  await page.click('.viewer [aria-label="Zoom out"]');
+  const zMid = await readZoom();
+  assert.ok(zMid.pct < zPlus.pct && zMid.width < zPlus.width, `zoom out: ${JSON.stringify(zMid)} vs ${JSON.stringify(zPlus)}`);
+  await page.click('.viewer [aria-label="Zoom out"]');
+  const zSmall = await readZoom();
+  assert.ok(zSmall.pct < p1366.pct && zSmall.width < p1366.ir.width, `zoom below fit: ${JSON.stringify(zSmall)} vs ${p1366.pct}%`);
+  await page.click('.viewer .v-zpct');
+  const zFit = await readZoom();
+  assert.equal(zFit.zoomed, false, 'clicking percentage from zoomed returns to fit');
+  assert.equal(zFit.pct, p1366.pct, `fit pct restored: ${zFit.pct} vs ${p1366.pct}`);
+  await page.click('.viewer .v-zpct');
+  const z100 = await readZoom();
+  assert.equal(z100.zoomed, true, 'clicking percentage from fit enters 100%');
+  assert.equal(z100.pct, 100, `expected 100%, got ${z100.pct}%`);
+  assert.ok(Math.abs(z100.width - 1200) <= 2, `100% width should match 1200px, got ${z100.width}`);
+  assert.ok(z100.scrollH > z100.clientH, `100% portrait should be scrollable: ${JSON.stringify(z100)}`);
+  await page.click('.viewer .v-zpct');
+  const zFitAgain = await checkFit('portrait 1366x768 after 100%');
+  assert.equal(zFitAgain.pct, p1366.pct);
+
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  const p1920 = await checkFit('portrait 1920x1080');
+  assert.ok(p1920.pct > p1366.pct && p1920.pct < 100, `1920x1080 fit ${p1920.pct}% should exceed 1366x768 fit ${p1366.pct}%`);
+  await page.keyboard.press('Escape');
+
+  // Landscape photo (IMG_0001.jpg, 1600x1200): fits 1920x1080 & 1366x768, percentage toggle.
+  await page.click('.photos .tile[aria-label="IMG_0001.jpg"]');
+  const l1920 = await checkFit('landscape 1920x1080');
+  assert.ok(l1920.pct < 100, `landscape 1600x1200 scales down at 1920x1080, got ${l1920.pct}%`);
+  await page.setViewportSize({ width: 1366, height: 768 });
+  const l1366 = await checkFit('landscape 1366x768');
+  assert.ok(l1366.pct < l1920.pct, `1366x768 fit ${l1366.pct}% < 1920x1080 fit ${l1920.pct}%`);
+  await page.click('.viewer .v-zpct');
+  const l100 = await readZoom();
+  assert.equal(l100.pct, 100);
+  assert.ok(Math.abs(l100.width - 1600) <= 2, `100% landscape width should match 1600px, got ${l100.width}`);
+  await page.keyboard.press('Escape');
+
+  // Video hides the zoom bar.
+  await page.setViewportSize({ width: 1440, height: 2800 });
+  await page.click('.photos .tile[aria-label="clip.mp4"]');
+  await page.waitForSelector('.viewer video');
+  assert.equal(await page.locator('.viewer .v-zoom').count(), 0, 'zoom bar hidden for video');
   await page.keyboard.press('Escape');
 
   console.log('- Files and search do not show what is in Photos');
@@ -174,6 +277,88 @@ await session('desktop', { viewport: { width: 1440, height: 2800 } }, async (pag
 await session('phone', { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 }, async (page) => {
   await page.tap('.tabbar .tab:has-text("Photos")');
   await page.waitForFunction(() => [...document.querySelectorAll('.photos .tile img')].some((i) => i.complete && i.naturalWidth > 0));
+
+  console.log('- phone: portrait and landscape photos fit, pinch zooms, drag pans');
+  const checkPhoneFit = async (name) => {
+    await page.tap(`.photos .tile[aria-label="${name}"]`);
+    await page.waitForSelector('.viewer img');
+    await page.waitForFunction(() => {
+      const i = document.querySelector('.viewer img');
+      return i && i.complete && i.naturalWidth > 0;
+    });
+    await page.waitForSelector('.viewer .v-zoom');
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const m = await page.evaluate(() => {
+      const img = document.querySelector('.viewer img');
+      const stage = document.querySelector('.viewer .v-stage');
+      const bar = document.querySelector('.viewer .v-zoom');
+      const ir = img.getBoundingClientRect();
+      const sr = stage.getBoundingClientRect();
+      const br = bar.getBoundingClientRect();
+      return {
+        ir: { left: ir.left, right: ir.right, top: ir.top, bottom: ir.bottom, width: ir.width, height: ir.height },
+        sr: { left: sr.left, right: sr.right, top: sr.top, bottom: sr.bottom },
+        br: { top: br.top, bottom: br.bottom },
+        vp: { w: window.innerWidth, h: window.innerHeight },
+        pct: parseInt(document.querySelector('.viewer .v-zpct')?.textContent?.trim() ?? '', 10),
+      };
+    });
+    assert.ok(m.ir.left >= m.sr.left - 1 && m.ir.right <= m.sr.right + 1, `phone ${name}: width ${JSON.stringify(m)}`);
+    assert.ok(m.ir.top >= m.sr.top - 1 && m.ir.bottom <= m.sr.bottom + 1, `phone ${name}: height ${JSON.stringify(m)}`);
+    assert.ok(m.ir.bottom <= m.br.top + 1 && m.br.bottom <= m.vp.h + 1, `phone ${name}: zoom bar ${JSON.stringify(m)}`);
+    return m;
+  };
+
+  const phonePortrait = await checkPhoneFit('IMG_0002.jpg');
+  // Pinch out with two touch pointers.
+  await page.evaluate(() => {
+    const stage = document.querySelector('.viewer .v-stage');
+    const r = stage.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const emit = (type, id, x, y) =>
+      stage.dispatchEvent(new PointerEvent(type, { pointerId: id, pointerType: 'touch', clientX: x, clientY: y, bubbles: true }));
+    emit('pointerdown', 1, cx - 30, cy);
+    emit('pointerdown', 2, cx + 30, cy);
+    emit('pointermove', 1, cx - 75, cy);
+    emit('pointermove', 2, cx + 75, cy);
+    emit('pointerup', 1, cx - 75, cy);
+    emit('pointerup', 2, cx + 75, cy);
+  });
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const pinchedPct = await page.$eval('.viewer .v-zpct', (el) => parseInt(el.textContent.trim(), 10));
+  assert.ok(pinchedPct > phonePortrait.pct, `pinch should zoom in: ${pinchedPct}% vs ${phonePortrait.pct}%`);
+
+  // Switch to 100% and drag-to-pan with one touch pointer.
+  await page.tap('.viewer .v-zpct'); // back to fit
+  await page.waitForFunction(() => !document.querySelector('.viewer .v-stage')?.classList.contains('zoomed'));
+  await page.tap('.viewer .v-zpct'); // 100%
+  await page.waitForFunction(() => document.querySelector('.viewer .v-zpct')?.textContent?.trim() === '100%');
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const panned = await page.evaluate(() => {
+    const stage = document.querySelector('.viewer .v-stage');
+    const before = { x: stage.scrollLeft, y: stage.scrollTop };
+    const r = stage.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const emit = (type, x, y) =>
+      stage.dispatchEvent(new PointerEvent(type, { pointerId: 3, pointerType: 'touch', clientX: x, clientY: y, bubbles: true }));
+    emit('pointerdown', cx, cy);
+    emit('pointermove', cx - 60, cy - 80);
+    emit('pointerup', cx - 60, cy - 80);
+    return { before, after: { x: stage.scrollLeft, y: stage.scrollTop } };
+  });
+  assert.ok(
+    panned.after.x !== panned.before.x || panned.after.y !== panned.before.y,
+    `touch drag should pan: ${JSON.stringify(panned)}`,
+  );
+  await page.tap('.viewer [aria-label="Close"]');
+  await page.waitForSelector('.viewer', { state: 'detached' });
+
+  await checkPhoneFit('IMG_0001.jpg');
+  await page.tap('.viewer [aria-label="Close"]');
+  await page.waitForSelector('.viewer', { state: 'detached' });
+
   console.log('- phone: a long press selects');
   await page.locator('.photos .tile').first().dispatchEvent('pointerdown', { pointerType: 'touch', clientX: 50, clientY: 300 });
   await page.waitForSelector('.photos .tile.sel', { timeout: 2000 });
