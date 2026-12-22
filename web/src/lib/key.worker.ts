@@ -1398,6 +1398,13 @@ async function handle(port: Port, m: Msg): Promise<unknown> {
       setTimeout(() => zipPlans.delete(token), 60_000);
       return { token, name: plan.name };
     }
+    case 'albumZipPlan': {
+      const plan = JSON.parse(need().album_zip_plan(a.album)) as Plan;
+      const token = crypto.randomUUID();
+      zipPlans.set(token, plan);
+      setTimeout(() => zipPlans.delete(token), 60_000);
+      return { token, name: plan.name };
+    }
     case 'swPort':
       serveSW(a.port as MessagePort);
       return {};

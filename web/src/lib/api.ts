@@ -288,6 +288,7 @@ export const api = {
   contentUrl: (id: Id, download = false) => `/vault/file/${id}${download ? '?download=1' : ''}`,
   thumbUrl: (id: Id, size: 320 | 1920 = 320) => `/vault/${size === 320 ? 'thumb' : 'preview'}/${id}`,
   archiveUrl: async (ids: Id[]) => `/vault/zip/${(await vault.call<{ token: string }>('zipPlan', { ids: [...ids] })).token}`,
+  albumArchiveUrl: async (album: Id) => `/vault/zip/${(await vault.call<{ token: string }>('albumZipPlan', { album })).token}`,
 };
 
 /** Triggers a browser download of a same-origin URL. A /vault/ URL is

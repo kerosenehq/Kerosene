@@ -568,6 +568,30 @@
     }
   }
 
+  async function downloadPhotos(ids: Id[]) {
+    if (!ids.length) return;
+    if (ids.length === 1) {
+      startDownload(api.contentUrl(ids[0], true));
+      return;
+    }
+    try {
+      toasts.show(t.preparingZip);
+      startDownload(await api.archiveUrl(ids));
+    } catch (e) {
+      toasts.error(e);
+    }
+  }
+
+  async function downloadAlbum(a: Album) {
+    if (!a.count) return;
+    try {
+      toasts.show(t.preparingZip);
+      startDownload(await api.albumArchiveUrl(a.id));
+    } catch (e) {
+      toasts.error(e);
+    }
+  }
+
   async function trashItems(list: NodeItem[]): Promise<boolean> {
     if (!list.length) return false;
     const ids = list.map((i) => i.id);
@@ -1231,6 +1255,11 @@
             </button>
           {:else if album}
             {@const a = album}
+            {#if a.count > 0}
+              <button type="button" class="icon-btn" title={t.downloadAlbum} aria-label={t.downloadAlbum} onclick={() => void downloadAlbum(a)}>
+                <Icon name="download" size={20} />
+              </button>
+            {/if}
             {#if a.chosenCover}
               <button type="button" class="icon-btn" title={t.autoCover} aria-label={t.autoCover} onclick={() => setCover(a, null)}>
                 <Icon name="cover" size={20} />
@@ -1374,6 +1403,9 @@
           >
             <Icon name="heart" size={18} fill={selectionFavorite} /><span>{t.favorite}</span>
           </button>
+          <button type="button" class="tbtn" aria-label={t.download} onclick={() => void downloadPhotos(ids)}>
+            <Icon name="download" size={18} /><span>{t.download}</span>
+          </button>
           <button type="button" class="tbtn" aria-label={t.addToAlbum} onclick={() => (albumDialog = { kind: 'add', ids })}>
             <Icon name="albums" size={18} /><span>{t.addToAlbum}</span>
           </button>
@@ -1490,6 +1522,7 @@
         reloadKey={photosKey}
         onOpen={(a) => navigate({ kind: 'album', id: a.id })}
         onNew={() => (albumDialog = { kind: 'new' })}
+        onDownload={(a) => void downloadAlbum(a)}
         onRename={(a) => (albumDialog = { kind: 'rename', album: a })}
         onDelete={(a) => (albumDialog = { kind: 'delete', album: a })}
       />
@@ -2286,11 +2319,17 @@
     }
     .selbar {
       inset: auto 10px 10px 10px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .selbar strong {
+      white-space: nowrap;
     }
     .selbar .icon-btn,
     .selbar .tbtn {
-      width: 44px;
-      height: 44px;
+      width: 38px;
+      height: 38px;
+      flex: none;
       padding: 0;
       justify-content: center;
     }
