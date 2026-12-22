@@ -442,19 +442,25 @@ rm "$SETUP_DIR/notes.txt"
 rm "$SETUP_DIR/setup-code"
 if is_kerosene_or_empty_dir "$SETUP_DIR"; then echo "FAIL: setup-mode purge check accepted $SETUP_DIR" >&2; exit 1; fi
 
-# 8d. --uninstall --purge with vault.header and exact path confirmation: removes everything including data and user/group.
+# 8d. --uninstall --purge with vault.header and exact path confirmation: removes vault and user/group,
+#     but keeps the persistent TLS directory and prints the command to remove it.
 FAKE_C="$UNINSTALL_MOCK/case_c"
 setup_fake_install "$FAKE_C"
-PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall \
+mkdir -p "$FAKE_C/etc-tls"
+printf 'ca-pem\n' > "$FAKE_C/etc-tls/ca.crt"
+PURGE_OUT="$(PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall \
   "$FAKE_C/data" 1 "$FAKE_C/kerosene" "$FAKE_C/kerosene.service" "$FAKE_C/dropin" \
   "$FAKE_C/kerosene-listen-check.service" "$FAKE_C/kerosene-listen-check.timer" \
-  "$FAKE_C/avahi-daemon.conf" "$FAKE_C/avahi-daemon.conf.kerosene-bak" <<< "$FAKE_C/data" >/dev/null
+  "$FAKE_C/avahi-daemon.conf" "$FAKE_C/avahi-daemon.conf.kerosene-bak" \
+  "$FAKE_C/etc-tls" <<< "$FAKE_C/data")"
 [[ ! -e "$FAKE_C/kerosene" ]]
 [[ ! -e "$FAKE_C/kerosene.service" ]]
 [[ ! -e "$FAKE_C/kerosene-listen-check.service" ]]
 [[ ! -e "$FAKE_C/kerosene-listen-check.timer" ]]
 [[ ! -e "$FAKE_C/dropin" ]]
 [[ ! -e "$FAKE_C/data" ]]
+[[ -f "$FAKE_C/etc-tls/ca.crt" ]]
+grep -qF "sudo rm -rf $FAKE_C/etc-tls" <<< "$PURGE_OUT"
 grep -q '^userdel kerosene$' "$UNINSTALL_MOCK/state/calls.log"
 grep -q '^groupdel kerosene$' "$UNINSTALL_MOCK/state/calls.log"
 

@@ -11,9 +11,12 @@
 //! and TLS 1.3 forward secrecy keeps recorded sessions safe if it leaks.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::net::IpAddr;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,22 +33,36 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 
-/// Paths of the files in `tls/`.
+/// Persistent system TLS directory for systemd installs (survives vault purge).
+pub const SYSTEM_TLS_DIR: &str = "/etc/kerosene/tls";
+
+/// Default vault data directory for the systemd service.
+pub const DEFAULT_SYSTEM_DATA_DIR: &str = "/var/lib/kerosene";
+
+/// Required files in a Kerosene TLS directory.
+const TLS_FILE_NAMES: [&str; 4] = ["ca.crt", "server.crt", "server.key", "names.txt"];
+
+/// Paths of the files in a TLS directory (`/etc/kerosene/tls/` or `<data>/tls/`).
 pub struct TlsPaths {
     /// CA certificate, for installing on devices.
     pub ca_cert: PathBuf,
     /// Server certificate chain.
     pub server_cert: PathBuf,
-    /// Server private key (mode 0600).
+    /// Server private key (mode 0640 in `/etc/kerosene/tls`, 0600 in `DATA/tls`).
     pub server_key: PathBuf,
     /// The names and addresses in the certificate, one per line.
     pub names: PathBuf,
 }
 
 impl TlsPaths {
-    /// The files under `<data>/tls/`.
+    /// The files under the resolved TLS directory for `data_dir`
+    /// (`/etc/kerosene/tls` when present, falling back to `<data>/tls`).
     pub fn new(data_dir: &Path) -> Self {
-        let dir = data_dir.join("tls");
+        Self::from_dir(&resolve_dir(data_dir))
+    }
+
+    /// The files directly inside `dir`.
+    pub fn from_dir(dir: &Path) -> Self {
         TlsPaths {
             ca_cert: dir.join("ca.crt"),
             server_cert: dir.join("server.crt"),
@@ -53,6 +70,36 @@ impl TlsPaths {
             names: dir.join("names.txt"),
         }
     }
+
+    /// The files under `<data>/tls/` (ignoring `/etc/kerosene/tls`).
+    pub fn in_data_dir(data_dir: &Path) -> Self {
+        Self::from_dir(&data_dir.join("tls"))
+    }
+}
+
+/// Resolves the TLS directory for `data_dir`: prefers `/etc/kerosene/tls` when
+/// present (unless `data_dir` is a non-system vault with its own `tls/ca.crt`),
+/// falling back to `DATA/tls`.
+pub fn resolve_dir(data_dir: &Path) -> PathBuf {
+    resolve_dir_with(data_dir, Path::new(SYSTEM_TLS_DIR))
+}
+
+/// Testable version of [`resolve_dir`] with an explicit system TLS path.
+pub fn resolve_dir_with(data_dir: &Path, system_tls_dir: &Path) -> PathBuf {
+    let data_tls = data_dir.join("tls");
+    let sys_has_cert = system_tls_dir.join("ca.crt").exists();
+    let data_has_cert = data_tls.join("ca.crt").exists();
+    if sys_has_cert && (!data_has_cert || data_dir == Path::new(DEFAULT_SYSTEM_DATA_DIR)) {
+        system_tls_dir.to_path_buf()
+    } else {
+        data_tls
+    }
+}
+
+/// Default CA certificate path for CLI commands: looks in `/etc/kerosene/tls`
+/// first and falls back to `DATA/tls`.
+pub fn default_ca_path(data_dir: &Path) -> PathBuf {
+    TlsPaths::new(data_dir).ca_cert
 }
 
 /// Errors from certificate handling.
@@ -207,9 +254,9 @@ fn write_file(
 }
 
 /// Creates a new CA and server certificate for `names`, replacing any in
-/// `tls/`. Returns the CA certificate's SHA-256 fingerprint.
+/// `DATA/tls/`. Returns the CA certificate's SHA-256 fingerprint.
 pub fn generate(data_dir: &Path, names: &[String]) -> Result<String, TlsError> {
-    let paths = TlsPaths::new(data_dir);
+    let paths = TlsPaths::in_data_dir(data_dir);
     let dir = paths.ca_cert.parent().expect("tls dir");
     if !data_dir.exists() {
         fs::DirBuilder::new()
@@ -220,6 +267,235 @@ pub fn generate(data_dir: &Path, names: &[String]) -> Result<String, TlsError> {
     }
     let owner = VaultOwner::from_vault_dir(data_dir).map_err(err)?;
     mkdir_private_owned(dir, owner).map_err(err)?;
+    generate_files(dir, names, owner, 0o600)
+}
+
+fn system_owner(group_gid: u32) -> Option<VaultOwner> {
+    // SAFETY: geteuid has no preconditions and never fails.
+    if unsafe { libc::geteuid() } == 0 {
+        Some(VaultOwner::from_ids(0, group_gid))
+    } else {
+        None
+    }
+}
+
+fn ensure_dir_mode_owned(dir: &Path, mode: u32, owner: Option<VaultOwner>) -> Result<(), TlsError> {
+    match fs::DirBuilder::new().mode(mode).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(err(e)),
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(err)?;
+    if let Some(o) = owner {
+        o.apply_fd(f.as_raw_fd()).map_err(err)?;
+    }
+    f.set_permissions(fs::Permissions::from_mode(mode)).map_err(err)?;
+    Ok(())
+}
+
+fn ensure_system_tls_dir(tls_dir: &Path, group_gid: u32) -> Result<Option<VaultOwner>, TlsError> {
+    let owner = system_owner(group_gid);
+    if let Some(parent) = tls_dir.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(parent)
+            .map_err(err)?;
+        let root_owner = system_owner(0);
+        ensure_dir_mode_owned(parent, 0o755, root_owner)?;
+    }
+    ensure_dir_mode_owned(tls_dir, 0o750, owner)?;
+    Ok(owner)
+}
+
+/// Creates a new CA and server certificate in `tls_dir` (e.g. `/etc/kerosene/tls`),
+/// owned `root:<group_gid>`, directory mode `0750`, key mode `0640`.
+pub fn generate_system(tls_dir: &Path, names: &[String], group_gid: u32) -> Result<String, TlsError> {
+    let owner = ensure_system_tls_dir(tls_dir, group_gid)?;
+    generate_files(tls_dir, names, owner, 0o640)
+}
+
+/// Enforces `0750` on `tls_dir`, `0640` on `server.key`, `0644` on the public
+/// TLS files, and `root:<group_gid>` ownership (when running as root). Useful
+/// on reinstall when the `kerosene` group was recreated with a new numeric GID.
+pub fn ensure_system_perms(tls_dir: &Path, group_gid: u32) -> Result<(), TlsError> {
+    let owner = ensure_system_tls_dir(tls_dir, group_gid)?;
+    let dir_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(tls_dir)
+        .map_err(err)?;
+    for name in TLS_FILE_NAMES {
+        let mode = if name == "server.key" { 0o640 } else { 0o644 };
+        let c = CString::new(name).map_err(err)?;
+        // SAFETY: dir_fd is an open directory descriptor and c is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(err(io::Error::last_os_error()));
+        }
+        // SAFETY: fd was returned by openat and is owned here.
+        let f = unsafe { File::from_raw_fd(fd) };
+        let meta = f.metadata().map_err(err)?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(TlsError(format!("unexpected file type or hard link for {name}")));
+        }
+        if let Some(o) = owner {
+            o.apply_fd(f.as_raw_fd()).map_err(err)?;
+        }
+        f.set_permissions(fs::Permissions::from_mode(mode)).map_err(err)?;
+    }
+    Ok(())
+}
+
+/// Migrates a 1.3.x `DATA/tls` directory into `system_tls_dir` once: copies all
+/// four files without following symlinks, verifies the copied bytes and TLS
+/// config, and only then removes the old files in `DATA/tls`.
+/// Returns `Ok(true)` if a migration happened, `Ok(false)` if not needed.
+pub fn migrate_dir_to_system(
+    data_dir: &Path,
+    system_tls_dir: &Path,
+    group_gid: u32,
+) -> Result<bool, TlsError> {
+    let old_dir = data_dir.join("tls");
+    if system_tls_dir.join("ca.crt").exists() || !old_dir.join("ca.crt").exists() {
+        return Ok(false);
+    }
+    let old_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&old_dir)
+        .map_err(err)?;
+
+    let mut copies: Vec<(&str, Vec<u8>, u32)> = Vec::with_capacity(TLS_FILE_NAMES.len());
+    for name in TLS_FILE_NAMES {
+        let c = CString::new(name).map_err(err)?;
+        // SAFETY: old_fd is an open directory descriptor and c is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                old_fd.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(TlsError(format!(
+                "cannot read {}/{name}: {}",
+                old_dir.display(),
+                io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: fd was returned by openat and is owned here.
+        let mut f = unsafe { File::from_raw_fd(fd) };
+        let meta = f.metadata().map_err(err)?;
+        if !meta.is_file() {
+            return Err(TlsError(format!(
+                "{}/{name} is not a regular file",
+                old_dir.display()
+            )));
+        }
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes).map_err(err)?;
+        let mode = if name == "server.key" { 0o640 } else { 0o644 };
+        copies.push((name, bytes, mode));
+    }
+
+    let owner = ensure_system_tls_dir(system_tls_dir, group_gid)?;
+    for (name, bytes, mode) in &copies {
+        write_file(system_tls_dir, name, bytes, *mode, owner)?;
+    }
+
+    // Verify every copied file byte-for-byte and confirm the certificate/key load.
+    for (name, bytes, _) in &copies {
+        let read_back = fs::read(system_tls_dir.join(name)).map_err(err)?;
+        if read_back != *bytes {
+            return Err(TlsError(format!(
+                "verification failed after copying {name} to {}",
+                system_tls_dir.display()
+            )));
+        }
+    }
+    server_config_in_dir(system_tls_dir)?;
+    ca_fingerprint_in_dir(system_tls_dir)?;
+
+    // Copy verified: remove old files through old_fd (no symlink races) and clean up old_dir.
+    for (name, _, _) in &copies {
+        let c = CString::new(*name).map_err(err)?;
+        // SAFETY: old_fd is an open directory descriptor and c is NUL-terminated.
+        if unsafe { libc::unlinkat(old_fd.as_raw_fd(), c.as_ptr(), 0) } != 0 {
+            return Err(err(io::Error::last_os_error()));
+        }
+    }
+    drop(old_fd);
+    let _ = fs::remove_dir(&old_dir);
+    Ok(true)
+}
+
+/// Checks whether an existing TLS directory is valid at `now_unix` and covers
+/// every name in `required_names` (case-insensitive). Returns the CA
+/// fingerprint when reusable, or a human-readable reason why it must be
+/// regenerated.
+pub fn check_reusable(
+    tls_dir: &Path,
+    required_names: &[String],
+    now_unix: i64,
+) -> std::result::Result<String, String> {
+    let paths = TlsPaths::from_dir(tls_dir);
+    for (label, path) in [
+        ("ca.crt", &paths.ca_cert),
+        ("server.crt", &paths.server_cert),
+        ("server.key", &paths.server_key),
+        ("names.txt", &paths.names),
+    ] {
+        if !path.is_file() {
+            return Err(format!("missing {label}"));
+        }
+    }
+    server_config_in_dir(tls_dir).map_err(|e| format!("certificate/key unusable ({e})"))?;
+    let fp = ca_fingerprint_in_dir(tls_dir).map_err(|e| format!("CA unreadable ({e})"))?;
+
+    let leaf = cert_validity(&paths.server_cert).map_err(|e| format!("server cert unreadable ({e})"))?;
+    if now_unix < leaf.not_before_unix || now_unix >= leaf.not_after_unix {
+        return Err(format!(
+            "server certificate is expired (notAfter {})",
+            leaf.not_after_date
+        ));
+    }
+    let ca = cert_validity(&paths.ca_cert).map_err(|e| format!("CA cert unreadable ({e})"))?;
+    if now_unix < ca.not_before_unix || now_unix >= ca.not_after_unix {
+        return Err(format!(
+            "CA certificate is expired (notAfter {})",
+            ca.not_after_date
+        ));
+    }
+
+    let covered = names_in_dir(tls_dir).map_err(|e| format!("names.txt unreadable ({e})"))?;
+    for req in required_names {
+        if !covered.iter().any(|c| c.eq_ignore_ascii_case(req)) {
+            return Err(format!("certificate does not cover {req}"));
+        }
+    }
+    Ok(fp)
+}
+
+fn generate_files(
+    dir: &Path,
+    names: &[String],
+    owner: Option<VaultOwner>,
+    key_mode: u32,
+) -> Result<String, TlsError> {
     let now = OffsetDateTime::now_utc();
 
     let mut tag = [0u8; 4];
@@ -257,7 +533,7 @@ pub fn generate(data_dir: &Path, names: &[String]) -> Result<String, TlsError> {
         dir,
         "server.key",
         server_key.serialize_pem().as_bytes(),
-        0o600,
+        key_mode,
         owner,
     )?;
     write_file(dir, "server.crt", leaf_cert.pem().as_bytes(), 0o644, owner)?;
@@ -289,16 +565,26 @@ pub fn fingerprint(der: &[u8]) -> String {
         .join(":")
 }
 
-/// The CA certificate's fingerprint, read from `tls/ca.crt`.
+/// The CA certificate's fingerprint, read from the resolved `ca.crt`.
 pub fn ca_fingerprint(data_dir: &Path) -> Result<String, TlsError> {
-    let pem = fs::read(TlsPaths::new(data_dir).ca_cert).map_err(err)?;
+    ca_fingerprint_in_dir(&resolve_dir(data_dir))
+}
+
+/// The CA certificate's fingerprint, read from `tls_dir/ca.crt`.
+pub fn ca_fingerprint_in_dir(tls_dir: &Path) -> Result<String, TlsError> {
+    let pem = fs::read(TlsPaths::from_dir(tls_dir).ca_cert).map_err(err)?;
     let der = CertificateDer::from_pem_slice(&pem).map_err(err)?;
     Ok(fingerprint(&der))
 }
 
 /// The names the certificate covers.
 pub fn names(data_dir: &Path) -> Result<Vec<String>, TlsError> {
-    let text = fs::read_to_string(TlsPaths::new(data_dir).names).map_err(err)?;
+    names_in_dir(&resolve_dir(data_dir))
+}
+
+/// The names listed in `tls_dir/names.txt`.
+pub fn names_in_dir(tls_dir: &Path) -> Result<Vec<String>, TlsError> {
+    let text = fs::read_to_string(TlsPaths::from_dir(tls_dir).names).map_err(err)?;
     Ok(text
         .lines()
         .map(str::trim)
@@ -430,7 +716,12 @@ fn read_der_time(input: &[u8]) -> Result<(OffsetDateTime, &[u8]), TlsError> {
 
 /// TLS 1.3 only, X25519MLKEM768 preferred, ALPN h2 then http/1.1.
 pub fn server_config(data_dir: &Path) -> Result<Arc<ServerConfig>, TlsError> {
-    let paths = TlsPaths::new(data_dir);
+    server_config_in_dir(&resolve_dir(data_dir))
+}
+
+/// Loads TLS 1.3 server config directly from `tls_dir`.
+pub fn server_config_in_dir(tls_dir: &Path) -> Result<Arc<ServerConfig>, TlsError> {
+    let paths = TlsPaths::from_dir(tls_dir);
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&paths.server_cert)
         .map_err(|e| TlsError(format!("{e} (run `kerosene tls renew`)")))?
         .collect::<Result<_, _>>()
@@ -506,5 +797,84 @@ mod tests {
         assert!(read_der_time(&make_tlv(0x17, b"2601010000Z")).is_err());
         assert!(read_der_time(&make_tlv(0x17, b"261301000000Z")).is_err());
         assert!(read_der_time(&make_tlv(0x04, b"260101000000Z")).is_err());
+    }
+
+    #[test]
+    fn resolve_dir_prefers_system_tls_and_falls_back_to_data_tls() {
+        let mut rnd = [0u8; 8];
+        getrandom_fill(&mut rnd);
+        let root = std::env::temp_dir().join(format!("kerosene-tls-res-{}", hex(&rnd)));
+        let sys = root.join("etc-tls");
+        let custom = root.join("custom-data");
+        fs::create_dir_all(&custom).unwrap();
+
+        // Neither exists -> falls back to DATA/tls.
+        assert_eq!(resolve_dir_with(&custom, &sys), custom.join("tls"));
+
+        // System TLS exists, DATA/tls does not -> uses system TLS.
+        generate_system(&sys, &["localhost".into(), "nas.local".into()], 0).unwrap();
+        assert_eq!(resolve_dir_with(&custom, &sys), sys);
+        assert_eq!(resolve_dir_with(Path::new(DEFAULT_SYSTEM_DATA_DIR), &sys), sys);
+
+        // Non-system DATA/tls exists alongside system TLS -> keeps DATA/tls isolated.
+        generate(&custom, &["localhost".into()]).unwrap();
+        assert_eq!(resolve_dir_with(&custom, &sys), custom.join("tls"));
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn generate_system_migrate_and_reusable_checks() {
+        let mut rnd = [0u8; 8];
+        getrandom_fill(&mut rnd);
+        let root = std::env::temp_dir().join(format!("kerosene-tls-mig-{}", hex(&rnd)));
+        let data = root.join("data");
+        let sys = root.join("etc/kerosene/tls");
+        fs::create_dir_all(&data).unwrap();
+
+        let fp = generate(
+            &data,
+            &["localhost".into(), "box.local".into(), "192.168.1.20".into()],
+        )
+        .unwrap();
+        let old_ca = fs::read(data.join("tls/ca.crt")).unwrap();
+        let old_key = fs::read(data.join("tls/server.key")).unwrap();
+
+        // Migrate DATA/tls -> sys once.
+        assert!(migrate_dir_to_system(&data, &sys, 0).unwrap());
+        assert!(!data.join("tls").exists(), "old DATA/tls should be removed");
+        assert_eq!(fs::read(sys.join("ca.crt")).unwrap(), old_ca);
+        assert_eq!(fs::read(sys.join("server.key")).unwrap(), old_key);
+        assert_eq!(fs::metadata(&sys).unwrap().permissions().mode() & 0o777, 0o750);
+        assert_eq!(
+            fs::metadata(sys.join("server.key")).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(
+            fs::metadata(sys.join("ca.crt")).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        // Second call is a no-op.
+        assert!(!migrate_dir_to_system(&data, &sys, 0).unwrap());
+
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        // Valid and names this host -> reusable with same fingerprint.
+        assert_eq!(check_reusable(&sys, &["box.local".into()], now).unwrap(), fp);
+        // Hostname changed -> rejected with reason.
+        let err_host = check_reusable(&sys, &["other.local".into()], now).unwrap_err();
+        assert!(err_host.contains("other.local"), "{err_host}");
+        // Expired -> rejected with reason.
+        let err_exp = check_reusable(&sys, &["box.local".into()], now + 900 * 86_400).unwrap_err();
+        assert!(err_exp.contains("expired"), "{err_exp}");
+
+        // ensure_system_perms fixes overly loose/tight modes.
+        fs::set_permissions(sys.join("server.key"), fs::Permissions::from_mode(0o600)).unwrap();
+        ensure_system_perms(&sys, 0).unwrap();
+        assert_eq!(
+            fs::metadata(sys.join("server.key")).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

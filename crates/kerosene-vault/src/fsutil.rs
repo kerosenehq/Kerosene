@@ -11,7 +11,7 @@
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use kerosene_crypto::Ciphertext;
@@ -79,6 +79,12 @@ impl VaultOwner {
             return Err(Error::OwnerBusy(o.uid));
         }
         Ok(owner)
+    }
+
+    /// Constructs an explicit `(uid, gid)` owner (e.g. `root:kerosene` for
+    /// `/etc/kerosene/tls`).
+    pub fn from_ids(uid: libc::uid_t, gid: libc::gid_t) -> Self {
+        VaultOwner { uid, gid }
     }
 
     /// Target user ID.
@@ -420,6 +426,14 @@ pub fn write_atomic_file_owned(
     let tmp = dir.join(format!("{name}.tmp"));
     let _ = fs::remove_file(&tmp);
     let mut f = create_file_owned(&tmp, mode, owner).ctx("create temporary file")?;
+    if let Err(e) = f.set_permissions(fs::Permissions::from_mode(mode)) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::Io {
+            context: "chmod temporary file",
+            source: e,
+        });
+    }
     if let Err(e) = f.write_all(bytes) {
         drop(f);
         let _ = fs::remove_file(&tmp);
@@ -466,6 +480,7 @@ fn write_atomic_at(dir: &Path, name: &str, bytes: &[u8], mode: u32, owner: Vault
     let mut f = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
     let written = owner
         .apply_fd(f.as_raw_fd())
+        .and_then(|()| f.set_permissions(fs::Permissions::from_mode(mode)))
         .and_then(|()| f.write_all(bytes))
         .and_then(|()| f.sync_all());
     drop(f);

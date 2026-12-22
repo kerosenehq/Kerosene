@@ -301,6 +301,11 @@ case "$1" in
         echo "  sudo rm -rf /var/lib/kerosene"
       fi
     fi
+    if [ -d /etc/kerosene/tls ]; then
+      echo "Kerosene: kept TLS certificate in /etc/kerosene/tls so devices stay trusted across reinstalls."
+      echo "To permanently remove it, run:"
+      echo "  sudo rm -rf /etc/kerosene/tls"
+    fi
     ;;
   upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
     ;;
@@ -479,6 +484,11 @@ if [ "\$1" -eq 0 ]; then
       echo "To permanently delete the vault, run:"
       echo "  sudo rm -rf /var/lib/kerosene"
     fi
+  fi
+  if [ -d /etc/kerosene/tls ]; then
+    echo "Kerosene: kept TLS certificate in /etc/kerosene/tls so devices stay trusted across reinstalls."
+    echo "To permanently remove it, run:"
+    echo "  sudo rm -rf /etc/kerosene/tls"
   fi
 fi
 

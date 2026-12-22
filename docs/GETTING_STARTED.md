@@ -219,11 +219,21 @@ The firewall rule applies to every install. The other two points are for the
   `sudo dnf remove kerosene` also keep `/var/lib/kerosene` whenever it holds a
   vault (printing the exact `sudo rm -rf /var/lib/kerosene` command), and
   remove `/var/lib/kerosene` automatically only if it is empty or still in
-  setup mode.
+  setup mode. Both keep `/etc/kerosene/tls` so browsers and phones that
+  already trust the CA keep working if you reinstall (and print
+  `sudo rm -rf /etc/kerosene/tls` if you want to remove it too).
 - **Tarball:** `sudo ./install.sh --uninstall` removes the service, the timer
   and the binary, restores any backed-up `/etc/avahi/avahi-daemon.conf`, and
   keeps your vault. Add `--purge` to delete the vault and the `kerosene` user
-  too, after confirming the path.
+  too, after confirming the path; `/etc/kerosene/tls` is kept across a purge
+  and can be removed with `sudo rm -rf /etc/kerosene/tls`.
+
+On a reinstall, `kerosene setup` reuses `/etc/kerosene/tls` when the
+certificate is still valid and still names this host; otherwise it creates a
+new one and prints why. On an upgrade from 1.3.x, `kerosene setup` moves
+`DATA/tls` to `/etc/kerosene/tls` once (copying, verifying, then removing the
+old files). Docker installs are unchanged and keep the certificate in
+`DATA/tls` inside the volume.
 
 ## 2. Create your vault in the browser
 
@@ -439,7 +449,7 @@ Each entry below corresponds to a check reported by `kerosene doctor`:
   `/api/status` could not be reached. Restart with
   `sudo systemctl restart kerosene` (or `docker compose up -d`). If `/api/status`
   is unreachable, check that the server is listening on the expected address
-  and that `DATA/tls/ca.crt` exists.
+  and that `/etc/kerosene/tls/ca.crt` (or `DATA/tls/ca.crt`) exists.
 - **`addresses` (`FAIL`)** — A configured listen address is no longer on a
   local network interface, or is missing from the server's TLS certificate
   without a matching `<hostname>.local` name. On a default systemd install,

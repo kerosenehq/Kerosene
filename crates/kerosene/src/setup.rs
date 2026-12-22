@@ -109,6 +109,7 @@ pub fn run(opts: &SetupOptions) -> Result<ExitCode> {
 
     let mut explicit_listens = opts.listen.clone();
     let mut detected_iface: Option<String> = None;
+    let mut detected_ips: Vec<IpAddr> = Vec::new();
 
     if explicit_listens.is_empty() && !has_dropin {
         let exclude_ips: HashSet<IpAddr> = ts_listen.into_iter().map(|a| a.ip()).collect();
@@ -128,6 +129,7 @@ pub fn run(opts: &SetupOptions) -> Result<ExitCode> {
                     .join(" ");
                 println!("== Detected LAN address(es) on {iface}: {list} (bound dynamically at start)");
                 detected_iface = Some(iface);
+                detected_ips = addrs.iter().map(SocketAddr::ip).collect();
             }
             DetectOutcome::None => {
                 return Err(format!(
@@ -192,6 +194,24 @@ pub fn run(opts: &SetupOptions) -> Result<ExitCode> {
         Path::new(HOSTNAME_PATH),
     )?;
 
+    // 3b. Prepare persistent TLS certificate in /etc/kerosene/tls:
+    //     migrate DATA/tls on upgrade from 1.3.x, reuse if valid and still
+    //     naming this host, or generate a new one and explain why.
+    let (_, kerosene_gid) = lookup_kerosene_ids().ok_or("system group 'kerosene' does not exist")?;
+    let required_names = required_tls_names(local_host.as_deref(), &explicit_listens, &detected_ips);
+    let gen_names = generate_tls_names(&explicit_listens, ts_listen, &detected_ips);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    prepare_system_tls(
+        &opts.data_dir,
+        Path::new(kerosene_server::tls::SYSTEM_TLS_DIR),
+        kerosene_gid,
+        &required_names,
+        &gen_names,
+        now_unix,
+    )?;
+
     // 4. Optional terminal `init` when requested and no vault exists yet.
     let header_path = opts.data_dir.join("vault.header");
     if !header_path.exists() && opts.mode == SetupMode::Init {
@@ -205,6 +225,8 @@ pub fn run(opts: &SetupOptions) -> Result<ExitCode> {
                 "--wait",
                 "--uid=kerosene",
                 "--gid=kerosene",
+                "-E",
+                "KEROSENE_USE_SYSTEM_TLS=1",
                 "-p",
                 "LimitMEMLOCK=infinity",
             ])
@@ -377,7 +399,7 @@ fn stale_dropin_warnings(bin_path: &Path, dropin_dir: &Path) -> Vec<String> {
     warnings
 }
 
-fn lookup_kerosene_ids() -> Option<(u32, u32)> {
+pub(crate) fn lookup_kerosene_ids() -> Option<(u32, u32)> {
     let name = CString::new("kerosene").ok()?;
     // SAFETY: getpwnam/getgrnam take a valid NUL-terminated string. Called
     // single-threaded in the setup CLI before any worker threads exist.
@@ -390,6 +412,143 @@ fn lookup_kerosene_ids() -> Option<(u32, u32)> {
             Some(((*pw).pw_uid, (*gr).gr_gid))
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TlsSetupAction {
+    MigratedAndReused(String),
+    Reused(String),
+    Replaced { reason: String, fingerprint: String },
+    Created(String),
+}
+
+fn required_tls_names(
+    local_host: Option<&str>,
+    explicit_listens: &[SocketAddr],
+    detected_ips: &[IpAddr],
+) -> Vec<String> {
+    let mut req = Vec::new();
+    if let Some(h) = local_host {
+        req.push(h.to_owned());
+    }
+    for addr in explicit_listens {
+        let ip = addr.ip().to_string();
+        if !req.contains(&ip) {
+            req.push(ip);
+        }
+    }
+    if req.is_empty() {
+        req.push("localhost".to_owned());
+        for ip in detected_ips {
+            let s = ip.to_string();
+            if !req.contains(&s) {
+                req.push(s);
+            }
+        }
+    }
+    req
+}
+
+fn generate_tls_names(
+    explicit_listens: &[SocketAddr],
+    ts_listen: Option<SocketAddr>,
+    detected_ips: &[IpAddr],
+) -> Vec<String> {
+    let mut names = kerosene_server::tls::default_names();
+    for addr in explicit_listens.iter().chain(ts_listen.iter()) {
+        let ip = addr.ip().to_string();
+        if !names.contains(&ip) {
+            names.push(ip);
+        }
+    }
+    for ip in detected_ips {
+        let s = ip.to_string();
+        if !names.contains(&s) {
+            names.push(s);
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn prepare_system_tls(
+    data_dir: &Path,
+    system_tls_dir: &Path,
+    kerosene_gid: u32,
+    required_names: &[String],
+    gen_names: &[String],
+    now_unix: i64,
+) -> Result<TlsSetupAction> {
+    let migrated = kerosene_server::tls::migrate_dir_to_system(data_dir, system_tls_dir, kerosene_gid)
+        .map_err(|e| {
+            format!(
+                "failed to migrate TLS certificate to {}: {e}",
+                system_tls_dir.display()
+            )
+        })?;
+    if migrated {
+        println!(
+            "== Moved TLS certificate from {}/tls to {}",
+            data_dir.display(),
+            system_tls_dir.display()
+        );
+    }
+
+    if system_tls_dir.exists() {
+        match kerosene_server::tls::check_reusable(system_tls_dir, required_names, now_unix) {
+            Ok(fp) => {
+                kerosene_server::tls::ensure_system_perms(system_tls_dir, kerosene_gid).map_err(|e| {
+                    format!(
+                        "failed to update permissions on {}: {e}",
+                        system_tls_dir.display()
+                    )
+                })?;
+                println!(
+                    "== Reusing TLS certificate in {} (CA fingerprint {fp})",
+                    system_tls_dir.display()
+                );
+                return Ok(if migrated {
+                    TlsSetupAction::MigratedAndReused(fp)
+                } else {
+                    TlsSetupAction::Reused(fp)
+                });
+            }
+            Err(reason) => {
+                println!(
+                    "== Replacing TLS certificate in {} ({reason})",
+                    system_tls_dir.display()
+                );
+                let fp = kerosene_server::tls::generate_system(system_tls_dir, gen_names, kerosene_gid)
+                    .map_err(|e| {
+                        format!(
+                            "failed to generate TLS certificate in {}: {e}",
+                            system_tls_dir.display()
+                        )
+                    })?;
+                println!(
+                    "== Created new TLS certificate in {} (CA fingerprint {fp})",
+                    system_tls_dir.display()
+                );
+                return Ok(TlsSetupAction::Replaced {
+                    reason,
+                    fingerprint: fp,
+                });
+            }
+        }
+    }
+
+    let fp = kerosene_server::tls::generate_system(system_tls_dir, gen_names, kerosene_gid).map_err(|e| {
+        format!(
+            "failed to generate TLS certificate in {}: {e}",
+            system_tls_dir.display()
+        )
+    })?;
+    println!(
+        "== Created TLS certificate in {} (CA fingerprint {fp})",
+        system_tls_dir.display()
+    );
+    Ok(TlsSetupAction::Created(fp))
 }
 
 fn ensure_kerosene_user_and_data_dir(data_dir: &Path) -> Result<()> {
@@ -1012,7 +1171,10 @@ fn print_running_summary(
         println!("  CA fingerprint: {fp}");
         println!("  Compare this fingerprint when your browser or phone asks to trust the certificate.");
     }
-    println!("  CA certificate: {}/tls/ca.crt", data_dir.display());
+    println!(
+        "  CA certificate: {}",
+        kerosene_server::tls::TlsPaths::new(data_dir).ca_cert.display()
+    );
     if !qr_block.is_empty() {
         println!();
         println!("{qr_block}");
@@ -1308,6 +1470,67 @@ listening on https://127.0.0.1:8443
         assert_eq!(local_mdns_hostname(&h1).as_deref(), Some("nas.local"));
         fs::write(&h1, "localhost\n").unwrap();
         assert_eq!(local_mdns_hostname(&h1), None);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn prepare_system_tls_migrates_reuses_and_replaces_with_reason() {
+        let d = temp_dir("tls");
+        let data = d.join("data");
+        let sys = d.join("etc/kerosene/tls");
+        fs::create_dir_all(&data).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let cert_names = vec!["localhost".into(), "nas.local".into(), "192.168.1.20".into()];
+
+        // 1. Fresh install creates /etc/kerosene/tls.
+        let created = prepare_system_tls(&data, &sys, 0, &["nas.local".into()], &cert_names, now).unwrap();
+        let TlsSetupAction::Created(fp1) = created else {
+            panic!("expected Created, got {created:?}");
+        };
+
+        // 2. Purge vault (delete data dir) + reinstall on same host reuses the CA.
+        fs::remove_dir_all(&data).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let reused = prepare_system_tls(&data, &sys, 0, &["nas.local".into()], &cert_names, now).unwrap();
+        assert_eq!(reused, TlsSetupAction::Reused(fp1.clone()));
+
+        // 3. Reinstall after hostname change replaces and reports why.
+        let new_gen = vec!["localhost".into(), "renamed.local".into(), "192.168.1.20".into()];
+        let replaced = prepare_system_tls(&data, &sys, 0, &["renamed.local".into()], &new_gen, now).unwrap();
+        match replaced {
+            TlsSetupAction::Replaced { reason, fingerprint } => {
+                assert!(reason.contains("renamed.local"), "{reason}");
+                assert_ne!(fingerprint, fp1);
+            }
+            other => panic!("expected Replaced, got {other:?}"),
+        }
+
+        // 4. Expired certificate is replaced with reason.
+        let expired = prepare_system_tls(
+            &data,
+            &sys,
+            0,
+            &["renamed.local".into()],
+            &new_gen,
+            now + 900 * 86_400,
+        )
+        .unwrap();
+        match expired {
+            TlsSetupAction::Replaced { reason, .. } => assert!(reason.contains("expired"), "{reason}"),
+            other => panic!("expected Replaced for expired cert, got {other:?}"),
+        }
+
+        // 5. Upgrade from 1.3.x migrates DATA/tls -> /etc/kerosene/tls once and deletes old files.
+        fs::remove_dir_all(&sys).unwrap();
+        let legacy_fp = kerosene_server::tls::generate(&data, &cert_names).unwrap();
+        let migrated = prepare_system_tls(&data, &sys, 0, &["nas.local".into()], &cert_names, now).unwrap();
+        assert_eq!(migrated, TlsSetupAction::MigratedAndReused(legacy_fp));
+        assert!(!data.join("tls").exists());
+        assert!(sys.join("ca.crt").is_file());
+
         fs::remove_dir_all(&d).unwrap();
     }
 }

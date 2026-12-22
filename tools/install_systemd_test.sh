@@ -53,6 +53,8 @@ purge() {
   test ! -e /usr/local/bin/kerosene
   test ! -e /etc/systemd/system/kerosene-listen-check.service
   test ! -e /etc/systemd/system/kerosene-listen-check.timer
+  sudo test -f /etc/kerosene/tls/ca.crt
+  grep -qF "sudo rm -rf /etc/kerosene/tls" "$OUT/purge.log"
 }
 
 AVAHI_FLAG=(--no-configure-avahi)
@@ -80,11 +82,14 @@ if sudo journalctl -u kerosene --no-pager -o cat | grep -qF "$code"; then
   echo "FAIL: setup code in the journal"; exit 1
 fi
 echo "setup mode on, setup-code file 0600, listen.env 644, timer active, code not in the journal"
-# The service creates this certificate inside its sandbox (ProcSubset=pid
-# hides /proc/sys); it must still cover <hostname>.local.
+# setup creates the persistent TLS cert in /etc/kerosene/tls (0750 root:kerosene, key 0640).
+[[ "$(sudo stat -c '%U:%G %a' /etc/kerosene/tls)" == "root:kerosene 750" ]]
+[[ "$(sudo stat -c '%U:%G %a' /etc/kerosene/tls/server.key)" == "root:kerosene 640" ]]
+CA_FP_BEFORE="$(sudo /usr/local/bin/kerosene tls show | sed -n 's/^fingerprint:[[:space:]]*//p')"
+[[ -n "$CA_FP_BEFORE" ]]
 host_local="$(uname -n)"; host_local="${host_local%.local}.local"
 if [[ "$host_local" != localhost.local ]]; then
-  sudo grep -qxiF "$host_local" "$DATA/tls/names.txt" || { echo "FAIL: certificate lacks $host_local"; exit 1; }
+  sudo grep -qxiF "$host_local" /etc/kerosene/tls/names.txt || { echo "FAIL: certificate lacks $host_local"; exit 1; }
   echo "setup-mode certificate covers $host_local"
 fi
 
@@ -109,6 +114,9 @@ systemctl is-active kerosene
 systemctl is-active kerosene-listen-check.timer
 status | grep -oE '"version":"[^"]+"'
 status | grep -q '"setup":false'
+CA_FP_AFTER="$(sudo /usr/local/bin/kerosene tls show | sed -n 's/^fingerprint:[[:space:]]*//p')"
+[[ "$CA_FP_AFTER" == "$CA_FP_BEFORE" ]] || { echo "FAIL: CA fingerprint changed after purge+reinstall ($CA_FP_BEFORE -> $CA_FP_AFTER)"; exit 1; }
+echo "CA fingerprint preserved across purge and reinstall: $CA_FP_AFTER"
 sudo journalctl -u kerosene --no-pager -o cat | grep -E '^sandbox:' | tail -1
 
 echo "== listen-check oneshot does not restart when addresses are unchanged"
@@ -207,5 +215,6 @@ sudo test -f "$DATA/vault.header"
 id kerosene > /dev/null
 echo "== --uninstall --purge"
 purge
+sudo rm -rf /etc/kerosene/tls
 
 echo "install_systemd_test: PASS"
