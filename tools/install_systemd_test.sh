@@ -54,6 +54,9 @@ purge() {
   test ! -e /etc/systemd/system/kerosene-listen-check.service
   test ! -e /etc/systemd/system/kerosene-listen-check.timer
   sudo test -f /etc/kerosene/tls/ca.crt
+  # The kerosene group is gone, so no group may keep access to the kept key.
+  [[ "$(sudo stat -c '%U:%G %a' /etc/kerosene/tls)" == "root:root 700" ]]
+  [[ "$(sudo stat -c '%U:%G %a' /etc/kerosene/tls/server.key)" == "root:root 600" ]]
   grep -qF "sudo rm -rf /etc/kerosene/tls" "$OUT/purge.log"
 }
 
@@ -116,6 +119,8 @@ status | grep -oE '"version":"[^"]+"'
 status | grep -q '"setup":false'
 CA_FP_AFTER="$(sudo /usr/local/bin/kerosene tls show | sed -n 's/^fingerprint:[[:space:]]*//p')"
 [[ "$CA_FP_AFTER" == "$CA_FP_BEFORE" ]] || { echo "FAIL: CA fingerprint changed after purge+reinstall ($CA_FP_BEFORE -> $CA_FP_AFTER)"; exit 1; }
+[[ "$(sudo stat -c '%U:%G %a' /etc/kerosene/tls)" == "root:kerosene 750" ]]
+[[ "$(sudo stat -c '%U:%G %a' /etc/kerosene/tls/server.key)" == "root:kerosene 640" ]]
 echo "CA fingerprint preserved across purge and reinstall: $CA_FP_AFTER"
 sudo journalctl -u kerosene --no-pager -o cat | grep -E '^sandbox:' | tail -1
 

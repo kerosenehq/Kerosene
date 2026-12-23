@@ -926,6 +926,16 @@ perform_uninstall() {
   if [[ "$purge" -eq 1 ]]; then
     echo "== Purging vault data directory and kerosene user/group"
     rm -rf -- "$data_dir"
+    if [[ -d "$tls_dir" ]]; then
+      # The kept key must not stay readable by whichever group gets this GID
+      # next. userdel can already delete the group, so this comes first;
+      # setup gives the directory back to the kerosene group on a reinstall.
+      chown -R root:root -- "$tls_dir"
+      chmod 0700 -- "$tls_dir"
+      if [[ -f "$tls_dir/server.key" ]]; then
+        chmod 0600 -- "$tls_dir/server.key"
+      fi
+    fi
     if id -u kerosene >/dev/null 2>&1; then
       userdel kerosene
     fi

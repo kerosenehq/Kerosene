@@ -350,6 +350,10 @@ cat > "$UNINSTALL_MOCK/bin/groupdel" <<EOF
 #!/usr/bin/env bash
 printf 'groupdel %s\n' "\$*" >> "$UNINSTALL_MOCK/state/calls.log"
 EOF
+cat > "$UNINSTALL_MOCK/bin/chown" <<EOF
+#!/usr/bin/env bash
+printf 'chown %s\n' "\$*" >> "$UNINSTALL_MOCK/state/calls.log"
+EOF
 chmod +x "$UNINSTALL_MOCK/bin/"*
 
 setup_fake_install() {
@@ -443,11 +447,15 @@ rm "$SETUP_DIR/setup-code"
 if is_kerosene_or_empty_dir "$SETUP_DIR"; then echo "FAIL: setup-mode purge check accepted $SETUP_DIR" >&2; exit 1; fi
 
 # 8d. --uninstall --purge with vault.header and exact path confirmation: removes vault and user/group,
-#     but keeps the persistent TLS directory and prints the command to remove it.
+#     but keeps the persistent TLS directory, closes it to every group before the
+#     kerosene group goes away, and prints the command to remove it.
 FAKE_C="$UNINSTALL_MOCK/case_c"
 setup_fake_install "$FAKE_C"
 mkdir -p "$FAKE_C/etc-tls"
 printf 'ca-pem\n' > "$FAKE_C/etc-tls/ca.crt"
+printf 'key-pem\n' > "$FAKE_C/etc-tls/server.key"
+chmod 0750 "$FAKE_C/etc-tls"
+chmod 0640 "$FAKE_C/etc-tls/server.key"
 PURGE_OUT="$(PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall \
   "$FAKE_C/data" 1 "$FAKE_C/kerosene" "$FAKE_C/kerosene.service" "$FAKE_C/dropin" \
   "$FAKE_C/kerosene-listen-check.service" "$FAKE_C/kerosene-listen-check.timer" \
@@ -461,8 +469,10 @@ PURGE_OUT="$(PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall \
 [[ ! -e "$FAKE_C/data" ]]
 [[ -f "$FAKE_C/etc-tls/ca.crt" ]]
 grep -qF "sudo rm -rf $FAKE_C/etc-tls" <<< "$PURGE_OUT"
-grep -q '^userdel kerosene$' "$UNINSTALL_MOCK/state/calls.log"
-grep -q '^groupdel kerosene$' "$UNINSTALL_MOCK/state/calls.log"
+[[ "$(stat -c %a "$FAKE_C/etc-tls")" == 700 ]]
+[[ "$(stat -c %a "$FAKE_C/etc-tls/server.key")" == 600 ]]
+[[ "$(grep -E '^(chown|userdel|groupdel) ' "$UNINSTALL_MOCK/state/calls.log")" == \
+  "chown -R root:root -- $FAKE_C/etc-tls"$'\n''userdel kerosene'$'\n''groupdel kerosene' ]]
 
 # 8e. --uninstall --purge on an empty data directory with exact path confirmation: allowed.
 FAKE_EMPTY="$UNINSTALL_MOCK/case_empty"
@@ -471,7 +481,8 @@ rm -f "$FAKE_EMPTY/data/vault.header"
 PATH="$UNINSTALL_MOCK/bin:$PATH" perform_uninstall \
   "$FAKE_EMPTY/data" 1 "$FAKE_EMPTY/kerosene" "$FAKE_EMPTY/kerosene.service" "$FAKE_EMPTY/dropin" \
   "$FAKE_EMPTY/kerosene-listen-check.service" "$FAKE_EMPTY/kerosene-listen-check.timer" \
-  "$FAKE_EMPTY/avahi-daemon.conf" "$FAKE_EMPTY/avahi-daemon.conf.kerosene-bak" <<< "$FAKE_EMPTY/data" >/dev/null
+  "$FAKE_EMPTY/avahi-daemon.conf" "$FAKE_EMPTY/avahi-daemon.conf.kerosene-bak" \
+  "$FAKE_EMPTY/etc-tls" <<< "$FAKE_EMPTY/data" >/dev/null
 [[ ! -e "$FAKE_EMPTY/data" ]]
 
 # 9. --upgrade migration of 1.2.x 10-install.conf (--auto-listen, --keep-listen,
