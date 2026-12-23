@@ -400,9 +400,10 @@ pub fn migrate_dir_to_system(
         // SAFETY: fd was returned by openat and is owned here.
         let mut f = unsafe { File::from_raw_fd(fd) };
         let meta = f.metadata().map_err(err)?;
-        if !meta.is_file() {
+        // The service user owns this folder and could hard-link another file into it.
+        if !meta.is_file() || meta.nlink() != 1 {
             return Err(TlsError(format!(
-                "{}/{name} is not a regular file",
+                "{}/{name} is not a regular file or has hard links",
                 old_dir.display()
             )));
         }
@@ -839,6 +840,15 @@ mod tests {
         .unwrap();
         let old_ca = fs::read(data.join("tls/ca.crt")).unwrap();
         let old_key = fs::read(data.join("tls/server.key")).unwrap();
+
+        // A hard-linked file is refused before anything is copied or removed.
+        let link = root.join("link");
+        fs::hard_link(data.join("tls/server.key"), &link).unwrap();
+        let err_link = migrate_dir_to_system(&data, &sys, 0).unwrap_err().to_string();
+        assert!(err_link.contains("hard links"), "{err_link}");
+        assert!(!sys.exists());
+        assert_eq!(fs::read(data.join("tls/server.key")).unwrap(), old_key);
+        fs::remove_file(&link).unwrap();
 
         // Migrate DATA/tls -> sys once.
         assert!(migrate_dir_to_system(&data, &sys, 0).unwrap());
