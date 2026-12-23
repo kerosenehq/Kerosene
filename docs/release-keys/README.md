@@ -23,7 +23,7 @@ compiled into it (upgrades from 1.1.0 use the OpenSSL check below, because
 1.1.0 does not have `verify-release`):
 
 ```sh
-kerosene verify-release SHA256SUMS SHA256SUMS.sig kerosene-v1.3.1-linux-x86_64.tar.gz
+kerosene verify-release SHA256SUMS SHA256SUMS.sig kerosene-v1.4.0-linux-x86_64.tar.gz
 ```
 
 ## Verifying with OpenSSL (first install)
