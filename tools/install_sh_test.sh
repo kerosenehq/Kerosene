@@ -5,6 +5,14 @@
 # backup/update/restore, and uninstall/purge safety.
 set -euo pipefail
 
+# `set -e` ignores a failing `! command`; this fails the test.
+refute() {
+  if "$@"; then
+    echo "FAIL: expected to fail: $*" >&2
+    exit 1
+  fi
+}
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 INSTALL_SH="$ROOT/dist/install.sh"
 SERVICE_UNIT="$ROOT/dist/kerosene.service"
@@ -178,7 +186,7 @@ QR="$(printf '%s\n' "$STARTUP_LOGS" | awk '
 grep -q '^Add a device: scan this code, or open https://nas.local:8443/setup#fp=aabbccdd&fb=192.168.1.20:8443$' <<< "$QR"
 grep -q 'Fallback (IP): https://192.168.1.20:8443/setup#fp=aabbccdd' <<< "$QR"
 grep -q '████████' <<< "$QR"
-! grep -q '^sandbox:' <<< "$QR"
+refute grep -q '^sandbox:' <<< "$QR"
 
 # 5. local_mdns_hostname normalization.
 printf 'nas\n' > "$MOCK_BIN/h1"
@@ -186,7 +194,7 @@ printf 'nas\n' > "$MOCK_BIN/h1"
 printf 'nas.local\n' > "$MOCK_BIN/h2"
 [[ "$(local_mdns_hostname "$MOCK_BIN/h2")" == "nas.local" ]]
 printf 'localhost\n' > "$MOCK_BIN/h3"
-! local_mdns_hostname "$MOCK_BIN/h3" >/dev/null
+refute local_mdns_hostname "$MOCK_BIN/h3" >/dev/null
 
 # 6. mDNS responder detection and avahi allow-interfaces backup/update/restore.
 MDNS_MOCK="$MOCK_BIN/mdns"
@@ -232,7 +240,7 @@ enable-wide-area=yes
 EOF
 ORIG_HASH="$(sha256sum "$AVAHI_CONF" | awk '{print $1}')"
 
-! avahi_has_allow_interface "enp3s0" "$AVAHI_CONF"
+refute avahi_has_allow_interface "enp3s0" "$AVAHI_CONF"
 : > "$MDNS_MOCK/calls.log"
 PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi configure_avahi_allow_interfaces "enp3s0" "$AVAHI_CONF" "$AVAHI_BAK"
 [[ -f "$AVAHI_BAK" ]]
@@ -264,7 +272,7 @@ sed -i '/^use-ipv4=yes$/a use-ipv6=no' "$AVAHI_CONF"
 PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi restore_avahi_config "$AVAHI_CONF" "$AVAHI_BAK" >/dev/null
 [[ ! -e "$AVAHI_BAK" ]]
 grep -q '^#allow-interfaces=eth0$' "$AVAHI_CONF"
-! grep -q '^allow-interfaces=' "$AVAHI_CONF"
+refute grep -q '^allow-interfaces=' "$AVAHI_CONF"
 grep -q '^use-ipv6=no$' "$AVAHI_CONF"
 grep -q '^enable-wide-area=no$' "$AVAHI_CONF"
 
@@ -300,7 +308,7 @@ avahi_has_allow_interface "eth0" "$AVAHI_MIN"
 sed -i '/^use-ipv4=yes$/a use-ipv6=no' "$AVAHI_MIN"
 PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=none restore_avahi_config "$AVAHI_MIN" "$AVAHI_MIN_BAK" >/dev/null
 [[ ! -e "$AVAHI_MIN_BAK" ]]
-! grep -q 'allow-interfaces=' "$AVAHI_MIN"
+refute grep -q 'allow-interfaces=' "$AVAHI_MIN"
 grep -q '^use-ipv6=no$' "$AVAHI_MIN"
 grep -q '^publish-addresses=yes$' "$AVAHI_MIN"
 
@@ -319,7 +327,7 @@ for bad in "--purge" "--uninstall --upgrade" "--browser-setup --upgrade" "--brow
 done
 
 for bad_dir in "" "/" "/var" "/var/lib" "/etc" "/home" "var/lib/kerosene" "/var/lib/kerosene/../other"; do
-  ! is_safe_purge_dir "$bad_dir"
+  refute is_safe_purge_dir "$bad_dir"
 done
 for good_dir in "/var/lib/kerosene" "/srv/kerosene-vault" "/tmp/kerosene-test-data"; do
   is_safe_purge_dir "$good_dir"
@@ -394,8 +402,8 @@ grep -q '^systemctl stop kerosene.service$' "$UNINSTALL_MOCK/state/calls.log"
 grep -q '^systemctl disable kerosene.service$' "$UNINSTALL_MOCK/state/calls.log"
 grep -q '^systemctl restart avahi-daemon.service$' "$UNINSTALL_MOCK/state/calls.log"
 grep -q '^systemctl daemon-reload$' "$UNINSTALL_MOCK/state/calls.log"
-! grep -q '^userdel ' "$UNINSTALL_MOCK/state/calls.log"
-! grep -q '^groupdel ' "$UNINSTALL_MOCK/state/calls.log"
+refute grep -q '^userdel ' "$UNINSTALL_MOCK/state/calls.log"
+refute grep -q '^groupdel ' "$UNINSTALL_MOCK/state/calls.log"
 
 # 8b. --uninstall --purge with wrong confirmation: aborts and removes nothing.
 FAKE_B="$UNINSTALL_MOCK/case_b"
@@ -516,7 +524,7 @@ OUT_MIG="$(maybe_migrate_install_dropin "$D_MIG" "yes" "$UPG_MOCK/kerosene")"
 grep -q "Switched $D_MIG/10-install.conf to automatic address detection" <<< "$OUT_MIG"
 [[ -f "$D_MIG/10-install.conf.kerosene-bak" ]]
 [[ "$(sha256sum "$D_MIG/10-install.conf.kerosene-bak" | awk '{print $1}')" == "$ORIG_MIG_HASH" ]]
-! grep -q -- '--listen' "$D_MIG/10-install.conf"
+refute grep -q -- '--listen' "$D_MIG/10-install.conf"
 grep -q '^After=tailscaled.service$' "$D_MIG/10-install.conf"
 grep -q '^Wants=tailscaled.service$' "$D_MIG/10-install.conf"
 grep -q '^ExecStartPre=+/usr/local/bin/kerosene detect-listen --port 8443 --extra \[fd7a:115c:a1e0::1\]:8443$' "$D_MIG/10-install.conf"
@@ -541,7 +549,7 @@ grep -q "Keeping explicit --listen" <<< "$OUT_KEEP"
 OUT_AUTO="$(maybe_migrate_install_dropin "$D_V12" "yes" "$UPG_MOCK/kerosene")"
 grep -q "Switched $D_V12/10-install.conf to automatic address detection" <<< "$OUT_AUTO"
 [[ -f "$D_V12/10-install.conf.kerosene-bak" ]]
-! grep -q -- '--listen' "$D_V12/10-install.conf"
+refute grep -q -- '--listen' "$D_V12/10-install.conf"
 grep -q '^ExecStart=/usr/local/bin/kerosene --data /var/lib/kerosene serve$' "$D_V12/10-install.conf"
 
 # 9c. Hand-written override.conf (from `systemctl edit`): untouched even with --auto-listen, prints hint.
@@ -598,7 +606,7 @@ use-ipv4=yes
 EOF
 printf 'mybox\n' > "$UPG_MOCK/hostname"
 PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi check_and_configure_mdns "eth0" "no" "$UPG_AVAHI" "$UPG_AVAHI_BAK" "$UPG_MOCK/hostname" >/dev/null
-! avahi_has_allow_interface "eth0" "$UPG_AVAHI"
+refute avahi_has_allow_interface "eth0" "$UPG_AVAHI"
 [[ ! -e "$UPG_AVAHI_BAK" ]]
 PATH="$MDNS_MOCK/bin:$PATH" MOCK_MDNS=avahi check_and_configure_mdns "eth0" "yes" "$UPG_AVAHI" "$UPG_AVAHI_BAK" "$UPG_MOCK/hostname" >/dev/null
 avahi_has_allow_interface "eth0" "$UPG_AVAHI"

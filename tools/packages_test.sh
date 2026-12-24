@@ -78,12 +78,27 @@ echo "== Verified packaged systemd units and sysusers.d match dist/"
 
 # Verify .deb postrm and .rpm %postun keep /etc/kerosene/tls and print the removal hint.
 grep -qF "sudo rm -rf /etc/kerosene/tls" "$DEB_INSPECT/DEBIAN/postrm"
-! grep -qE '^[[:space:]]*rm[[:space:]].*/etc/kerosene/tls' "$DEB_INSPECT/DEBIAN/postrm"
-! dpkg-deb -c "$OUT_DIR/kerosene_1.3.0-1_amd64.deb" | grep -q '/etc/kerosene/tls'
+# `set -e` ignores a failing `! command`, so these need an explicit exit.
+if grep -E '^[[:space:]]*rm[[:space:]].*/etc/kerosene/tls' "$DEB_INSPECT/DEBIAN/postrm"; then
+  echo "FAIL: .deb postrm removes /etc/kerosene/tls" >&2
+  exit 1
+fi
+DEB_FILES="$(dpkg-deb -c "$OUT_DIR/kerosene_1.3.0-1_amd64.deb")"
+if grep '/etc/kerosene/tls' <<< "$DEB_FILES"; then
+  echo "FAIL: .deb ships /etc/kerosene/tls" >&2
+  exit 1
+fi
 RPM_SCRIPTS="$(rpm -qp --scripts "$OUT_DIR/kerosene-1.3.0-1.x86_64.rpm")"
 grep -qF "sudo rm -rf /etc/kerosene/tls" <<< "$RPM_SCRIPTS"
-! grep -qE '^[[:space:]]*rm[[:space:]].*/etc/kerosene/tls' <<< "$RPM_SCRIPTS"
-! rpm -qpl "$OUT_DIR/kerosene-1.3.0-1.x86_64.rpm" | grep -q '/etc/kerosene/tls'
+if grep -E '^[[:space:]]*rm[[:space:]].*/etc/kerosene/tls' <<< "$RPM_SCRIPTS"; then
+  echo "FAIL: .rpm scripts remove /etc/kerosene/tls" >&2
+  exit 1
+fi
+RPM_FILES="$(rpm -qpl "$OUT_DIR/kerosene-1.3.0-1.x86_64.rpm")"
+if grep '/etc/kerosene/tls' <<< "$RPM_FILES"; then
+  echo "FAIL: .rpm ships /etc/kerosene/tls" >&2
+  exit 1
+fi
 echo "== Verified .deb and .rpm maintainer scripts keep /etc/kerosene/tls"
 
 # 3. Optional lintian & rpmlint checks (when tools are present).
