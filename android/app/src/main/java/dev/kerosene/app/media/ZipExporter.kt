@@ -1,7 +1,25 @@
 package dev.kerosene.app.media
 
+import android.content.ContentResolver
+import android.net.Uri
+import android.provider.DocumentsContract
 import uniffi.kerosene_mobile.MobileZipStreamInterface
 import java.io.OutputStream
+
+/**
+ * Writes the document the user picked at [uri] with [write]. The picker can
+ * return an existing file, and mode "w" may keep what lies past the new end,
+ * so "wt" truncates it first. A document left incomplete by an error is deleted.
+ */
+fun <T> writeDocument(resolver: ContentResolver, uri: Uri, write: (OutputStream) -> T): T {
+    val out = resolver.openOutputStream(uri, "wt") ?: error("Cannot open destination")
+    try {
+        return out.use(write)
+    } catch (e: Throwable) {
+        runCatching { DocumentsContract.deleteDocument(resolver, uri) }
+        throw e
+    }
+}
 
 /**
  * Streams a ZIP archive from [zip] directly into [out] without building the

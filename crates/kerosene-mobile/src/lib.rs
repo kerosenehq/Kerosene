@@ -2569,7 +2569,9 @@ impl MobileVault {
                     });
                 }
             }
-            for id in &parsed {
+            // Skips what was moved to the trash after it was selected.
+            let live = |id: &&NodeId| sess.tree.get(id).is_some_and(|e| e.is_live());
+            for id in parsed.iter().filter(live) {
                 walk(&sess.tree, id, "", &mut entries);
             }
             if entries.is_empty() {
@@ -2844,6 +2846,9 @@ impl UploadState {
 }
 
 const ZIP_CHUNK_SIZE: usize = 256 * 1024;
+/// Most that ZIP records add to a chunk after its last file data: a header
+/// with the longest possible name.
+const ZIP_CHUNK_SLACK: usize = 68 * 1024;
 
 struct ZipPlanEntry {
     path: String,
@@ -2912,7 +2917,8 @@ impl MobileZipStream {
         let Some(st) = guard.as_mut() else {
             return Ok(Vec::new());
         };
-        let mut out = Vec::new();
+        // Full size up front: growing would leave plaintext in freed memory.
+        let mut out = Vec::with_capacity(ZIP_CHUNK_SIZE + ZIP_CHUNK_SLACK);
         let res: Result<bool> = (|| {
             while out.len() < ZIP_CHUNK_SIZE {
                 if let Some(active) = st.active.as_mut() {

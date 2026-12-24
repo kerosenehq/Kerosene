@@ -52,6 +52,7 @@ import dev.kerosene.app.KeroseneApp
 import dev.kerosene.app.media.NativeMedia
 import dev.kerosene.app.media.RamFileViewerDialog
 import dev.kerosene.app.media.streamZipToOutput
+import dev.kerosene.app.media.writeDocument
 import dev.kerosene.app.ui.theme.KeroseneAmber
 import dev.kerosene.app.ui.theme.KeroseneDanger
 import dev.kerosene.app.ui.theme.KeroseneSurface
@@ -210,13 +211,13 @@ fun VaultShell(
             transferStatus = "Decrypting & saving ${item.name}…"
             val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    activity.contentResolver.openOutputStream(destUri)?.use { out ->
+                    writeDocument(activity.contentResolver, destUri) { out ->
                         val total = item.size.toLong()
                         var off = 0L
                         while (off < total) {
                             val want = minOf(256L * 1024L, total - off).toUInt()
                             val chunk = app.vault.readFileRange(item.id, off.toULong(), want)
-                            if (chunk.isEmpty()) break
+                            if (chunk.isEmpty()) error("File ended early")
                             try {
                                 out.write(chunk)
                                 off += chunk.size
@@ -225,7 +226,7 @@ fun VaultShell(
                             }
                         }
                         out.flush()
-                    } ?: error("Cannot open destination")
+                    }
                 }
             }
             transferStatus = null
@@ -256,11 +257,11 @@ fun VaultShell(
                         is PendingZipExport.Album -> app.vault.beginAlbumZip(req.albumId)
                     }
                     zip.use { stream ->
-                        activity.contentResolver.openOutputStream(destUri)?.use { out ->
+                        writeDocument(activity.contentResolver, destUri) { out ->
                             streamZipToOutput(stream, out) { done, total ->
                                 scope.launch { transferStatus = "Saving ${req.fileName} ($done / $total)…" }
                             }
-                        } ?: error("Cannot open destination")
+                        }
                     }
                 }
             }

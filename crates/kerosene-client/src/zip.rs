@@ -130,13 +130,19 @@ impl ZipWriter {
 
     fn check_name(name: &str) -> Result<()> {
         if name.is_empty()
-            || name.len() > 0xFFFF
+            || Self::stored_name(name).len() > 0xFFFF
             || name.starts_with('/')
             || name.split('/').any(|p| p == "..")
         {
             return Err(Error::Corrupt("zip entry name"));
         }
         Ok(())
+    }
+
+    /// The name as stored. Some Windows tools read a backslash as a folder
+    /// separator, so it becomes the full-width one, which looks the same.
+    fn stored_name(name: &str) -> Vec<u8> {
+        name.replace('\\', "\u{ff3c}").into_bytes()
     }
 
     /// A folder entry. `name` ends with `/`. Returns the bytes to append.
@@ -146,7 +152,7 @@ impl ZipWriter {
         }
         Self::check_name(name)?;
         let e = Entry {
-            name: name.as_bytes().to_vec(),
+            name: Self::stored_name(name),
             dir: true,
             crc: 0,
             size: 0,
@@ -167,7 +173,7 @@ impl ZipWriter {
         }
         Self::check_name(name)?;
         let e = Entry {
-            name: name.as_bytes().to_vec(),
+            name: Self::stored_name(name),
             dir: false,
             crc: 0,
             size,
@@ -386,6 +392,19 @@ print('ok')
         let mut z = ZipWriter::new();
         for bad in ["/abs", "../up", "a/../b", ""] {
             assert!(z.begin_file(bad, 0, 0).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn backslashes_are_not_separators() {
+        let mut z = ZipWriter::new();
+        let h = z.begin_file("..\\..\\evil.jpg", 0, 0).unwrap();
+        z.end_file().unwrap();
+        let end = z.finish().unwrap();
+        for bytes in [h, end] {
+            assert!(!bytes.windows(3).any(|w| w == b"..\\"));
+            let name = "..\u{ff3c}..\u{ff3c}evil.jpg".as_bytes();
+            assert!(bytes.windows(name.len()).any(|w| w == name));
         }
     }
 

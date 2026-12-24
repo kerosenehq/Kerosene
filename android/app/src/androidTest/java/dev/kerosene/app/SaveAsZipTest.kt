@@ -1,5 +1,6 @@
 package dev.kerosene.app
 
+import android.net.Uri
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
@@ -10,6 +11,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.kerosene.app.media.streamZipToOutput
+import dev.kerosene.app.media.writeDocument
 import dev.kerosene.app.security.RamThumbnailCache
 import dev.kerosene.app.ui.PhotosScreen
 import dev.kerosene.app.ui.theme.KeroseneTheme
@@ -27,6 +29,7 @@ import uniffi.kerosene_mobile.NoPointer
 import uniffi.kerosene_mobile.NodeItem
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.io.OutputStream
 import java.util.zip.CRC32
@@ -240,6 +243,19 @@ class SaveAsZipTest {
         // No cache or temporary files created.
         val cacheAfter = ctx.cacheDir.listFiles()?.map { it.name }?.toSet().orEmpty()
         assertEquals(cacheBefore, cacheAfter)
+    }
+
+    @Test
+    fun writeDocumentReplacesALongerFile() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File(ctx.filesDir, "write-document-test.bin")
+        try {
+            file.writeBytes(ByteArray(5000) { 7 })
+            writeDocument(ctx.contentResolver, Uri.fromFile(file)) { it.write(byteArrayOf(1, 2, 3)) }
+            assertArrayEquals(byteArrayOf(1, 2, 3), file.readBytes())
+        } finally {
+            file.delete()
+        }
     }
 
     @Test

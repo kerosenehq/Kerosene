@@ -1386,8 +1386,12 @@ impl Core {
             }
         }
         let ids = ids(ids_json)?;
-        for id in &ids {
+        // Skips what was moved to the trash after it was selected.
+        for id in ids.iter().filter(|id| t.get(id).is_some_and(|e| e.is_live())) {
             walk(t, id, "", &mut entries);
+        }
+        if entries.is_empty() {
+            return Err(JsError::new("not found"));
         }
         let name = match ids.as_slice() {
             [one] => t.get(one).map_or("Kerosene".to_owned(), |e| e.name().to_owned()),

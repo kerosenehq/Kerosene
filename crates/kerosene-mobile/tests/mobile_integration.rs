@@ -940,6 +940,14 @@ async fn streaming_zip_200_photos_and_album_timeline_order() {
         // Trash ids[77]: the album ZIP must omit trashed photos.
         vault.trash_nodes(vec![ids[77].clone()]).unwrap();
 
+        // So does a selection made before.
+        let zip = vault.begin_zip(ids[76..79].to_vec()).unwrap();
+        assert_eq!(zip.entry_count(), 2);
+        assert!(matches!(
+            vault.begin_zip(vec![ids[77].clone()]),
+            Err(MobileError::NotFound)
+        ));
+
         let album_zip = vault.begin_album_zip(album_id.clone()).unwrap();
         assert_eq!(album_zip.filename(), "Summer Trip.zip");
         assert_eq!(album_zip.entry_count(), 5);
