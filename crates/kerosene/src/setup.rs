@@ -199,7 +199,7 @@ pub fn run(opts: &SetupOptions) -> Result<ExitCode> {
     //     naming this host, or generate a new one and explain why.
     let (_, kerosene_gid) = lookup_kerosene_ids().ok_or("system group 'kerosene' does not exist")?;
     let required_names = required_tls_names(local_host.as_deref(), &explicit_listens, &detected_ips);
-    let gen_names = generate_tls_names(&explicit_listens, ts_listen, &detected_ips);
+    let gen_names = generate_tls_names(&required_names, &explicit_listens, ts_listen, &detected_ips);
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
@@ -449,12 +449,17 @@ fn required_tls_names(
     req
 }
 
+/// Names for a new certificate. Includes every required one: the name in
+/// `/etc/hostname` can differ from the kernel's, and a certificate without it
+/// would be replaced on every setup.
 fn generate_tls_names(
+    required: &[String],
     explicit_listens: &[SocketAddr],
     ts_listen: Option<SocketAddr>,
     detected_ips: &[IpAddr],
 ) -> Vec<String> {
     let mut names = kerosene_server::tls::default_names();
+    names.extend(required.iter().cloned());
     for addr in explicit_listens.iter().chain(ts_listen.iter()) {
         let ip = addr.ip().to_string();
         if !names.contains(&ip) {
@@ -1496,6 +1501,17 @@ listening on https://127.0.0.1:8443
         fs::create_dir_all(&data).unwrap();
         let reused = prepare_system_tls(&data, &sys, 0, &["nas.local".into()], &cert_names, now).unwrap();
         assert_eq!(reused, TlsSetupAction::Reused(fp1.clone()));
+
+        // A host whose /etc/hostname differs from the kernel's name keeps its CA too.
+        let required = required_tls_names(Some("only-in-etc-hostname.local"), &[], &[]);
+        let names = generate_tls_names(&required, &[], None, &[]);
+        let other = d.join("other/tls");
+        let first = prepare_system_tls(&data, &other, 0, &required, &names, now).unwrap();
+        let TlsSetupAction::Created(fp) = first else {
+            panic!("expected Created, got {first:?}");
+        };
+        let again = prepare_system_tls(&data, &other, 0, &required, &names, now).unwrap();
+        assert_eq!(again, TlsSetupAction::Reused(fp));
 
         // 3. Reinstall after hostname change replaces and reports why.
         let new_gen = vec!["localhost".into(), "renamed.local".into(), "192.168.1.20".into()];

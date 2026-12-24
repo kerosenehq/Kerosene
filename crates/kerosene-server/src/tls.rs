@@ -39,8 +39,12 @@ pub const SYSTEM_TLS_DIR: &str = "/etc/kerosene/tls";
 /// Default vault data directory for the systemd service.
 pub const DEFAULT_SYSTEM_DATA_DIR: &str = "/var/lib/kerosene";
 
-/// Required files in a Kerosene TLS directory.
-const TLS_FILE_NAMES: [&str; 4] = ["ca.crt", "server.crt", "server.key", "names.txt"];
+/// Required files in a Kerosene TLS directory. `ca.crt` comes last: the
+/// migration writes them in this order.
+const TLS_FILE_NAMES: [&str; 4] = ["server.key", "server.crt", "names.txt", "ca.crt"];
+
+/// Largest file migrated from `DATA/tls`; certificates and keys take a few KiB.
+const MAX_TLS_FILE: u64 = 1 << 20;
 
 /// Paths of the files in a TLS directory (`/etc/kerosene/tls/` or `<data>/tls/`).
 pub struct TlsPaths {
@@ -77,8 +81,12 @@ impl TlsPaths {
     }
 }
 
+fn has_all_files(dir: &Path) -> bool {
+    TLS_FILE_NAMES.iter().all(|name| dir.join(name).is_file())
+}
+
 /// Resolves the TLS directory for `data_dir`: prefers `/etc/kerosene/tls` when
-/// present (unless `data_dir` is a non-system vault with its own `tls/ca.crt`),
+/// complete (unless `data_dir` is a non-system vault with its own `tls/ca.crt`),
 /// falling back to `DATA/tls`.
 pub fn resolve_dir(data_dir: &Path) -> PathBuf {
     resolve_dir_with(data_dir, Path::new(SYSTEM_TLS_DIR))
@@ -87,7 +95,9 @@ pub fn resolve_dir(data_dir: &Path) -> PathBuf {
 /// Testable version of [`resolve_dir`] with an explicit system TLS path.
 pub fn resolve_dir_with(data_dir: &Path, system_tls_dir: &Path) -> PathBuf {
     let data_tls = data_dir.join("tls");
-    let sys_has_cert = system_tls_dir.join("ca.crt").exists();
+    // An interrupted migration leaves only some of the files there, and
+    // DATA/tls still whole.
+    let sys_has_cert = has_all_files(system_tls_dir);
     let data_has_cert = data_tls.join("ca.crt").exists();
     if sys_has_cert && (!data_has_cert || data_dir == Path::new(DEFAULT_SYSTEM_DATA_DIR)) {
         system_tls_dir.to_path_buf()
@@ -362,7 +372,8 @@ pub fn ensure_system_perms(tls_dir: &Path, group_gid: u32) -> Result<(), TlsErro
 
 /// Migrates a 1.3.x `DATA/tls` directory into `system_tls_dir` once: copies all
 /// four files without following symlinks, verifies the copied bytes and TLS
-/// config, and only then removes the old files in `DATA/tls`.
+/// config, and only then removes the old files in `DATA/tls`. If it is
+/// interrupted, `DATA/tls` stays in use and the next call starts over.
 /// Returns `Ok(true)` if a migration happened, `Ok(false)` if not needed.
 pub fn migrate_dir_to_system(
     data_dir: &Path,
@@ -370,7 +381,7 @@ pub fn migrate_dir_to_system(
     group_gid: u32,
 ) -> Result<bool, TlsError> {
     let old_dir = data_dir.join("tls");
-    if system_tls_dir.join("ca.crt").exists() || !old_dir.join("ca.crt").exists() {
+    if has_all_files(system_tls_dir) || !old_dir.join("ca.crt").exists() {
         return Ok(false);
     }
     let old_fd = OpenOptions::new()
@@ -382,12 +393,13 @@ pub fn migrate_dir_to_system(
     let mut copies: Vec<(&str, Vec<u8>, u32)> = Vec::with_capacity(TLS_FILE_NAMES.len());
     for name in TLS_FILE_NAMES {
         let c = CString::new(name).map_err(err)?;
+        // O_NONBLOCK: opening a named pipe put there would wait forever.
         // SAFETY: old_fd is an open directory descriptor and c is NUL-terminated.
         let fd = unsafe {
             libc::openat(
                 old_fd.as_raw_fd(),
                 c.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
         if fd < 0 {
@@ -398,7 +410,7 @@ pub fn migrate_dir_to_system(
             )));
         }
         // SAFETY: fd was returned by openat and is owned here.
-        let mut f = unsafe { File::from_raw_fd(fd) };
+        let f = unsafe { File::from_raw_fd(fd) };
         let meta = f.metadata().map_err(err)?;
         // The service user owns this folder and could hard-link another file into it.
         if !meta.is_file() || meta.nlink() != 1 {
@@ -408,18 +420,23 @@ pub fn migrate_dir_to_system(
             )));
         }
         let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes).map_err(err)?;
+        f.take(MAX_TLS_FILE + 1).read_to_end(&mut bytes).map_err(err)?;
+        if bytes.len() as u64 > MAX_TLS_FILE {
+            return Err(TlsError(format!("{}/{name} is too large", old_dir.display())));
+        }
         let mode = if name == "server.key" { 0o640 } else { 0o644 };
         copies.push((name, bytes, mode));
     }
 
+    // Each write is atomic and fsynced. Every copy is checked before the last
+    // file, ca.crt, makes the new directory the one in use.
     let owner = ensure_system_tls_dir(system_tls_dir, group_gid)?;
     for (name, bytes, mode) in &copies {
+        if *name == "ca.crt" {
+            server_config_in_dir(system_tls_dir)?;
+            CertificateDer::from_pem_slice(bytes).map_err(err)?;
+        }
         write_file(system_tls_dir, name, bytes, *mode, owner)?;
-    }
-
-    // Verify every copied file byte-for-byte and confirm the certificate/key load.
-    for (name, bytes, _) in &copies {
         let read_back = fs::read(system_tls_dir.join(name)).map_err(err)?;
         if read_back != *bytes {
             return Err(TlsError(format!(
@@ -428,7 +445,6 @@ pub fn migrate_dir_to_system(
             )));
         }
     }
-    server_config_in_dir(system_tls_dir)?;
     ca_fingerprint_in_dir(system_tls_dir)?;
 
     // Copy verified: remove old files through old_fd (no symlink races) and clean up old_dir.
@@ -824,6 +840,35 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Stops the migration at each file in turn, as a crash or a full disk
+    /// would: DATA/tls stays in use, and the next run finishes with the same CA.
+    #[test]
+    fn interrupted_migration_keeps_the_ca() {
+        let mut rnd = [0u8; 8];
+        getrandom_fill(&mut rnd);
+        let root = std::env::temp_dir().join(format!("kerosene-tls-int-{}", hex(&rnd)));
+        for blocked in TLS_FILE_NAMES {
+            let data = root.join(blocked).join("data");
+            let sys = root.join(blocked).join("etc/kerosene/tls");
+            fs::create_dir_all(&data).unwrap();
+            let fp = generate(&data, &["localhost".into(), "nas.local".into()]).unwrap();
+
+            // A rename onto a directory that is not empty fails.
+            fs::create_dir_all(sys.join(blocked).join("x")).unwrap();
+            migrate_dir_to_system(&data, &sys, 0).unwrap_err();
+            fs::remove_dir_all(sys.join(blocked)).unwrap();
+
+            assert_eq!(resolve_dir_with(&data, &sys), data.join("tls"), "{blocked}");
+            server_config_in_dir(&data.join("tls")).unwrap();
+            assert!(migrate_dir_to_system(&data, &sys, 0).unwrap(), "{blocked}");
+            assert_eq!(resolve_dir_with(&data, &sys), sys);
+            let now = OffsetDateTime::now_utc().unix_timestamp();
+            assert_eq!(check_reusable(&sys, &["nas.local".into()], now).unwrap(), fp);
+            assert!(!data.join("tls").exists());
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn generate_system_migrate_and_reusable_checks() {
         let mut rnd = [0u8; 8];
@@ -849,6 +894,25 @@ mod tests {
         assert!(!sys.exists());
         assert_eq!(fs::read(data.join("tls/server.key")).unwrap(), old_key);
         fs::remove_file(&link).unwrap();
+
+        // A named pipe or a huge file is refused, not waited for or read.
+        let names = data.join("tls/names.txt");
+        let old_names = fs::read(&names).unwrap();
+        fs::remove_file(&names).unwrap();
+        let c = CString::new(names.to_str().unwrap()).unwrap();
+        // SAFETY: c is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (d, s) = (data.clone(), sys.clone());
+        std::thread::spawn(move || tx.send(migrate_dir_to_system(&d, &s, 0).unwrap_err().to_string()));
+        let err_pipe = rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+        assert!(err_pipe.contains("not a regular file"), "{err_pipe}");
+        fs::remove_file(&names).unwrap();
+        File::create(&names).unwrap().set_len(1 << 30).unwrap();
+        let err_big = migrate_dir_to_system(&data, &sys, 0).unwrap_err().to_string();
+        assert!(err_big.contains("too large"), "{err_big}");
+        assert!(!sys.exists());
+        fs::write(&names, old_names).unwrap();
 
         // Migrate DATA/tls -> sys once.
         assert!(migrate_dir_to_system(&data, &sys, 0).unwrap());
