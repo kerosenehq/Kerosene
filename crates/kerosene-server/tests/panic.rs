@@ -545,3 +545,55 @@ async fn revoke_clears_block_and_session_lock_logs_panic() {
 
     let _ = std::fs::remove_dir_all(&f.dir);
 }
+
+/// A device can prove itself just before a panic blocks it: its unlock must
+/// not finish.
+#[tokio::test]
+async fn a_device_blocked_after_its_proof_cannot_open() {
+    let f = init("blocked-proof");
+    let (state, app) = new_app(&f.dir);
+    let (st, v) = post_json(
+        &app,
+        "/api/unlock/device/challenge",
+        None,
+        &json!({ "device_id": f.b.device_id().to_string() }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ch: [u8; 32] = b64::decode(v["challenge"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let sig = f.b.sign_unlock_challenge(&f.vault_id, &ch).unwrap();
+    let proof = json!({
+        "device_id": f.b.device_id().to_string(),
+        "challenge": b64::encode(&ch),
+        "signature": b64::encode(&sig.to_bytes()),
+    });
+    let (st, headers, _) = send(
+        &app,
+        "POST",
+        "/api/unlock/device",
+        None,
+        proof.to_string().into_bytes(),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cookie = cookie_from(&headers).unwrap();
+
+    kerosene_vault::add_blocked(&f.dir, f.b.device_id()).unwrap();
+    let (st, _, _) = send(
+        &app,
+        "POST",
+        "/api/unlock/key",
+        Some(&cookie),
+        f.keys.server_key().unwrap().as_slice().to_vec(),
+        Some("application/octet-stream"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert!(state.unlocked().is_none());
+
+    let _ = std::fs::remove_dir_all(&f.dir);
+}

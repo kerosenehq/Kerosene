@@ -101,12 +101,13 @@ impl Default for LiveUpload {
 }
 
 /// Opens the index. After a lock, a request still finishing keeps the old one
-/// open, and closing it syncs the disk: a quick unlock waits for that.
-fn open_store(dir: &Path, key: &[u8]) -> kerosene_vault::Result<Store> {
+/// open, and closing it syncs the disk: a quick unlock waits for that, while
+/// `wanted`.
+fn open_store(dir: &Path, key: &[u8], wanted: impl Fn() -> bool) -> kerosene_vault::Result<Store> {
     let give_up = Instant::now() + CLOSE_WAIT;
     loop {
         match Store::open(dir, key) {
-            Err(kerosene_vault::Error::Busy) if Instant::now() < give_up => {
+            Err(kerosene_vault::Error::Busy) if Instant::now() < give_up && wanted() => {
                 std::thread::sleep(Duration::from_millis(50));
             }
             opened => return opened,
@@ -521,6 +522,11 @@ impl AppState {
         self.0.unlocked.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// True while the session, proven or full, has not been ended.
+    fn session_exists(&self, h: &[u8; 32]) -> bool {
+        self.0.sessions.lock().unwrap().contains_key(h)
+    }
+
     /// True if `token` is a full session.
     pub fn has_session(&self, token: &str) -> bool {
         matches!(
@@ -919,27 +925,34 @@ impl AppState {
     }
 
     /// Step 2: a proven session sends `K_server`. The first opens the
-    /// index; later ones must match it. The session becomes full.
+    /// index; later ones must match it. The session becomes full, unless a
+    /// lock, a panic or a revocation ended it in the meantime.
     pub async fn open(&self, token: &str, key: SecretBuf) -> Result<(), UnlockError> {
         let h = token_hash(token);
         let method = match self.0.sessions.lock().unwrap().get(&h) {
             Some(Session::Proven { since, method }) if since.elapsed() < PROVEN_FOR => *method,
             _ => return Err(UnlockError::NotProven),
         };
+        let ended = UnlockError::Refused("locked again during the unlock");
         let mut limiter = self.0.limiter.lock().await;
-        match self.unlocked() {
+        let opened = match self.unlocked() {
             Some(u) => {
                 if !u.store.lock().unwrap().key_matches(key.as_slice()) {
                     self.backoff(&mut limiter).await;
                     self.record_failed_unlock();
                     return Err(UnlockError::WrongKey);
                 }
+                None
             }
             None => {
-                let dir = self.0.config.data_dir.clone();
-                let opened = tokio::task::spawn_blocking(move || open_store(&dir, key.as_slice()))
-                    .await
-                    .map_err(|e| UnlockError::Other(e.to_string()))?;
+                let state = self.clone();
+                let opened = tokio::task::spawn_blocking(move || {
+                    open_store(&state.0.config.data_dir, key.as_slice(), || {
+                        state.session_exists(&h)
+                    })
+                })
+                .await
+                .map_err(|e| UnlockError::Other(e.to_string()))?;
                 let store = match opened {
                     Ok(s) => s,
                     Err(kerosene_vault::Error::WrongIndexKey) => {
@@ -947,26 +960,49 @@ impl AppState {
                         self.record_failed_unlock();
                         return Err(UnlockError::WrongKey);
                     }
+                    Err(_) if !self.session_exists(&h) => return Err(ended),
                     Err(e) => return Err(UnlockError::Other(e.to_string())),
                 };
-                *self.0.unlocked.write().unwrap() = Some(Arc::new(Unlocked {
+                Some(Arc::new(Unlocked {
                     store: Mutex::new(store),
                     uploads: Mutex::new(HashMap::new()),
                     closing: AtomicBool::new(false),
-                }));
+                }))
             }
-        }
-        drop(limiter);
+        };
         let mut secret = Zeroizing::new([0u8; 32]);
         rand_core::Rng::fill_bytes(&mut kerosene_vault::os_rng(), &mut secret[..]);
-        self.0.sessions.lock().unwrap().insert(
-            h,
-            Session::Full {
-                secret,
-                device_id: method.device_id(),
-            },
-        );
-        self.0.drop_paused.store(false, Ordering::SeqCst);
+        {
+            // A lock ends the sessions before it closes the vault. Under the
+            // same mutex, it comes either before this and refuses the unlock,
+            // or after it and closes the vault again.
+            let mut sessions = self.0.sessions.lock().unwrap();
+            if !sessions.contains_key(&h) {
+                return Err(ended);
+            }
+            // The device may have proven itself just before a panic blocked it.
+            if let Some(id) = method.device_id()
+                && self
+                    .blocked()
+                    .map_err(|e| UnlockError::Other(e.to_string()))?
+                    .contains(&id)
+            {
+                sessions.remove(&h);
+                return Err(UnlockError::BadCredentials);
+            }
+            if let Some(opened) = opened {
+                *self.0.unlocked.write().unwrap() = Some(opened);
+            }
+            sessions.insert(
+                h,
+                Session::Full {
+                    secret,
+                    device_id: method.device_id(),
+                },
+            );
+            self.0.drop_paused.store(false, Ordering::SeqCst);
+        }
+        drop(limiter);
         self.touch();
         // Flush any coalesced failed attempts together with the unlock, in
         // one drop item, so the unlocking client sees the exact count.
@@ -1132,7 +1168,12 @@ impl AppState {
     fn panic_lock(&self, entries: &[LogEntry]) {
         // Lock first and immediately kill all drop-upload sessions and pause new
         // drop uploads until a key holder unlocks the vault again.
-        self.0.drop_paused.store(true, Ordering::SeqCst);
+        {
+            // Under this mutex, a finishing unlock cannot lift the pause again.
+            let mut sessions = self.0.sessions.lock().unwrap();
+            self.0.drop_paused.store(true, Ordering::SeqCst);
+            sessions.clear();
+        }
         self.0.drop_sessions.lock().unwrap().clear();
         self.0.drop_challenges.lock().unwrap().clear();
         self.lock_with_reason(lock_reason::PANIC);
@@ -1166,10 +1207,14 @@ impl AppState {
 
     /// Locks with an explicit reason code (`lock_reason::*` in FORMAT.md section 16.4).
     pub fn lock_with_reason(&self, reason: u64) {
-        self.0.sessions.lock().unwrap().clear();
+        let unlocked = {
+            // One step, as in `open`: no unlock can finish in between.
+            let mut sessions = self.0.sessions.lock().unwrap();
+            sessions.clear();
+            self.0.unlocked.write().unwrap().take()
+        };
         self.0.challenges.lock().unwrap().clear();
         let _ = self.0.events.send(r#"{"kind":"locked"}"#.to_owned());
-        let unlocked = self.0.unlocked.write().unwrap().take();
         if let Some(unlocked) = unlocked {
             unlocked.closing.store(true, Ordering::SeqCst);
             let live: Vec<_> = unlocked.uploads.lock().unwrap().drain().collect();

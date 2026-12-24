@@ -814,6 +814,56 @@ async fn unlock_waits_for_the_locked_vault_to_close() {
     std::fs::remove_dir_all(&t.dir).unwrap();
 }
 
+/// A panic while an unlock waits for the old vault to close wins: the unlock
+/// is refused at once, also when the old vault closes right after the panic.
+#[tokio::test]
+async fn panic_ends_a_waiting_unlock() {
+    for closes in [true, false] {
+        let t = T::new("panic-relock");
+        let mut c = t.client();
+        assert_eq!(c.unlock(PW).await, StatusCode::OK);
+        let server_key = c.keys.as_ref().unwrap().server_key().unwrap();
+        let header = kerosene_vault::read_header(&t.dir).unwrap();
+        let pk = header
+            .public_params()
+            .unwrap()
+            .derive(&Password::new(PW).unwrap())
+            .unwrap();
+        let mut request = t.state.unlocked();
+        assert_eq!(c.json("POST", "/api/lock", None).await.0, StatusCode::OK);
+        let (s, h, _) = c
+            .raw(
+                "POST",
+                "/api/unlock/proof?target=password",
+                pk.auth_key().unwrap().as_slice(),
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK);
+        c.take_cookie(&h);
+
+        let state = t.state.clone();
+        let panic = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            state.panic_local(None);
+            if closes {
+                request = None;
+            }
+            (request, std::time::Instant::now())
+        });
+        let (s, _, _) = c.raw("POST", "/api/unlock/key", server_key.as_slice()).await;
+        let (request, panicked) = panic.join().unwrap();
+        assert_eq!(s, StatusCode::CONFLICT, "closes: {closes}");
+        assert!(panicked.elapsed() < Duration::from_secs(5), "closes: {closes}");
+        assert!(t.state.unlocked().is_none());
+        let (s, _) = c.json("GET", "/api/records?since=0", None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+        drop(request);
+        assert_eq!(c.unlock(PW).await, StatusCode::OK);
+        std::fs::remove_dir_all(&t.dir).unwrap();
+    }
+}
+
 /// Adding a device: the CA certificate is public, the setup links are not.
 #[tokio::test]
 async fn device_setup_links_and_ca_download() {
