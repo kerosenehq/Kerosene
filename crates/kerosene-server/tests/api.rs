@@ -796,6 +796,24 @@ async fn header_upload_changes_the_password() {
     assert_eq!(c.unlock("new one").await, StatusCode::OK);
 }
 
+/// A request that is still finishing keeps the locked vault open: an unlock
+/// right after the lock waits for it.
+#[tokio::test]
+async fn unlock_waits_for_the_locked_vault_to_close() {
+    let t = T::new("relock");
+    let mut c = t.client();
+    assert_eq!(c.unlock(PW).await, StatusCode::OK);
+    let request = t.state.unlocked().unwrap();
+    assert_eq!(c.json("POST", "/api/lock", None).await.0, StatusCode::OK);
+    let finish = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        drop(request);
+    });
+    assert_eq!(c.unlock(PW).await, StatusCode::OK);
+    finish.join().unwrap();
+    std::fs::remove_dir_all(&t.dir).unwrap();
+}
+
 /// Adding a device: the CA certificate is public, the setup links are not.
 #[tokio::test]
 async fn device_setup_links_and_ca_download() {

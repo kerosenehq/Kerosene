@@ -9,7 +9,7 @@
 //! and every secret.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -96,6 +96,20 @@ impl Default for LiveUpload {
             writer: None,
             checkpointed: 0,
             checkpointed_at: Instant::now(),
+        }
+    }
+}
+
+/// Opens the index. After a lock, a request still finishing keeps the old one
+/// open, and closing it syncs the disk: a quick unlock waits for that.
+fn open_store(dir: &Path, key: &[u8]) -> kerosene_vault::Result<Store> {
+    let give_up = Instant::now() + CLOSE_WAIT;
+    loop {
+        match Store::open(dir, key) {
+            Err(kerosene_vault::Error::Busy) if Instant::now() < give_up => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            opened => return opened,
         }
     }
 }
@@ -194,6 +208,8 @@ struct PendingChallenge {
 
 /// A proven session must send `K_server` within this time.
 const PROVEN_FOR: Duration = Duration::from_secs(120);
+/// An unlock waits this long for a locked vault to finish closing.
+const CLOSE_WAIT: Duration = Duration::from_secs(10);
 /// A device unlock challenge expires after this time.
 const CHALLENGE_FOR: Duration = Duration::from_secs(30);
 /// Maximum concurrent pending device challenges in RAM.
@@ -921,7 +937,7 @@ impl AppState {
             }
             None => {
                 let dir = self.0.config.data_dir.clone();
-                let opened = tokio::task::spawn_blocking(move || Store::open(&dir, key.as_slice()))
+                let opened = tokio::task::spawn_blocking(move || open_store(&dir, key.as_slice()))
                     .await
                     .map_err(|e| UnlockError::Other(e.to_string()))?;
                 let store = match opened {
