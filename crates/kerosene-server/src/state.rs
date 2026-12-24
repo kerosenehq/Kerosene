@@ -980,15 +980,16 @@ impl AppState {
             if !sessions.contains_key(&h) {
                 return Err(ended);
             }
-            // The device may have proven itself just before a panic blocked it.
-            if let Some(id) = method.device_id()
-                && self
-                    .blocked()
-                    .map_err(|e| UnlockError::Other(e.to_string()))?
-                    .contains(&id)
-            {
-                sessions.remove(&h);
-                return Err(UnlockError::BadCredentials);
+            // The device may have proven itself just before it was revoked or
+            // a panic blocked it. The header file, not the store: a revocation
+            // holds the store while it writes.
+            if let Some(id) = method.device_id() {
+                let other = |e: kerosene_vault::Error| UnlockError::Other(e.to_string());
+                let header = kerosene_vault::read_header(&self.0.config.data_dir).map_err(other)?;
+                if !header.has_device_slot(&id) || self.blocked().map_err(other)?.contains(&id) {
+                    sessions.remove(&h);
+                    return Err(UnlockError::BadCredentials);
+                }
             }
             if let Some(opened) = opened {
                 *self.0.unlocked.write().unwrap() = Some(opened);

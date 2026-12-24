@@ -546,17 +546,14 @@ async fn revoke_clears_block_and_session_lock_logs_panic() {
     let _ = std::fs::remove_dir_all(&f.dir);
 }
 
-/// A device can prove itself just before a panic blocks it: its unlock must
-/// not finish.
-#[tokio::test]
-async fn a_device_blocked_after_its_proof_cannot_open() {
-    let f = init("blocked-proof");
-    let (state, app) = new_app(&f.dir);
+/// The first unlock step of a device; returns its session cookie.
+async fn device_proof(app: &axum::Router, f: &Fixture, dev: &DeviceKeyPair) -> String {
+    let id = dev.device_id().to_string();
     let (st, v) = post_json(
-        &app,
+        app,
         "/api/unlock/device/challenge",
         None,
-        &json!({ "device_id": f.b.device_id().to_string() }),
+        &json!({ "device_id": id }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -564,14 +561,14 @@ async fn a_device_blocked_after_its_proof_cannot_open() {
         .unwrap()
         .try_into()
         .unwrap();
-    let sig = f.b.sign_unlock_challenge(&f.vault_id, &ch).unwrap();
+    let sig = dev.sign_unlock_challenge(&f.vault_id, &ch).unwrap();
     let proof = json!({
-        "device_id": f.b.device_id().to_string(),
+        "device_id": id,
         "challenge": b64::encode(&ch),
         "signature": b64::encode(&sig.to_bytes()),
     });
     let (st, headers, _) = send(
-        &app,
+        app,
         "POST",
         "/api/unlock/device",
         None,
@@ -580,20 +577,126 @@ async fn a_device_blocked_after_its_proof_cannot_open() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let cookie = cookie_from(&headers).unwrap();
+    cookie_from(&headers).unwrap()
+}
 
+/// The second unlock step.
+async fn send_key(app: &axum::Router, f: &Fixture, cookie: &str) -> StatusCode {
+    let key = f.keys.server_key().unwrap().as_slice().to_vec();
+    let octets = Some("application/octet-stream");
+    send(app, "POST", "/api/unlock/key", Some(cookie), key, octets)
+        .await
+        .0
+}
+
+/// A device can prove itself just before a panic blocks it or it is revoked:
+/// its unlock must not finish.
+#[tokio::test]
+async fn a_device_blocked_or_revoked_after_its_proof_cannot_open() {
+    let f = init("blocked-proof");
+    let (state, app) = new_app(&f.dir);
+    let cookie = device_proof(&app, &f, &f.b).await;
     kerosene_vault::add_blocked(&f.dir, f.b.device_id()).unwrap();
-    let (st, _, _) = send(
-        &app,
-        "POST",
-        "/api/unlock/key",
-        Some(&cookie),
-        f.keys.server_key().unwrap().as_slice().to_vec(),
-        Some("application/octet-stream"),
-    )
-    .await;
-    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(send_key(&app, &f, &cookie).await, StatusCode::UNAUTHORIZED);
     assert!(state.unlocked().is_none());
+
+    let cookie = device_proof(&app, &f, &f.a).await;
+    {
+        let opts = OpenOptions {
+            seen_dir: None,
+            enforce_kdf_floor: false,
+            accept_older_state: false,
+        };
+        let pw = Password::new(PW).unwrap();
+        let mut v = Vault::open(&f.dir, kerosene_vault::Unlock::Password(&pw), &opts).unwrap();
+        assert!(v.revoke_device(&f.a.device_id()).unwrap().0);
+    }
+    assert_eq!(send_key(&app, &f, &cookie).await, StatusCode::UNAUTHORIZED);
+    assert!(state.unlocked().is_none());
+
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+/// The admin's connection drops while the server writes a revocation: the
+/// sessions of the device end all the same.
+#[tokio::test]
+async fn revocation_ends_sessions_without_the_client() {
+    let f = init("revoke-gone");
+    let (state, app) = new_app(&f.dir);
+    let admin = unlock(&app, &f).await;
+    let device = device_proof(&app, &f, &f.b).await;
+    assert_eq!(send_key(&app, &f, &device).await, StatusCode::OK);
+
+    let mut header = kerosene_vault::read_header(&f.dir).unwrap();
+    let sealed = kerosene_vault::read_roster(&f.dir).unwrap().unwrap();
+    let mut roster = f
+        .keys
+        .open_roster(&sealed, &header.roster_digest().unwrap())
+        .unwrap();
+    assert!(roster.remove(&f.b.device_id()));
+    roster.version += 1;
+    header.remove_device_slot(&f.keys, &f.b.device_id()).unwrap();
+    let (sealed, digest) = f.keys.seal_roster(&mut os_rng(), &roster).unwrap();
+    header.set_roster_digest(&f.keys, digest).unwrap();
+    let auth: Vec<Value> = kerosene_vault::DeviceAuthEntry::from_roster(&roster)
+        .into_iter()
+        .map(|e| {
+            json!({
+                "device_id": e.device_id.to_string(),
+                "role": e.role as u8,
+                "pk_ed": b64::encode(&e.pk_ed),
+                "pk_mldsa": b64::encode(&e.pk_mldsa[..]),
+            })
+        })
+        .collect();
+    let body = json!({
+        "header": b64::encode(header.to_bytes().as_bytes()),
+        "roster": b64::encode(sealed.as_bytes()),
+        "auth": auth,
+        "target": "password",
+        "auth_proof": b64::encode(&f.auth),
+    });
+
+    // Another request holds the store, so the write starts only after the
+    // client has gone: dropping the request is what the server does then.
+    let unlocked = state.unlocked().unwrap();
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _store = unlocked.store.lock().unwrap();
+        held.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    holding.recv().unwrap();
+    let request = send(
+        &app,
+        "PUT",
+        "/api/devices/roster",
+        Some(&admin),
+        body.to_string().into_bytes(),
+        Some("application/json"),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), request)
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    holder.join().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let revoked = !kerosene_vault::read_header(&f.dir)
+            .unwrap()
+            .has_device_slot(&f.b.device_id());
+        let records = "/api/records.bin?since=0";
+        let (st, _, _) = send(&app, "GET", records, Some(&device), Vec::new(), None).await;
+        if revoked && st == StatusCode::UNAUTHORIZED {
+            break;
+        }
+        assert!(Instant::now() < deadline, "revoked: {revoked}, session: {st}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     let _ = std::fs::remove_dir_all(&f.dir);
 }

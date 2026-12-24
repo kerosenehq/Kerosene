@@ -1282,12 +1282,16 @@ pub async fn put_devices_roster(
     }
     let u2 = Arc::clone(&u);
     let removed = tokio::task::spawn_blocking(move || {
-        let mut store = u2.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.replace_devices(&header, &roster, &auth_entries, t, proof.as_slice())
+        let removed = {
+            let mut store = u2.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.replace_devices(&header, &roster, &auth_entries, t, proof.as_slice())?
+        };
+        // In this task, so it also happens when the client has gone away.
+        state.revoke_device_sessions(&removed);
+        Ok::<_, kerosene_vault::Error>(removed)
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))??;
-    state.revoke_device_sessions(&removed);
     let revoked_hex: Vec<String> = removed.iter().map(ToString::to_string).collect();
     Ok(Json(json!({ "ok": true, "revoked": revoked_hex })))
 }
