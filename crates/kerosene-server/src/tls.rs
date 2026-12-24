@@ -373,7 +373,8 @@ pub fn ensure_system_perms(tls_dir: &Path, group_gid: u32) -> Result<(), TlsErro
 /// Migrates a 1.3.x `DATA/tls` directory into `system_tls_dir` once: copies all
 /// four files without following symlinks, verifies the copied bytes and TLS
 /// config, and only then removes the old files in `DATA/tls`. If it is
-/// interrupted, `DATA/tls` stays in use and the next call starts over.
+/// interrupted, `DATA/tls` stays in use until the copy is complete, and the
+/// next call starts over or finishes the removal.
 /// Returns `Ok(true)` if a migration happened, `Ok(false)` if not needed.
 pub fn migrate_dir_to_system(
     data_dir: &Path,
@@ -381,7 +382,11 @@ pub fn migrate_dir_to_system(
     group_gid: u32,
 ) -> Result<bool, TlsError> {
     let old_dir = data_dir.join("tls");
-    if has_all_files(system_tls_dir) || !old_dir.join("ca.crt").exists() {
+    if has_all_files(system_tls_dir) {
+        remove_migrated_leftovers(&old_dir, system_tls_dir)?;
+        return Ok(false);
+    }
+    if !old_dir.join("ca.crt").exists() {
         return Ok(false);
     }
     let old_fd = OpenOptions::new()
@@ -392,38 +397,8 @@ pub fn migrate_dir_to_system(
 
     let mut copies: Vec<(&str, Vec<u8>, u32)> = Vec::with_capacity(TLS_FILE_NAMES.len());
     for name in TLS_FILE_NAMES {
-        let c = CString::new(name).map_err(err)?;
-        // O_NONBLOCK: opening a named pipe put there would wait forever.
-        // SAFETY: old_fd is an open directory descriptor and c is NUL-terminated.
-        let fd = unsafe {
-            libc::openat(
-                old_fd.as_raw_fd(),
-                c.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(TlsError(format!(
-                "cannot read {}/{name}: {}",
-                old_dir.display(),
-                io::Error::last_os_error()
-            )));
-        }
-        // SAFETY: fd was returned by openat and is owned here.
-        let f = unsafe { File::from_raw_fd(fd) };
-        let meta = f.metadata().map_err(err)?;
-        // The service user owns this folder and could hard-link another file into it.
-        if !meta.is_file() || meta.nlink() != 1 {
-            return Err(TlsError(format!(
-                "{}/{name} is not a regular file or has hard links",
-                old_dir.display()
-            )));
-        }
-        let mut bytes = Vec::new();
-        f.take(MAX_TLS_FILE + 1).read_to_end(&mut bytes).map_err(err)?;
-        if bytes.len() as u64 > MAX_TLS_FILE {
-            return Err(TlsError(format!("{}/{name} is too large", old_dir.display())));
-        }
+        let bytes = read_old_file(&old_fd, name)
+            .map_err(|e| TlsError(format!("cannot read {}/{name}: {e}", old_dir.display())))?;
         let mode = if name == "server.key" { 0o640 } else { 0o644 };
         copies.push((name, bytes, mode));
     }
@@ -447,17 +422,89 @@ pub fn migrate_dir_to_system(
     }
     ca_fingerprint_in_dir(system_tls_dir)?;
 
-    // Copy verified: remove old files through old_fd (no symlink races) and clean up old_dir.
-    for (name, _, _) in &copies {
+    remove_old_files(old_fd, &old_dir)?;
+    Ok(true)
+}
+
+/// Reads one file of `DATA/tls`, which the service user controls, as root.
+fn read_old_file(old_fd: &File, name: &str) -> io::Result<Vec<u8>> {
+    let c = CString::new(name)?;
+    // O_NONBLOCK: opening a named pipe put there would wait forever.
+    // SAFETY: old_fd is an open directory descriptor and c is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            old_fd.as_raw_fd(),
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fd was returned by openat and is owned here.
+    let f = unsafe { File::from_raw_fd(fd) };
+    let meta = f.metadata()?;
+    // The service user could hard-link another file into the folder.
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::other("not a regular file or has hard links"));
+    }
+    let mut bytes = Vec::new();
+    f.take(MAX_TLS_FILE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_TLS_FILE {
+        return Err(io::Error::other("file is too large"));
+    }
+    Ok(bytes)
+}
+
+/// Removes the TLS files of `DATA/tls` through `old_fd` (no symlink races),
+/// then the folder if it is empty. `ca.crt` goes first and for good: a custom
+/// data folder uses `DATA/tls` for as long as it is there.
+fn remove_old_files(old_fd: File, old_dir: &Path) -> Result<(), TlsError> {
+    for name in TLS_FILE_NAMES.iter().rev() {
         let c = CString::new(*name).map_err(err)?;
         // SAFETY: old_fd is an open directory descriptor and c is NUL-terminated.
         if unsafe { libc::unlinkat(old_fd.as_raw_fd(), c.as_ptr(), 0) } != 0 {
-            return Err(err(io::Error::last_os_error()));
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(err(e));
+            }
+        }
+        if *name == "ca.crt" {
+            old_fd.sync_all().map_err(err)?;
         }
     }
     drop(old_fd);
-    let _ = fs::remove_dir(&old_dir);
-    Ok(true)
+    let _ = fs::remove_dir(old_dir);
+    Ok(())
+}
+
+/// Finishes a removal that was interrupted after the copy was complete: only
+/// when every file still in `DATA/tls` is the same as the copy. Anything else
+/// can be the certificate of a custom vault and is kept.
+fn remove_migrated_leftovers(old_dir: &Path, system_tls_dir: &Path) -> Result<(), TlsError> {
+    let Ok(old_fd) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(old_dir)
+    else {
+        return Ok(());
+    };
+    // The same folder mounted at both places.
+    let (old, sys) = (
+        old_fd.metadata().map_err(err)?,
+        fs::metadata(system_tls_dir).map_err(err)?,
+    );
+    if (old.dev(), old.ino()) == (sys.dev(), sys.ino()) {
+        return Ok(());
+    }
+    let same = |name: &str| match read_old_file(&old_fd, name) {
+        Ok(bytes) => fs::read(system_tls_dir.join(name)).is_ok_and(|b| b == bytes),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    };
+    if TLS_FILE_NAMES.iter().all(|name| same(name)) {
+        remove_old_files(old_fd, old_dir)?;
+    }
+    Ok(())
 }
 
 /// Checks whether an existing TLS directory is valid at `now_unix` and covers
@@ -866,6 +913,60 @@ mod tests {
             assert_eq!(check_reusable(&sys, &["nas.local".into()], now).unwrap(), fp);
             assert!(!data.join("tls").exists());
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Stops the removal of the old files at every point: the new directory is
+    /// in use as soon as any of them is gone, and the next run cleans up.
+    #[test]
+    fn interrupted_removal_keeps_the_ca() {
+        let mut rnd = [0u8; 8];
+        getrandom_fill(&mut rnd);
+        let root = std::env::temp_dir().join(format!("kerosene-tls-rem-{}", hex(&rnd)));
+        for removed in 0..=TLS_FILE_NAMES.len() {
+            let data = root.join(removed.to_string()).join("vault");
+            let sys = root.join(removed.to_string()).join("etc/kerosene/tls");
+            fs::create_dir_all(&data).unwrap();
+            let fp = generate(&data, &["localhost".into()]).unwrap();
+            let old = data.join("tls");
+            let files: Vec<_> = TLS_FILE_NAMES
+                .iter()
+                .rev()
+                .map(|n| (n, fs::read(old.join(n)).unwrap()))
+                .collect();
+            assert!(migrate_dir_to_system(&data, &sys, 0).unwrap());
+            fs::create_dir(&old).unwrap();
+            for (name, bytes) in files.iter().skip(removed) {
+                fs::write(old.join(name), bytes).unwrap();
+            }
+
+            let used = resolve_dir_with(&data, &sys);
+            assert_eq!(used, if removed == 0 { old.clone() } else { sys.clone() });
+            assert!(has_all_files(&used), "{removed}");
+            assert!(!migrate_dir_to_system(&data, &sys, 0).unwrap());
+            assert!(!old.exists(), "{removed}");
+            assert_eq!(resolve_dir_with(&data, &sys), sys);
+            assert_eq!(ca_fingerprint_in_dir(&sys).unwrap(), fp);
+        }
+
+        // Another vault's own certificate is not a leftover.
+        let own = root.join("own");
+        fs::create_dir_all(&own).unwrap();
+        generate(&own, &["localhost".into()]).unwrap();
+        let sys = root.join("0/etc/kerosene/tls");
+        assert!(!migrate_dir_to_system(&own, &sys, 0).unwrap());
+        assert!(has_all_files(&own.join("tls")));
+
+        // Nor is a certificate without a CA next to it.
+        fs::remove_file(own.join("tls/ca.crt")).unwrap();
+        assert!(!migrate_dir_to_system(&own, &sys, 0).unwrap());
+        assert!(own.join("tls/server.key").exists());
+
+        // Nor is the new directory itself, reached through a link.
+        let linked = root.join("linked");
+        std::os::unix::fs::symlink(sys.parent().unwrap(), &linked).unwrap();
+        assert!(!migrate_dir_to_system(&linked, &sys, 0).unwrap());
+        assert!(has_all_files(&sys));
         fs::remove_dir_all(&root).unwrap();
     }
 
