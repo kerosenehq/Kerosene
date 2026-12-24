@@ -110,6 +110,9 @@ pub struct ImportReport {
     pub favorites_set: u64,
     /// Into Photos (iCloud): CSV files whose column layout was not recognized.
     pub unrecognized_csv: u64,
+    /// Into Photos (Takeout/iCloud): photos whose name fits the metadata of
+    /// several photos, so a time, favorite mark or album was left out.
+    pub metadata_ambiguous: u64,
     /// Into Photos (Takeout/iCloud): files that received a capture time from a sidecar or CSV.
     pub taken_from_metadata: u64,
     /// Host local time zone used when `taken_from_metadata > 0`.
@@ -378,6 +381,12 @@ fn encrypt_file(
     writer.finish(keys, &mut rng)
 }
 
+/// The content hash of a planned photo, or `None` if it cannot be read: its
+/// import then fails and counts it.
+fn source_hash(photo: &PlannedPhoto) -> Option<[u8; 32]> {
+    photo.content_hash.or_else(|| sha256_file(&photo.path).ok())
+}
+
 struct Run<'v, 'p> {
     vault: &'v mut Vault,
     /// Importing into the Photos root (flat, photos and videos only).
@@ -420,12 +429,13 @@ impl Run<'_, '_> {
         self.report.unsupported += plan.unsupported;
         self.report.read_errors += plan.read_errors;
         self.report.unrecognized_csv += plan.unrecognized_csv;
+        self.report.metadata_ambiguous += plan.metadata_ambiguous;
 
         for photo in plan.photos {
             if self.fatal.is_some() || self.stopped_early {
                 break;
             }
-            let mut existing = self.find_existing_photo(dest, &photo);
+            let mut existing = self.find_existing_photo(dest, &photo)?;
             if existing.is_none() {
                 existing = self.find_existing_by_content(dest, &photo)?;
                 if existing.is_some() {
@@ -493,28 +503,25 @@ impl Run<'_, '_> {
         if candidates.is_empty() {
             return Ok(None);
         }
-        let want = match photo.content_hash {
-            Some(h) => h,
-            // Unreadable: the import of this file fails and counts it.
-            None => match sha256_file(&photo.path) {
-                Ok(h) => h,
-                Err(_) => return Ok(None),
-            },
+        let Some(want) = source_hash(photo) else {
+            return Ok(None);
         };
         for id in candidates {
-            let have = match self.vault_hashes.get(&id) {
-                Some(h) => *h,
-                None => {
-                    let h = self.vault_file_hash(&id)?;
-                    self.vault_hashes.insert(id, h);
-                    h
-                }
-            };
-            if have == want {
+            if self.vault_hash(id)? == want {
                 return Ok(Some(id));
             }
         }
         Ok(None)
+    }
+
+    /// [`Self::vault_file_hash`], read once per run.
+    fn vault_hash(&mut self, id: NodeId) -> Result<[u8; 32]> {
+        if let Some(h) = self.vault_hashes.get(&id) {
+            return Ok(*h);
+        }
+        let h = self.vault_file_hash(&id)?;
+        self.vault_hashes.insert(id, h);
+        Ok(h)
     }
 
     /// SHA-256 of a vault file's plaintext, decrypted chunk by chunk into
@@ -543,8 +550,11 @@ impl Run<'_, '_> {
     }
 
     /// Finds an already-imported live photo in `dest` matching any of
-    /// `photo`'s `(name, modified_ms)` aliases (or their `" (n)"` variants).
-    fn find_existing_photo(&self, dest: NodeId, photo: &PlannedPhoto) -> Option<NodeId> {
+    /// `photo`'s `(name, modified_ms)` aliases (or their `" (n)"` variants)
+    /// and its content: uncompressed RAW files of one camera share sizes, and
+    /// unpacking an export can give every file the same time.
+    fn find_existing_photo(&mut self, dest: NodeId, photo: &PlannedPhoto) -> Result<Option<NodeId>> {
+        let mut want = photo.content_hash;
         for (alias_name, alias_mtime) in &photo.aliases {
             let (stem, ext) = match alias_name.rfind('.') {
                 Some(i) if i > 0 => (&alias_name[..i], &alias_name[i..]),
@@ -572,11 +582,19 @@ impl Run<'_, '_> {
                 }
                 let r = &self.vault.tree().get(&id).expect("found").record;
                 if r.kind == NodeKind::File && r.size == Some(photo.size) && r.modified == *alias_mtime {
-                    return Some(id);
+                    if want.is_none() {
+                        want = source_hash(photo);
+                    }
+                    let Some(want) = want else {
+                        return Ok(None);
+                    };
+                    if self.vault_hash(id)? == want {
+                        return Ok(Some(id));
+                    }
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     /// Picks the next free name (or `"name (n).ext"`) in `dest` without
@@ -1045,6 +1063,49 @@ mod tests {
             enforce_kdf_floor: false,
             accept_older_state: false,
         }
+    }
+
+    /// Two photos of one name, size and time in one export: the first is
+    /// committed before the second is looked up, and must not hide it.
+    #[test]
+    fn committed_photo_does_not_hide_another_of_its_name() {
+        let dir = scratch("same-name");
+        let pw = Password::new("pw").unwrap();
+        let kdf: KdfParams = testing::insecure_params(256, 1, 1).unwrap();
+        let mut v = Vault::init(&dir.join("data"), &pw, kdf, &open_opts(&dir))
+            .unwrap()
+            .0;
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let put = |year: &str, name: &str, bytes: &[u8]| {
+            let folder = dir.join(format!("takeout/Google Photos/Photos from {year}"));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(name), bytes).unwrap();
+            let f = File::options().write(true).open(folder.join(name)).unwrap();
+            f.set_modified(time).unwrap();
+        };
+        put("2019", "DSC00001.ARW", &[1; 4096]);
+        // More files than the queue holds, so the first is done by then.
+        for i in 0..12usize {
+            put("2020", &format!("F{i:02}.jpg"), &vec![1; 10 + i]);
+        }
+        put("2023", "DSC00001.ARW", &[2; 4096]);
+
+        let photos_root = v.tree().photos_root();
+        let opts = ImportOptions {
+            workers: 1,
+            replace: false,
+        };
+        let policy = CommitPolicy {
+            max_files: 1,
+            stop_after_commits: None,
+        };
+        let src = dir.join("takeout");
+        for (files, skipped) in [(14, 0), (0, 14)] {
+            let r = import_inner(&mut v, &[&src], photos_root, opts, policy, &mut |_| {}).unwrap();
+            assert_eq!((r.files, r.skipped_existing), (files, skipped));
+        }
+        assert!(verify(&v, true, 2, &mut |_, _| {}).unwrap().is_ok());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Simulates a crash right after the first batch commit during a Takeout

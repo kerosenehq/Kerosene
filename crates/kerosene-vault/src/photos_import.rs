@@ -8,7 +8,7 @@
 //! Security rule: never log, print, or include in errors any file name,
 //! folder name, album name, sidecar text, or CSV content.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
@@ -27,9 +27,19 @@ use crate::{Error, Result};
 /// (51 characters including `.json`).
 const SUPPLEMENTAL_SUFFIX: &str = ".supplemental-metadata";
 
-/// Minimum truncated prefix length (in Unicode scalar values) accepted when
-/// matching a truncated sidecar base against a longer media filename.
+/// Minimum stem length (in Unicode scalar values) of a media filename that may
+/// be Google's truncation of a longer sidecar `"title"`.
 const MIN_TRUNCATED_PREFIX_CHARS: usize = 40;
+
+/// Largest JSON file read. A sidecar takes a few KiB; parsing can need many
+/// times the file size.
+const MAX_JSON_BYTES: u64 = 4 << 20;
+
+/// Largest CSV file read: well over 100,000 rows.
+const MAX_CSV_BYTES: u64 = 16 << 20;
+
+/// Fields kept per CSV row; iCloud uses fewer than ten.
+const MAX_CSV_FIELDS: usize = 256;
 
 /// Localized Google Takeout year-folder patterns `(prefix, suffix)` surrounding
 /// a 4-digit year `YYYY`. All entries are lowercase NFC and matched
@@ -144,10 +154,15 @@ pub(crate) struct PhotosPlan {
     pub read_errors: u64,
     /// iCloud CSV files whose header layout was not recognized.
     pub unrecognized_csv: u64,
+    /// Photos whose name fits metadata of more than one photo, so some of it
+    /// was left out.
+    pub metadata_ambiguous: u64,
 }
 
 struct MediaFile {
     path: PathBuf,
+    /// The folder on disk holding the file.
+    dir: PathBuf,
     /// Logical folder key within the export (for cross-part sidecar matching).
     logical_folder: String,
     /// Raw album name implied by the folder (Takeout), if any.
@@ -160,6 +175,8 @@ struct MediaFile {
 }
 
 struct TakeoutSidecar {
+    /// The folder on disk holding the sidecar.
+    dir: PathBuf,
     /// Sidecar's logical folder key.
     logical_folder: String,
     /// Stripped base (after removing `.json`, trailing `(n)`, and trailing
@@ -175,12 +192,26 @@ struct TakeoutSidecar {
     taken_utc_secs: Option<i64>,
     /// `favorited: true`.
     favorite: bool,
+    /// Sidecars of other titles in this folder were truncated to the same
+    /// base: `dup_num` then tells the sidecars apart, not the photos.
+    shared_base: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ICloudRow {
     taken_utc_secs: Option<i64>,
     favorite: bool,
+}
+
+/// The CSVs of one unpacked iCloud part. File names repeat across parts.
+#[derive(Default)]
+struct ICloudPart {
+    /// `Photo Details*.csv` rows by NFC lowercase filename; `None` when rows
+    /// of one name disagree.
+    details: HashMap<String, Option<ICloudRow>>,
+    /// `Albums/*.csv` memberships by NFC lowercase filename.
+    albums: HashMap<String, BTreeSet<String>>,
+    has_albums: bool,
 }
 
 #[derive(Default)]
@@ -188,7 +219,32 @@ struct ResolvedMeta {
     taken_utc_secs: Option<i64>,
     favorite: bool,
     matched: bool,
+    /// Matched a row or sidecar of its own, not only its companion photo's.
+    own: bool,
     albums: BTreeSet<String>,
+    /// A capture time or favorite mark was left out: the name fits several photos.
+    ambiguous: bool,
+    /// An album was left out for the same reason.
+    ambiguous_album: bool,
+}
+
+impl ResolvedMeta {
+    fn apply(&mut self, taken_utc_secs: Option<i64>, favorite: bool) {
+        self.matched = true;
+        if self.taken_utc_secs.is_none() {
+            self.taken_utc_secs = taken_utc_secs;
+        }
+        self.favorite |= favorite;
+    }
+}
+
+/// Result of looking for the one sidecar that describes a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    None,
+    One(usize),
+    /// Several sidecars fit and disagree.
+    Ambiguous,
 }
 
 /// Scans `sources` and returns a [`PhotosPlan`] when a Google Takeout or
@@ -228,20 +284,9 @@ pub(crate) fn detect_and_plan(sources: &[&Path]) -> Result<Option<PhotosPlan>> {
         }
     }
 
-    // Build Takeout sidecar lookup tables: per logical folder, and global.
-    let mut sidecars_by_folder: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, sc) in scan.takeout_sidecars.iter().enumerate() {
-        sidecars_by_folder
-            .entry(sc.logical_folder.clone())
-            .or_default()
-            .push(idx);
-    }
-
-    // First pass: resolve direct metadata for each discovered media file.
     let mut resolved: Vec<ResolvedMeta> = Vec::with_capacity(scan.media.len());
     for mf in &scan.media {
         let mut rm = ResolvedMeta::default();
-
         // Takeout album membership from folder (when Takeout detected).
         if scan.is_takeout
             && let Some(ref album_key) = mf.folder_album_key
@@ -252,52 +297,26 @@ pub(crate) fn detect_and_plan(sources: &[&Path]) -> Result<Option<PhotosPlan>> {
                 rm.albums.insert(norm);
             }
         }
-
-        // Takeout sidecar matching (same logical folder first, then unambiguous global).
-        if scan.is_takeout {
-            let folder_indices = sidecars_by_folder
-                .get(&mf.logical_folder)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let sc_idx =
-                match_takeout_sidecar(&mf.name, folder_indices, &scan.takeout_sidecars).or_else(|| {
-                    let all: Vec<usize> = (0..scan.takeout_sidecars.len()).collect();
-                    match_takeout_sidecar_unique(&mf.name, &all, &scan.takeout_sidecars)
-                });
-            if let Some(idx) = sc_idx {
-                let sc = &scan.takeout_sidecars[idx];
-                rm.matched = true;
-                if rm.taken_utc_secs.is_none() {
-                    rm.taken_utc_secs = sc.taken_utc_secs;
-                }
-                rm.favorite |= sc.favorite;
-            }
-        }
-
-        // iCloud CSV matching by filename (NFC lowercase).
-        if scan.is_icloud {
-            let key = mf.name.to_lowercase();
-            if let Some(row) = scan.icloud_details.get(&key) {
-                rm.matched = true;
-                if rm.taken_utc_secs.is_none() {
-                    rm.taken_utc_secs = row.taken_utc_secs;
-                }
-                rm.favorite |= row.favorite;
-            }
-            if let Some(albums) = scan.icloud_albums.get(&key) {
-                for a in albums {
-                    rm.albums.insert(a.clone());
-                }
-            }
-        }
-
         resolved.push(rm);
     }
+    if scan.is_takeout {
+        resolve_takeout(&scan.media, &mut scan.takeout_sidecars, &mut resolved);
+    }
+    if scan.is_icloud {
+        resolve_icloud(&scan.media, &scan.icloud_parts, &mut resolved);
+    }
 
-    // Second pass: pair Live Photos and Motion Photos within the same logical
-    // folder so both still and companion video share `taken`, `favorite` and
-    // albums.
-    propagate_companion_metadata(&scan.media, &mut resolved);
+    // Live Photos and Motion Photos: the video gets the still's metadata.
+    let pair_folders: Vec<PathBuf> = scan
+        .media
+        .iter()
+        .map(|mf| match icloud_part_of(&mf.dir, &scan.icloud_parts) {
+            Some(part) => part.to_path_buf(),
+            None if scan.is_takeout => PathBuf::from(&mf.logical_folder),
+            None => icloud_part_dir(&mf.dir),
+        })
+        .collect();
+    propagate_companion_metadata(&scan.media, &pair_folders, &mut resolved);
 
     // Deduplicate by content: group by size first, and only hash files that
     // share a byte size with at least one other file in the export.
@@ -331,6 +350,7 @@ pub(crate) fn detect_and_plan(sources: &[&Path]) -> Result<Option<PhotosPlan>> {
 
     // Build deterministic PlannedPhoto list.
     let mut photos: Vec<PlannedPhoto> = Vec::with_capacity(groups.len());
+    let mut metadata_ambiguous = 0;
     for mut group in groups {
         // Prefer a representative from a non-album (year) folder, then
         // shortest / lexicographically first path for determinism.
@@ -348,6 +368,8 @@ pub(crate) fn detect_and_plan(sources: &[&Path]) -> Result<Option<PhotosPlan>> {
         let mut taken_utc_secs: Option<i64> = None;
         let mut favorite = false;
         let mut matched = false;
+        let mut ambiguous = false;
+        let mut ambiguous_album = false;
         let mut albums = BTreeSet::new();
 
         for &idx in &group {
@@ -362,11 +384,16 @@ pub(crate) fn detect_and_plan(sources: &[&Path]) -> Result<Option<PhotosPlan>> {
             }
             favorite |= rm.favorite;
             matched |= rm.matched;
+            ambiguous |= rm.ambiguous;
+            ambiguous_album |= rm.ambiguous_album;
             for a in &rm.albums {
                 albums.insert(a.clone());
             }
         }
 
+        if (ambiguous && !matched) || ambiguous_album {
+            metadata_ambiguous += 1;
+        }
         let taken_ms = taken_utc_secs.and_then(utc_secs_to_local_wall_ms);
 
         photos.push(PlannedPhoto {
@@ -394,6 +421,7 @@ pub(crate) fn detect_and_plan(sources: &[&Path]) -> Result<Option<PhotosPlan>> {
         unsupported: scan.unsupported,
         read_errors,
         unrecognized_csv: scan.unrecognized_csv,
+        metadata_ambiguous,
     }))
 }
 
@@ -405,10 +433,8 @@ struct Scan {
     takeout_sidecars: Vec<TakeoutSidecar>,
     /// Takeout album `metadata.json` titles keyed by logical folder.
     album_titles: HashMap<String, String>,
-    /// iCloud `Photo Details*.csv` rows keyed by NFC lowercase filename.
-    icloud_details: HashMap<String, ICloudRow>,
-    /// iCloud `Albums/*.csv` memberships keyed by NFC lowercase filename.
-    icloud_albums: HashMap<String, BTreeSet<String>>,
+    /// iCloud CSVs by the folder of the part they belong to.
+    icloud_parts: BTreeMap<PathBuf, ICloudPart>,
     other_non_media: u64,
     unconsumed_meta_files: u64,
     unsupported: u64,
@@ -476,6 +502,7 @@ impl Scan {
         if let Some(kind) = media_type(&name) {
             self.media.push(MediaFile {
                 path: path.to_path_buf(),
+                dir: parent_dir(path),
                 logical_folder,
                 folder_album_key,
                 name,
@@ -523,7 +550,7 @@ impl Scan {
         lower: &str,
         logical_folder: &str,
     ) -> JsonOutcome {
-        let bytes = match fs::read(path) {
+        let bytes = match read_limited(path, MAX_JSON_BYTES) {
             Ok(b) => b,
             Err(_) => return JsonOutcome::ReadError,
         };
@@ -590,6 +617,7 @@ impl Scan {
         let (base_lower, raw_base_lower, dup_num) = parse_sidecar_name(name);
 
         self.takeout_sidecars.push(TakeoutSidecar {
+            dir: parent_dir(path),
             logical_folder: logical_folder.to_owned(),
             base_lower,
             raw_base_lower,
@@ -597,30 +625,35 @@ impl Scan {
             title_lower,
             taken_utc_secs,
             favorite,
+            shared_base: false,
         });
         JsonOutcome::Consumed
     }
 
     fn parse_icloud_details_csv(&mut self, path: &Path) {
-        let Ok(text) = fs::read_to_string(path) else {
+        let Some(text) = read_csv_text(path) else {
             self.read_errors += 1;
             return;
         };
-        let rows = parse_csv(&text);
-        let Some(header) = rows.first() else {
+        let mut rows = CsvRows::new(&text);
+        let Some(header) = rows.next() else {
             self.unrecognized_csv += 1;
             return;
         };
-        let col_name = find_csv_column(header, &["imgname"]);
-        let col_date = find_csv_column(header, &["originalcreationdate"]);
-        let col_fav = find_csv_column(header, &["favorite"]);
+        let col_name = find_csv_column(&header, &["imgname"]);
+        let col_date = find_csv_column(&header, &["originalcreationdate"]);
+        let col_fav = find_csv_column(&header, &["favorite"]);
 
         let (Some(name_idx), true) = (col_name, col_date.is_some() || col_fav.is_some()) else {
             self.unrecognized_csv += 1;
             return;
         };
 
-        for row in &rows[1..] {
+        let part = self
+            .icloud_parts
+            .entry(icloud_part_dir(&parent_dir(path)))
+            .or_default();
+        for row in rows {
             let Some(raw_name) = row.get(name_idx).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
                 continue;
             };
@@ -629,25 +662,28 @@ impl Scan {
                 .and_then(|i| row.get(i))
                 .and_then(|s| parse_icloud_date_utc_secs(s));
             let fav = col_fav.and_then(|i| row.get(i)).is_some_and(|s| is_truthy_csv(s));
-            let entry = self.icloud_details.entry(key).or_default();
-            if entry.taken_utc_secs.is_none() {
-                entry.taken_utc_secs = taken;
-            }
-            entry.favorite |= fav;
+            let new = ICloudRow {
+                taken_utc_secs: taken,
+                favorite: fav,
+            };
+            part.details
+                .entry(key)
+                .and_modify(|r| *r = r.filter(|r| *r == new))
+                .or_insert(Some(new));
         }
     }
 
     fn parse_icloud_album_csv(&mut self, path: &Path, csv_name: &str) {
-        let Ok(text) = fs::read_to_string(path) else {
+        let Some(text) = read_csv_text(path) else {
             self.read_errors += 1;
             return;
         };
-        let rows = parse_csv(&text);
-        let Some(header) = rows.first() else {
+        let mut rows = CsvRows::new(&text);
+        let Some(header) = rows.next() else {
             self.unrecognized_csv += 1;
             return;
         };
-        let Some(img_idx) = find_csv_column(header, &["images", "imgname"]) else {
+        let Some(img_idx) = find_csv_column(&header, &["images", "imgname"]) else {
             self.unrecognized_csv += 1;
             return;
         };
@@ -656,15 +692,17 @@ impl Scan {
             return;
         };
 
-        for row in &rows[1..] {
+        let part = self
+            .icloud_parts
+            .entry(icloud_part_dir(&parent_dir(path)))
+            .or_default();
+        part.has_albums = true;
+        for row in rows {
             let Some(raw_name) = row.get(img_idx).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
                 continue;
             };
             let key: String = raw_name.nfc().collect::<String>().to_lowercase();
-            self.icloud_albums
-                .entry(key)
-                .or_default()
-                .insert(album_name.clone());
+            part.albums.entry(key).or_default().insert(album_name.clone());
         }
     }
 }
@@ -673,6 +711,38 @@ enum JsonOutcome {
     Consumed,
     Unconsumed,
     ReadError,
+}
+
+fn parent_dir(path: &Path) -> PathBuf {
+    path.parent().unwrap_or(Path::new("")).to_path_buf()
+}
+
+/// Reads a whole file, refusing one larger than `limit` bytes.
+fn read_limited(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(std::io::Error::new(ErrorKind::InvalidData, "file too large"));
+    }
+    Ok(bytes)
+}
+
+fn read_csv_text(path: &Path) -> Option<String> {
+    String::from_utf8(read_limited(path, MAX_CSV_BYTES).ok()?).ok()
+}
+
+/// The folder of the iCloud part that a file in `dir` belongs to: photos and
+/// CSVs sit in it directly or in its `Photos` and `Albums` folders.
+fn icloud_part_dir(dir: &Path) -> PathBuf {
+    match dir.file_name().and_then(|n| n.to_str()) {
+        Some(n) if n.eq_ignore_ascii_case("photos") || n.eq_ignore_ascii_case("albums") => parent_dir(dir),
+        _ => dir.to_path_buf(),
+    }
+}
+
+/// The nearest folder above a file in `dir` that is an iCloud part with CSVs.
+fn icloud_part_of<'a>(dir: &'a Path, parts: &BTreeMap<PathBuf, ICloudPart>) -> Option<&'a Path> {
+    dir.ancestors().find(|d| parts.contains_key(*d))
 }
 
 fn modified_ms(meta: &fs::Metadata) -> i64 {
@@ -740,18 +810,20 @@ fn takeout_folder_info(src_root: &Path, file_path: &Path) -> (String, Option<Str
         }
     }
 
-    // File sits directly in `src_root`. It is an album only if `src_root`
-    // holds a Takeout `metadata.json` (year folders never have one), and we
-    // key by the directory name if so, else `""` so flat multi-part folders
-    // still match across parts.
-    let has_album_metadata = parent.join("metadata.json").is_file();
-    if has_album_metadata && let Some(dir_name) = parent.file_name().and_then(|n| n.to_str()) {
-        let nfc: String = dir_name.nfc().collect();
-        if !is_year_folder(&nfc) && !is_wrapper_folder(&nfc) {
-            return (nfc.clone(), Some(nfc));
-        }
-    }
-    (String::new(), None)
+    // File sits directly in `src_root`: key by that folder's own name, so year
+    // folders passed as separate sources stay apart. It is an album only if it
+    // holds a Takeout `metadata.json` (year folders never have one).
+    let Some(folder) = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.nfc().collect::<String>())
+    else {
+        return (String::new(), None);
+    };
+    let is_album =
+        parent.join("metadata.json").is_file() && !is_year_folder(&folder) && !is_wrapper_folder(&folder);
+    let album = is_album.then(|| folder.clone());
+    (folder, album)
 }
 
 fn is_wrapper_folder(name: &str) -> bool {
@@ -900,70 +972,91 @@ fn strip_edited_suffix(name_lower: &str) -> Option<String> {
     None
 }
 
-/// Checks whether a sidecar matches `target_lower` (with its moved `dup_num`).
-fn sidecar_matches_exact_or_truncated(
-    target_full_lower: &str,
-    target_unnumbered_lower: &str,
-    target_dup: Option<u32>,
-    sc: &TakeoutSidecar,
-) -> bool {
-    // 1. Direct match where `(n)` stayed in the filename (e.g. `IMG(1).jpg.json`).
-    if sc.dup_num.is_none() && (sc.base_lower == target_full_lower || sc.raw_base_lower == target_full_lower)
-    {
-        return true;
+/// Sets [`TakeoutSidecar::shared_base`] on sidecars of different photos whose
+/// names Google truncated to the same base in one folder.
+fn mark_shared_bases(sidecars: &mut [TakeoutSidecar]) {
+    let mut titles: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+    for sc in sidecars.iter() {
+        if let Some(title) = &sc.title_lower {
+            titles
+                .entry((sc.logical_folder.clone(), sc.base_lower.clone()))
+                .or_default()
+                .insert(title.clone());
+        }
+    }
+    for sc in sidecars {
+        sc.shared_base = titles
+            .get(&(sc.logical_folder.clone(), sc.base_lower.clone()))
+            .is_some_and(|t| t.len() > 1);
+    }
+}
+
+/// The candidate that passes `test`, if all that do say the same.
+fn one_of(candidates: &[usize], all: &[TakeoutSidecar], test: impl Fn(&TakeoutSidecar) -> bool) -> Found {
+    let mut matches = candidates.iter().copied().filter(|&i| test(&all[i]));
+    let Some(first) = matches.next() else {
+        return Found::None;
+    };
+    let a = &all[first];
+    if matches.all(|i| all[i].taken_utc_secs == a.taken_utc_secs && all[i].favorite == a.favorite) {
+        Found::One(first)
+    } else {
+        Found::Ambiguous
+    }
+}
+
+/// Finds the sidecar written for the file `name_lower`. `beside`: the
+/// candidates are in the file's own folder, where two sidecars of its exact
+/// name describe the same photo.
+fn find_direct_sidecar(
+    name_lower: &str,
+    candidates: &[usize],
+    all: &[TakeoutSidecar],
+    beside: bool,
+) -> Found {
+    let (unnumbered, dup) = split_media_dup_num(name_lower);
+
+    // 1. The sidecar's name is the file's name, with `(n)` in place or moved.
+    let exact = |sc: &TakeoutSidecar| {
+        (sc.dup_num.is_none() && (sc.base_lower == name_lower || sc.raw_base_lower == name_lower))
+            || (sc.dup_num == dup && (sc.base_lower == unnumbered || sc.raw_base_lower == unnumbered))
+    };
+    if beside && let Some(&i) = candidates.iter().find(|&&i| exact(&all[i])) {
+        return Found::One(i);
+    }
+    let found = one_of(candidates, all, exact);
+    if found != Found::None {
+        return found;
     }
 
-    // 2. Match with matching moved `(n)` (including `None` for normal files).
-    if sc.dup_num == target_dup {
-        if sc.base_lower == target_unnumbered_lower || sc.raw_base_lower == target_unnumbered_lower {
-            return true;
-        }
-        // JSON `"title"` equals the unnumbered or full name.
-        if let Some(ref title) = sc.title_lower
-            && (title == target_unnumbered_lower || title == target_full_lower)
-        {
-            return true;
-        }
-        // Truncation at Google's 51-char limit (46 chars before `.json`):
-        // when the sidecar has a `"title"`, require it to agree with the
-        // target's stem/extension so two long filenames sharing a 40-char
-        // prefix never steal each other's sidecar.
-        let (target_stem, target_ext) = split_ext(target_unnumbered_lower);
-        if let Some(ref title) = sc.title_lower {
-            let (title_stem, title_ext) = split_ext(title);
-            if title_ext == target_ext {
-                if sc.base_lower.chars().count() >= MIN_TRUNCATED_PREFIX_CHARS
-                    && target_unnumbered_lower.starts_with(&sc.base_lower)
-                    && title.starts_with(&sc.base_lower)
-                {
-                    return true;
-                }
-                if target_stem.chars().count() >= MIN_TRUNCATED_PREFIX_CHARS
-                    && title_stem.starts_with(target_stem)
-                {
-                    return true;
-                }
+    // 2. The sidecar's name was truncated: its `"title"` is the file's name.
+    let titled = |sc: &TakeoutSidecar| {
+        sc.title_lower.as_deref().is_some_and(|t| {
+            if sc.shared_base {
+                t == name_lower
+            } else {
+                sc.dup_num == dup && (t == unnumbered || t == name_lower)
             }
-        } else {
-            if sc.base_lower.chars().count() >= MIN_TRUNCATED_PREFIX_CHARS
-                && target_unnumbered_lower.starts_with(&sc.base_lower)
-            {
-                return true;
-            }
-            if sc.raw_base_lower.chars().count() >= MIN_TRUNCATED_PREFIX_CHARS
-                && target_unnumbered_lower.starts_with(&sc.raw_base_lower)
-            {
-                return true;
-            }
-            if target_stem.chars().count() >= MIN_TRUNCATED_PREFIX_CHARS
-                && sc.base_lower.chars().count() >= MIN_TRUNCATED_PREFIX_CHARS
-                && target_stem.starts_with(&sc.base_lower)
-            {
-                return true;
-            }
-        }
+        })
+    };
+    let found = one_of(candidates, all, titled);
+    if found != Found::None {
+        return found;
     }
-    false
+
+    // 3. The file's own name was truncated too: the title starts with it.
+    let (stem, ext) = split_ext(&unnumbered);
+    let (full_stem, _) = split_ext(name_lower);
+    let longer_title = |sc: &TakeoutSidecar| {
+        let stem = if sc.shared_base { full_stem } else { stem };
+        (sc.shared_base || sc.dup_num == dup)
+            && stem.chars().count() >= MIN_TRUNCATED_PREFIX_CHARS
+            && sc.title_lower.as_deref().is_some_and(|t| {
+                let (title_stem, title_ext) = split_ext(t);
+                title_ext == ext && title_stem.starts_with(stem)
+            })
+    };
+    one_of(candidates, all, longer_title)
 }
 
 /// Checks whether a sidecar matches by stem (different extension, same `dup_num`),
@@ -973,169 +1066,302 @@ fn sidecar_matches_stem(target_stem: &str, target_dup: Option<u32>, sc: &Takeout
     if sc.dup_num != target_dup {
         return false;
     }
-    let (sc_stem, _) = split_ext(&sc.base_lower);
-    if sc_stem == target_stem {
+    // A base without a media extension is truncated: only the title counts.
+    if media_type(&sc.base_lower).is_some() && split_ext(&sc.base_lower).0 == target_stem {
         return true;
     }
-    if let Some(ref title) = sc.title_lower {
-        let (title_stem, _) = split_ext(title);
-        if title_stem == target_stem {
-            return true;
-        }
-    }
-    false
+    sc.title_lower
+        .as_deref()
+        .is_some_and(|t| split_ext(t).0 == target_stem)
 }
 
-fn find_direct_sidecar(name_lower: &str, candidates: &[usize], all: &[TakeoutSidecar]) -> Option<usize> {
-    let (unnumbered, dup) = split_media_dup_num(name_lower);
-    // 1. Exact filename base match.
-    if let Some(&idx) = candidates.iter().find(|&&i| {
-        let sc = &all[i];
-        (sc.dup_num.is_none() && (sc.base_lower == name_lower || sc.raw_base_lower == name_lower))
-            || (sc.dup_num == dup && (sc.base_lower == unnumbered || sc.raw_base_lower == unnumbered))
-    }) {
-        return Some(idx);
+/// [`find_direct_sidecar`], and for an `-edited` copy (and localized suffixes)
+/// its original's sidecar.
+fn find_own_sidecar(name_lower: &str, candidates: &[usize], all: &[TakeoutSidecar], beside: bool) -> Found {
+    let found = find_direct_sidecar(name_lower, candidates, all, beside);
+    if found != Found::None {
+        return found;
     }
-    // 2. Exact JSON `"title"` match with matching duplicate number.
-    if let Some(&idx) = candidates.iter().find(|&&i| {
-        let sc = &all[i];
-        sc.dup_num == dup
-            && sc
-                .title_lower
-                .as_deref()
-                .is_some_and(|t| t == unnumbered || t == name_lower)
-    }) {
-        return Some(idx);
+    let Some(orig_lower) = strip_edited_suffix(name_lower) else {
+        return Found::None;
+    };
+    let found = find_direct_sidecar(&orig_lower, candidates, all, beside);
+    if found != Found::None {
+        return found;
     }
-    // 3. Truncated prefix match.
-    candidates
+    // Cross-extension edited copy (e.g. IMG_1234-edited.jpg from IMG_1234.HEIC.json).
+    let (unnumbered, dup) = split_media_dup_num(&orig_lower);
+    let (orig_stem, _) = split_ext(&unnumbered);
+    one_of(candidates, all, |sc| sidecar_matches_stem(orig_stem, dup, sc))
+}
+
+/// The still's sidecar for the video of a Live Photo or Motion Photo.
+fn find_companion_sidecar(video_lower: &str, candidates: &[usize], all: &[TakeoutSidecar]) -> Found {
+    let (unnumbered, dup) = split_media_dup_num(video_lower);
+    let (stem, _) = split_ext(&unnumbered);
+    let mut stems = vec![stem.to_owned(), format!("{stem}.mp")];
+    if let Some(no_mp) = stem.strip_suffix(".mp")
+        && !no_mp.is_empty()
+    {
+        stems.push(no_mp.to_owned());
+    }
+    for s in &stems {
+        let found = one_of(candidates, all, |sc| {
+            let described = sc.title_lower.as_deref().unwrap_or(&sc.base_lower);
+            media_type(described) != Some(MediaType::Video) && sidecar_matches_stem(s, dup, sc)
+        });
+        if found != Found::None {
+            return found;
+        }
+    }
+    Found::None
+}
+
+/// Gives each file the sidecar that describes it: first one beside it, then
+/// one in the same folder of another part, then one in another folder. A
+/// sidecar that already belongs to a file is never given to another file of
+/// the same name: cameras reuse names, so that is another photo (or a copy,
+/// which is merged by content later).
+fn resolve_takeout(media: &[MediaFile], sidecars: &mut [TakeoutSidecar], resolved: &mut [ResolvedMeta]) {
+    mark_shared_bases(sidecars);
+    let all: &[TakeoutSidecar] = sidecars;
+    let names: Vec<String> = media.iter().map(|mf| mf.name.to_lowercase()).collect();
+    let mut by_dir: HashMap<&Path, Vec<usize>> = HashMap::new();
+    let mut by_folder: HashMap<&str, Vec<usize>> = HashMap::new();
+    // Everything find_direct_sidecar compares, for the search in all folders.
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    let prefix = |s: &str| s.chars().take(MIN_TRUNCATED_PREFIX_CHARS).collect::<String>();
+    for (i, sc) in all.iter().enumerate() {
+        by_dir.entry(&sc.dir).or_default().push(i);
+        by_folder.entry(&sc.logical_folder).or_default().push(i);
+        let mut keys = BTreeSet::from([sc.base_lower.clone(), sc.raw_base_lower.clone()]);
+        if let Some(t) = &sc.title_lower {
+            keys.insert(t.clone());
+            keys.insert(prefix(t));
+        }
+        for k in keys {
+            by_name.entry(k).or_default().push(i);
+        }
+    }
+
+    let mut claimed: HashSet<(usize, &str)> = HashSet::new();
+    let mut left: Vec<usize> = Vec::new();
+    for (m, mf) in media.iter().enumerate() {
+        let beside = by_dir.get(mf.dir.as_path()).map_or(&[][..], Vec::as_slice);
+        match find_own_sidecar(&names[m], beside, all, true) {
+            Found::One(i) => {
+                claimed.insert((i, &names[m]));
+                resolved[m].own = true;
+                resolved[m].apply(all[i].taken_utc_secs, all[i].favorite);
+            }
+            Found::Ambiguous => resolved[m].ambiguous = true,
+            Found::None => left.push(m),
+        }
+    }
+
+    for other_folders in [false, true] {
+        let mut found_for: BTreeMap<(usize, &str), Vec<usize>> = BTreeMap::new();
+        let mut next: Vec<usize> = Vec::new();
+        for m in left {
+            let mf = &media[m];
+            let name = names[m].as_str();
+            let found = if other_folders {
+                let (unnumbered, _) = split_media_dup_num(name);
+                let keys = BTreeSet::from([
+                    name.to_owned(),
+                    prefix(split_ext(name).0),
+                    prefix(split_ext(&unnumbered).0),
+                    unnumbered,
+                ]);
+                let year = is_year_folder(&mf.logical_folder);
+                let candidates: BTreeSet<usize> = keys
+                    .iter()
+                    .filter_map(|k| by_name.get(k))
+                    .flatten()
+                    .copied()
+                    .filter(|&i| {
+                        // Google files a photo under one year.
+                        all[i].logical_folder != mf.logical_folder
+                            && !(year && is_year_folder(&all[i].logical_folder))
+                            && !claimed.contains(&(i, name))
+                    })
+                    .collect();
+                let candidates: Vec<usize> = candidates.into_iter().collect();
+                find_direct_sidecar(name, &candidates, all, false)
+            } else {
+                let candidates: Vec<usize> = by_folder
+                    .get(mf.logical_folder.as_str())
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&i| all[i].dir != mf.dir && !claimed.contains(&(i, name)))
+                    .collect();
+                find_own_sidecar(name, &candidates, all, false)
+            };
+            match found {
+                Found::One(i) => found_for.entry((i, name)).or_default().push(m),
+                Found::Ambiguous => resolved[m].ambiguous = true,
+                Found::None => next.push(m),
+            }
+        }
+        for ((i, name), files) in found_for {
+            if let [m] = files[..] {
+                claimed.insert((i, name));
+                resolved[m].own = true;
+                resolved[m].apply(all[i].taken_utc_secs, all[i].favorite);
+            } else {
+                for m in files {
+                    resolved[m].ambiguous = true;
+                }
+            }
+        }
+        left = next;
+    }
+
+    for (m, mf) in media.iter().enumerate() {
+        if resolved[m].own || mf.media_kind != MediaType::Video {
+            continue;
+        }
+        let beside = by_dir.get(mf.dir.as_path()).map_or(&[][..], Vec::as_slice);
+        let mut found = find_companion_sidecar(&names[m], beside, all);
+        if found == Found::None {
+            let folder = by_folder.get(mf.logical_folder.as_str());
+            found = find_companion_sidecar(&names[m], folder.map_or(&[][..], Vec::as_slice), all);
+        }
+        match found {
+            Found::One(i) => resolved[m].apply(all[i].taken_utc_secs, all[i].favorite),
+            Found::Ambiguous => resolved[m].ambiguous = true,
+            Found::None => {}
+        }
+    }
+}
+
+/// Gives each file its `Photo Details` row and albums. The CSVs name files
+/// only by file name, which repeats across parts, so a file takes its own
+/// part's rows, and another part's only when no other file fits them.
+fn resolve_icloud(media: &[MediaFile], parts: &BTreeMap<PathBuf, ICloudPart>, resolved: &mut [ResolvedMeta]) {
+    let part_of: Vec<PathBuf> = media
         .iter()
-        .copied()
-        .find(|&i| sidecar_matches_exact_or_truncated(name_lower, &unnumbered, dup, &all[i]))
-}
-
-/// Matches a media filename against Takeout sidecars in the same logical folder.
-fn match_takeout_sidecar(media_name: &str, candidates: &[usize], all: &[TakeoutSidecar]) -> Option<usize> {
-    if candidates.is_empty() {
-        return None;
-    }
-    let name_lower: String = media_name.nfc().collect::<String>().to_lowercase();
-
-    // 1. Direct match (classic, supplemental-metadata, truncated, moved (n)).
-    if let Some(idx) = find_direct_sidecar(&name_lower, candidates, all) {
-        return Some(idx);
+        .map(|mf| icloud_part_of(&mf.dir, parts).map_or_else(|| icloud_part_dir(&mf.dir), Path::to_path_buf))
+        .collect();
+    let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (m, mf) in media.iter().enumerate() {
+        by_name.entry(mf.name.to_lowercase()).or_default().push(m);
     }
 
-    // 2. `-edited` (and localized suffixes) match original's sidecar.
-    if let Some(orig_lower) = strip_edited_suffix(&name_lower) {
-        if let Some(idx) = find_direct_sidecar(&orig_lower, candidates, all) {
-            return Some(idx);
+    for (name, files) in &by_name {
+        let in_part = |part: &Path| -> Vec<usize> {
+            let same = files.iter().copied();
+            same.filter(|&m| part_of[m] == part).collect()
+        };
+        let mut rowless: Vec<usize> = Vec::new();
+        for &m in files {
+            match parts.get(&part_of[m]).and_then(|p| p.details.get(name)) {
+                Some(Some(row)) if in_part(&part_of[m]).len() == 1 => {
+                    resolved[m].own = true;
+                    resolved[m].apply(row.taken_utc_secs, row.favorite);
+                }
+                Some(_) => {
+                    resolved[m].own = true;
+                    resolved[m].ambiguous = true;
+                }
+                None => rowless.push(m),
+            }
         }
-        // Cross-extension edited copy (e.g. IMG_1234-edited.jpg from IMG_1234.HEIC.json).
-        let (unnumbered, dup) = split_media_dup_num(&orig_lower);
-        let (orig_stem, _) = split_ext(&unnumbered);
-        if let Some(idx) = candidates
-            .iter()
-            .copied()
-            .find(|&i| sidecar_matches_stem(orig_stem, dup, &all[i]))
-        {
-            return Some(idx);
-        }
-    }
-
-    // 3. Live Photo / Motion Photo companion video matching still's sidecar.
-    if media_type(media_name) == Some(MediaType::Video) {
-        let (unnumbered, dup) = split_media_dup_num(&name_lower);
-        let (stem, _) = split_ext(&unnumbered);
-        let mut alt_stems = vec![stem.to_owned(), format!("{stem}.mp")];
-        if let Some(no_mp) = stem.strip_suffix(".mp")
-            && !no_mp.is_empty()
-        {
-            alt_stems.push(no_mp.to_owned());
-        }
-        for s in &alt_stems {
-            if let Some(idx) = candidates
+        if !rowless.is_empty() {
+            let spare: Vec<&Option<ICloudRow>> = parts
                 .iter()
-                .copied()
-                .find(|&i| sidecar_matches_stem(s, dup, &all[i]))
-            {
-                return Some(idx);
+                .filter(|(dir, _)| in_part(dir).is_empty())
+                .filter_map(|(_, p)| p.details.get(name))
+                .collect();
+            match (&rowless[..], &spare[..]) {
+                (_, []) => {}
+                (&[m], [Some(row)]) => {
+                    resolved[m].own = true;
+                    resolved[m].apply(row.taken_utc_secs, row.favorite);
+                }
+                _ => {
+                    for m in rowless {
+                        resolved[m].ambiguous = true;
+                    }
+                }
+            }
+        }
+
+        for (dir, part) in parts {
+            let Some(albums) = part.albums.get(name) else {
+                continue;
+            };
+            let here = in_part(dir);
+            // If only some of the parts have album lists, a list covers photos
+            // in the other parts too.
+            let per_part = files
+                .iter()
+                .all(|&m| parts.get(&part_of[m]).is_some_and(|p| p.has_albums));
+            match (&files[..], &here[..]) {
+                (&[m], _) => resolved[m].albums.extend(albums.iter().cloned()),
+                (_, &[m]) if per_part => resolved[m].albums.extend(albums.iter().cloned()),
+                _ => {
+                    for &m in files {
+                        resolved[m].ambiguous_album = true;
+                    }
+                }
             }
         }
     }
-
-    None
-}
-
-/// Cross-folder fallback used only when a photo had no sidecar in its own
-/// logical folder: accepts a match only if it is unambiguous (exactly one
-/// matching sidecar across all sources).
-fn match_takeout_sidecar_unique(
-    media_name: &str,
-    all_indices: &[usize],
-    all: &[TakeoutSidecar],
-) -> Option<usize> {
-    let name_lower: String = media_name.nfc().collect::<String>().to_lowercase();
-    let (unnumbered, dup) = split_media_dup_num(&name_lower);
-    let mut matches = all_indices
-        .iter()
-        .copied()
-        .filter(|&i| sidecar_matches_exact_or_truncated(&name_lower, &unnumbered, dup, &all[i]));
-    let first = matches.next()?;
-    if matches.next().is_some() {
-        return None;
-    }
-    Some(first)
 }
 
 /// Canonical stem used to pair a Live Photo or Motion Photo still with its
-/// companion video in the same logical folder.
-fn companion_key(mf: &MediaFile) -> (String, String, Option<u32>) {
-    let lower: String = mf.name.nfc().collect::<String>().to_lowercase();
+/// companion video.
+fn companion_key(name: &str) -> (String, Option<u32>) {
+    let lower: String = name.to_lowercase();
     let (unnumbered, dup) = split_media_dup_num(&lower);
     let (stem, _) = split_ext(&unnumbered);
     let stem = stem.strip_suffix(".mp").unwrap_or(stem);
-    (mf.logical_folder.clone(), stem.to_owned(), dup)
+    (stem.to_owned(), dup)
 }
 
-/// Shares `taken`, `favorite`, and album membership between Live Photo /
-/// Motion Photo pairs (still + companion video) in the same logical folder.
-fn propagate_companion_metadata(media: &[MediaFile], resolved: &mut [ResolvedMeta]) {
-    let mut groups: HashMap<(String, String, Option<u32>), Vec<usize>> = HashMap::new();
-    for (idx, mf) in media.iter().enumerate() {
-        groups.entry(companion_key(mf)).or_default().push(idx);
+/// Gives the video of a Live Photo or Motion Photo its still's capture time,
+/// favorite mark and albums. A video with metadata of its own only shares the
+/// still's name. `folders` holds the folder each file is paired within.
+fn propagate_companion_metadata(media: &[MediaFile], folders: &[PathBuf], resolved: &mut [ResolvedMeta]) {
+    let mut stills: HashMap<(&Path, String, Option<u32>), Vec<usize>> = HashMap::new();
+    for (m, mf) in media.iter().enumerate() {
+        if mf.media_kind == MediaType::Photo {
+            let (stem, dup) = companion_key(&mf.name);
+            stills.entry((&folders[m], stem, dup)).or_default().push(m);
+        }
     }
-
-    for indices in groups.values() {
-        let has_photo = indices.iter().any(|&i| media[i].media_kind == MediaType::Photo);
-        let has_video = indices.iter().any(|&i| media[i].media_kind == MediaType::Video);
-        if !has_photo || !has_video {
+    for (v, mf) in media.iter().enumerate() {
+        if mf.media_kind != MediaType::Video || resolved[v].own {
             continue;
         }
-        // Prefer the still photo's `taken`, falling back to the video's.
-        let taken = indices
-            .iter()
-            .filter(|&&i| media[i].media_kind == MediaType::Photo)
-            .find_map(|&i| resolved[i].taken_utc_secs)
-            .or_else(|| indices.iter().find_map(|&i| resolved[i].taken_utc_secs));
-        let favorite = indices.iter().any(|&i| resolved[i].favorite);
-        let any_matched = indices.iter().any(|&i| resolved[i].matched);
-        let mut albums = BTreeSet::new();
-        for &i in indices {
-            for a in &resolved[i].albums {
-                albums.insert(a.clone());
-            }
+        let (stem, dup) = companion_key(&mf.name);
+        let Some(pair) = stills.get(&(folders[v].as_path(), stem, dup)) else {
+            continue;
+        };
+        let beside: Vec<usize> = pair.iter().copied().filter(|&m| media[m].dir == mf.dir).collect();
+        let pair = if beside.is_empty() { pair } else { &beside };
+        let still = &resolved[pair[0]];
+        if !pair.iter().all(|&m| {
+            let r = &resolved[m];
+            r.taken_utc_secs == still.taken_utc_secs
+                && r.favorite == still.favorite
+                && r.albums == still.albums
+        }) {
+            resolved[v].ambiguous = true;
+            continue;
         }
-        for &i in indices {
-            if resolved[i].taken_utc_secs.is_none() {
-                resolved[i].taken_utc_secs = taken;
-            }
-            resolved[i].favorite |= favorite;
-            resolved[i].matched |= any_matched;
-            for a in &albums {
-                resolved[i].albums.insert(a.clone());
-            }
+        let (taken, favorite, matched) = (still.taken_utc_secs, still.favorite, still.matched);
+        let (ambiguous, ambiguous_album) = (still.ambiguous, still.ambiguous_album);
+        let albums = still.albums.clone();
+        let video = &mut resolved[v];
+        if matched {
+            video.apply(taken, favorite);
         }
+        video.albums.extend(albums);
+        video.ambiguous |= ambiguous;
+        video.ambiguous_album |= ambiguous_album;
     }
 }
 
@@ -1157,69 +1383,65 @@ pub(crate) fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
 // ---------------------------------------------------------------------------
 // Hand-written RFC 4180 CSV parser and iCloud date parser
 
-/// Parses an RFC 4180 CSV document, stripping any leading UTF-8 BOM and
-/// handling quoted fields, embedded commas, escaped quotes (`""`), and
-/// CRLF/LF/CR line endings.
-pub(crate) fn parse_csv(input: &str) -> Vec<Vec<String>> {
-    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let mut rows: Vec<Vec<String>> = Vec::new();
-    let mut row: Vec<String> = Vec::new();
-    let mut field = String::new();
-    let mut in_quotes = false;
-    let mut chars = input.chars().peekable();
+/// Rows of an RFC 4180 CSV document, one at a time: strips a leading UTF-8
+/// BOM and handles quoted fields, embedded commas, escaped quotes (`""`), and
+/// CRLF/LF/CR line endings. Empty lines are skipped.
+struct CsvRows<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+}
 
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    field.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                field.push(c);
+impl<'a> CsvRows<'a> {
+    fn new(input: &'a str) -> Self {
+        CsvRows {
+            chars: input.strip_prefix('\u{feff}').unwrap_or(input).chars().peekable(),
+        }
+    }
+}
+
+impl Iterator for CsvRows<'_> {
+    type Item = Vec<String>;
+
+    fn next(&mut self) -> Option<Vec<String>> {
+        let mut row: Vec<String> = Vec::new();
+        let mut field = String::new();
+        let mut in_quotes = false;
+        let push = |row: &mut Vec<String>, field: &mut String| {
+            let f = std::mem::take(field);
+            if row.len() < MAX_CSV_FIELDS {
+                row.push(f);
             }
-        } else {
+        };
+        while let Some(c) = self.chars.next() {
             match c {
-                '"' if field.is_empty() => {
-                    in_quotes = true;
-                }
-                ',' => {
-                    row.push(std::mem::take(&mut field));
-                }
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                    }
-                    row.push(std::mem::take(&mut field));
-                    if !(row.len() == 1 && row[0].is_empty()) {
-                        rows.push(std::mem::take(&mut row));
+                '"' if in_quotes => {
+                    if self.chars.next_if_eq(&'"').is_some() {
+                        field.push('"');
                     } else {
-                        row.clear();
+                        in_quotes = false;
                     }
                 }
-                '\n' => {
-                    row.push(std::mem::take(&mut field));
-                    if !(row.len() == 1 && row[0].is_empty()) {
-                        rows.push(std::mem::take(&mut row));
-                    } else {
-                        row.clear();
+                _ if in_quotes => field.push(c),
+                '"' if field.is_empty() => in_quotes = true,
+                ',' => push(&mut row, &mut field),
+                '\r' | '\n' => {
+                    if c == '\r' {
+                        self.chars.next_if_eq(&'\n');
                     }
+                    push(&mut row, &mut field);
+                    if row.len() > 1 || !row[0].is_empty() {
+                        return Some(row);
+                    }
+                    row.clear();
                 }
-                other => field.push(other),
+                _ => field.push(c),
             }
         }
-    }
-
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        if !(row.len() == 1 && row[0].is_empty()) {
-            rows.push(row);
+        if field.is_empty() && row.is_empty() {
+            return None;
         }
+        push(&mut row, &mut field);
+        Some(row)
     }
-
-    rows
 }
 
 fn find_csv_column(header: &[String], wanted: &[&str]) -> Option<usize> {
@@ -1385,6 +1607,7 @@ mod tests {
     fn mk_sidecar(name: &str, title: Option<&str>, ts: i64) -> TakeoutSidecar {
         let (base_lower, raw_base_lower, dup_num) = parse_sidecar_name(name);
         TakeoutSidecar {
+            dir: PathBuf::new(),
             logical_folder: "Photos from 2023".into(),
             base_lower,
             raw_base_lower,
@@ -1392,6 +1615,7 @@ mod tests {
             title_lower: title.map(|t| t.nfc().collect::<String>().to_lowercase()),
             taken_utc_secs: Some(ts),
             favorite: false,
+            shared_base: false,
         }
     }
 
@@ -1414,7 +1638,7 @@ mod tests {
 
     #[test]
     fn takeout_sidecar_matching_covers_all_google_rules() {
-        let sidecars = vec![
+        let mut sidecars = vec![
             // 0: classic .json
             mk_sidecar("IMG_0001.jpg.json", Some("IMG_0001.jpg"), 1001),
             // 1: full .supplemental-metadata.json
@@ -1465,8 +1689,19 @@ mod tests {
             ),
         ];
         let all: Vec<usize> = (0..sidecars.len()).collect();
+        mark_shared_bases(&mut sidecars);
         let ts = |name: &str| {
-            match_takeout_sidecar(name, &all, &sidecars).and_then(|i| sidecars[i].taken_utc_secs)
+            let lower = name.nfc().collect::<String>().to_lowercase();
+            let found = match find_own_sidecar(&lower, &all, &sidecars, true) {
+                Found::None if media_type(name) == Some(MediaType::Video) => {
+                    find_companion_sidecar(&lower, &all, &sidecars)
+                }
+                f => f,
+            };
+            match found {
+                Found::One(i) => sidecars[i].taken_utc_secs,
+                _ => None,
+            }
         };
 
         assert_eq!(ts("IMG_0001.jpg"), Some(1001));
@@ -1513,7 +1748,7 @@ mod tests {
                    \"Beach, 2023.jpg\",yes,\"Monday January 1, 2024 12:34 PM GMT\"\r\n\
                    \"Quote \"\"Test\"\".HEIC\",no,\"Tuesday October 24, 2023 9:05 AM GMT\"\n\
                    plain.png,yes,2023-07-15T14:30:00Z";
-        let rows = parse_csv(raw);
+        let rows: Vec<_> = CsvRows::new(raw).collect();
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0], vec!["imgName", "favorite", "originalCreationDate"]);
         assert_eq!(
@@ -1554,6 +1789,9 @@ mod tests {
             civil_to_unix_secs(2023, 7, 15, 14, 30, 45)
         );
         assert!(parse_icloud_date_utc_secs("not a date").is_none());
+        // Years no camera wrote, up to ones that overflow.
+        assert!(parse_icloud_date_utc_secs("9223372036854775807-01-01 00:00").is_none());
+        assert!(parse_icloud_date_utc_secs("275000-01-01 00:00").is_none());
     }
 
     #[test]

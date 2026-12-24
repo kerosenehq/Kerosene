@@ -147,7 +147,12 @@ pub fn utc_secs_to_local_wall_ms(utc_secs: i64) -> Option<i64> {
     wall_secs.checked_mul(1000)
 }
 
-/// Converts a Gregorian civil date/time (UTC) to Unix seconds.
+/// Years a photo can plausibly carry. An export's date outside them is
+/// damaged, and far-off ones overflow here or in a client's date type.
+const YEARS: std::ops::RangeInclusive<i64> = 1800..=2999;
+
+/// Converts a Gregorian civil date/time (UTC) to Unix seconds, or `None` for
+/// an invalid date or a year outside [`YEARS`].
 /// Inverse of `kerosene_client::time::civil` (Howard Hinnant's `days_from_civil`).
 pub(crate) fn civil_to_unix_secs(
     year: i64,
@@ -157,7 +162,13 @@ pub(crate) fn civil_to_unix_secs(
     min: u32,
     sec: u32,
 ) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+    if !YEARS.contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 59
+    {
         return None;
     }
     let y = if month <= 2 { year - 1 } else { year };
@@ -193,6 +204,10 @@ mod tests {
         }
         assert!(civil_to_unix_secs(2023, 13, 1, 0, 0, 0).is_none());
         assert!(civil_to_unix_secs(2023, 1, 1, 24, 0, 0).is_none());
+        assert!(civil_to_unix_secs(i64::MIN, 1, 1, 0, 0, 0).is_none());
+        assert!(civil_to_unix_secs(i64::MAX, 1, 1, 0, 0, 0).is_none());
+        assert!(utc_secs_to_local_wall_ms(8_640_000_000_000).is_none());
+        assert!(utc_secs_to_local_wall_ms(i64::MAX).is_none());
     }
 
     #[test]

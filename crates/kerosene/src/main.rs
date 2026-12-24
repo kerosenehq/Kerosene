@@ -1253,6 +1253,12 @@ fn import(
                 total.unrecognized_csv
             ));
         }
+        if total.metadata_ambiguous > 0 {
+            say(&format!(
+                "photos with some metadata left out (their file name fits several photos): {}\n",
+                total.metadata_ambiguous
+            ));
+        }
         if let Some(tz) = total.time_zone {
             say(&format!("time zone for sidecar/CSV times: {tz}\n"));
             if tz.is_utc {

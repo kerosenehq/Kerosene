@@ -461,6 +461,9 @@ docker compose run --rm -e TZ=Europe/Istanbul -v ~/takeout:/import:ro cli \
      "Storage saver" copies are recompressed, so they do not match the
      originals. Both files of a Live Photo or motion photo
      pair are imported with the same date, favorite mark and albums.
+     Cameras reuse file names; when a sidecar, CSV row or album list could
+     mean several photos, none of them gets it, and the summary counts those
+     photos.
    - **Not kept:** descriptions, people/face tags, sidecar `geoData`
      (location continues to come from EXIF), and Live Photo pairing links.
    - **Time zone:** sidecar and CSV capture times are UTC instants and are

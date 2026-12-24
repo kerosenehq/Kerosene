@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use kerosene_crypto::{KdfParams, MediaKind, NodeId, Password, testing};
 use kerosene_vault::media::{MediaInfo, MediaUpdate};
-use kerosene_vault::{ImportOptions, OpenOptions, Unlock, Vault, import, import_many, verify};
+use kerosene_vault::{ImportOptions, ImportReport, OpenOptions, Unlock, Vault, import, import_many, verify};
 
 fn kdf() -> KdfParams {
     testing::insecure_params(256, 1, 1).unwrap()
@@ -548,4 +548,306 @@ fn takeout_skips_photos_already_in_vault_under_another_name() {
     .unwrap();
     assert_eq!(r.files, 0);
     assert_eq!(v.tree().seq(), seq);
+}
+
+const Y2019: i64 = 1_560_000_000;
+const Y2023: i64 = 1_690_000_000;
+
+fn put(path: PathBuf, bytes: &[u8]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+fn sidecar(title: &str, taken: i64, favorite: bool) -> Vec<u8> {
+    format!(r#"{{"title":"{title}","photoTakenTime":{{"timestamp":"{taken}"}},"favorited":{favorite}}}"#)
+        .into_bytes()
+}
+
+fn run_import(v: &mut Vault, sources: &[PathBuf]) -> ImportReport {
+    let root = v.tree().photos_root();
+    import_many(v, sources, root, ImportOptions::default(), &mut |_| {}).unwrap()
+}
+
+/// `(taken as a date, favorite, albums)` of the photo with this content size:
+/// photos of one name get " (n)" names in an order these tests do not fix.
+fn meta_by_size(v: &Vault, size: usize) -> (Option<i64>, bool, Vec<String>) {
+    let found: Vec<_> = v
+        .tree()
+        .children(&v.tree().photos_root())
+        .into_iter()
+        .filter(|(_, e)| e.record.size == Some(size as u64))
+        .collect();
+    assert_eq!(found.len(), 1, "one photo of {size} bytes");
+    let (id, e) = &found[0];
+    let mut albums: Vec<String> = album_names_of(v, id).into_iter().collect();
+    albums.sort();
+    // Days, so that the test host's time zone does not matter.
+    let day = e.record.taken.map(|t| (t + 43_200_000).div_euclid(86_400_000));
+    (day, e.record.favorite.is_some(), albums)
+}
+
+fn near(day: Option<i64>, utc_secs: i64) -> bool {
+    day.is_some_and(|d| (d - utc_secs / 86_400).abs() <= 1)
+}
+
+/// Cameras reuse names, uncompressed RAW files share sizes, and unpacking can
+/// give every file one time: only the content tells such photos apart.
+#[test]
+fn same_name_size_and_time_with_other_content_is_imported() {
+    let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let raw = |root: &Path, year: &str, byte: u8| {
+        let p = root.join(format!("Takeout/Google Photos/Photos from {year}/DSC00001.ARW"));
+        put(p.clone(), &[byte; 4096]);
+        let f = fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(time).unwrap();
+    };
+
+    // Two exports, one after the other.
+    let dir = scratch("same-name-two-runs");
+    let mut v = new_vault(&dir);
+    raw(&dir.join("one"), "2019", 1);
+    raw(&dir.join("two"), "2019", 2);
+    assert_eq!(run_import(&mut v, &[dir.join("one")]).files, 1);
+    let r = run_import(&mut v, &[dir.join("two")]);
+    assert_eq!((r.files, r.skipped_existing), (1, 0));
+    assert_eq!(photos_by_name(&v).len(), 2);
+    // Both are found again.
+    for export in ["one", "two"] {
+        let r = run_import(&mut v, &[dir.join(export)]);
+        assert_eq!((r.files, r.skipped_existing), (0, 1), "{export}");
+    }
+}
+
+#[test]
+fn icloud_parts_keep_their_own_rows_and_albums() {
+    let dir = scratch("icloud-parts");
+    let mut v = new_vault(&dir);
+    let part = |n: u32| dir.join(format!("in/iCloud Photos Part {n} of 2"));
+    let details = |rows: &str| format!("imgName,fileChecksum,favorite,originalCreationDate\n{rows}");
+    put(part(1).join("Photos/IMG_0001.JPG"), &[1; 101]);
+    put(part(2).join("Photos/IMG_0001.JPG"), &[2; 102]);
+    put(
+        part(1).join("Photos/Photo Details.csv"),
+        details("IMG_0001.JPG,a,yes,\"Monday January 7, 2019 10:00 AM GMT\"\n").as_bytes(),
+    );
+    put(
+        part(2).join("Photos/Photo Details.csv"),
+        details("IMG_0001.JPG,b,no,\"Monday July 3, 2023 10:00 AM GMT\"\nONLY_ROW_HERE.JPG,c,yes,2023-07-04T10:00:00Z\n")
+            .as_bytes(),
+    );
+    put(part(1).join("Albums/Winter.csv"), b"Images\nIMG_0001.JPG\n");
+    put(part(2).join("Albums/Summer.csv"), b"Images\nIMG_0001.JPG\n");
+    // Its row is in the other part, and no other file has this name.
+    put(part(1).join("Photos/ONLY_ROW_HERE.JPG"), &[3; 103]);
+    // A Live Photo in one part does not pair with a video of the other.
+    put(part(2).join("Photos/IMG_0001.MOV"), &[4; 104]);
+
+    let r = run_import(&mut v, &[dir.join("in")]);
+    assert_eq!((r.files, r.metadata_ambiguous), (4, 0));
+    let (day, fav, albums) = meta_by_size(&v, 101);
+    assert!(near(day, 1_546_855_200) && fav);
+    assert_eq!(albums, ["Winter"]);
+    for size in [102, 104] {
+        let (day, fav, albums) = meta_by_size(&v, size);
+        assert!(near(day, 1_688_378_400) && !fav, "{size}");
+        assert_eq!(albums, ["Summer"]);
+    }
+    let (day, fav, _) = meta_by_size(&v, 103);
+    assert!(near(day, 1_688_464_800) && fav);
+}
+
+/// When nothing tells which photo a row means, none gets it, and it is counted.
+#[test]
+fn icloud_ambiguous_names_get_no_metadata() {
+    let dir = scratch("icloud-ambiguous");
+    let mut v = new_vault(&dir);
+    let part = |n: u32| dir.join(format!("in/iCloud Photos Part {n} of 3"));
+    for n in 1..=2u32 {
+        put(
+            part(n).join("Photos/IMG_0001.JPG"),
+            &vec![n as u8; 100 + n as usize],
+        );
+        // Two different rows for one name, and an album list in one part only.
+        put(
+            part(n).join("Photos/IMG_0002.JPG"),
+            &vec![n as u8; 200 + n as usize],
+        );
+        let csv = "imgName,favorite,originalCreationDate\n\
+                   IMG_0002.JPG,yes,2019-01-07T10:00:00Z\nIMG_0002.JPG,no,2023-01-07T10:00:00Z\n";
+        put(part(n).join("Photos/Photo Details.csv"), csv.as_bytes());
+    }
+    put(part(1).join("Albums/Trip.csv"), b"Images\nIMG_0001.JPG\n");
+    let csv = b"imgName,favorite,originalCreationDate\nIMG_0001.JPG,yes,2019-01-07T10:00:00Z\n";
+    put(part(3).join("Photos/Photo Details.csv"), csv);
+
+    let r = run_import(&mut v, &[dir.join("in")]);
+    assert_eq!((r.files, r.metadata_matched, r.metadata_ambiguous), (4, 0, 4));
+    for size in [101, 102, 201, 202] {
+        assert_eq!(meta_by_size(&v, size), (None, false, vec![]), "{size}");
+    }
+}
+
+#[test]
+fn a_video_with_its_own_metadata_is_not_a_live_photo() {
+    let dir = scratch("own-video");
+    let mut v = new_vault(&dir);
+    let icloud = dir.join("in/iCloud Photos");
+    put(icloud.join("Photos/IMG_0002.HEIC"), &[1; 101]);
+    put(icloud.join("Photos/IMG_0002.MOV"), &[2; 102]);
+    put(
+        icloud.join("Photos/Photo Details.csv"),
+        b"imgName,favorite,originalCreationDate\n\
+          IMG_0002.HEIC,yes,2023-07-01T10:00:00Z\nIMG_0002.MOV,no,2017-01-01T10:00:00Z\n",
+    );
+    put(icloud.join("Albums/Wedding.csv"), b"Images\nIMG_0002.HEIC\n");
+    run_import(&mut v, &[dir.join("in")]);
+    assert_eq!(meta_by_size(&v, 101).2, ["Wedding"]);
+    let (day, fav, albums) = meta_by_size(&v, 102);
+    assert!(near(day, 1_483_264_800) && !fav && albums.is_empty());
+
+    // The same in a Takeout, where a still of another format shares the stem too.
+    let dir = scratch("own-video-takeout");
+    let mut v = new_vault(&dir);
+    let year = dir.join("Takeout/Google Photos/Photos from 2023");
+    for (name, size, taken, fav) in [
+        ("IMG_1.HEIC", 101, Y2023, true),
+        ("IMG_1.MOV", 102, Y2019, false),
+        ("IMG_2.HEIC", 103, Y2023, true),
+        ("IMG_2.JPG", 104, Y2019, false),
+    ] {
+        put(year.join(name), &vec![1; size]);
+        put(year.join(format!("{name}.json")), &sidecar(name, taken, fav));
+    }
+    put(year.join("IMG_2.MOV"), &[1; 105]);
+    let r = run_import(&mut v, &[dir.join("Takeout")]);
+    let (day, fav, _) = meta_by_size(&v, 102);
+    assert!(near(day, Y2019) && !fav);
+    assert!(!meta_by_size(&v, 104).1);
+    // Two stills disagree: the video gets neither.
+    assert_eq!(meta_by_size(&v, 105), (None, false, vec![]));
+    assert_eq!(r.metadata_ambiguous, 1);
+}
+
+#[test]
+fn a_sidecar_is_not_given_to_another_photo_of_the_same_name() {
+    // 2023 has no sidecar; 2019's belongs to 2019's photo.
+    let dir = scratch("other-year");
+    let mut v = new_vault(&dir);
+    let g = dir.join("Takeout/Google Photos");
+    let s = sidecar("IMG_0001.jpg", Y2019, true);
+    put(g.join("Photos from 2019/IMG_0001.jpg"), &[1; 101]);
+    put(g.join("Photos from 2019/IMG_0001.jpg.json"), &s);
+    put(g.join("Photos from 2023/IMG_0001.jpg"), &[2; 102]);
+    // Nor is one whose photo is missing from the export.
+    put(
+        g.join("Photos from 2019/IMG_0009.jpg.json"),
+        &sidecar("IMG_0009.jpg", Y2019, true),
+    );
+    put(g.join("Photos from 2023/IMG_0009.jpg"), &[2; 103]);
+    // A photo of another name in an album folder still finds its sidecar.
+    put(g.join("Trip/IMG_0005.jpg"), &[3; 104]);
+    put(
+        g.join("Photos from 2023/IMG_0005.jpg.json"),
+        &sidecar("IMG_0005.jpg", Y2023, true),
+    );
+    run_import(&mut v, &[dir.join("Takeout")]);
+    let (day, fav, _) = meta_by_size(&v, 101);
+    assert!(near(day, Y2019) && fav);
+    assert_eq!(meta_by_size(&v, 102), (None, false, vec![]));
+    assert_eq!(meta_by_size(&v, 103), (None, false, vec![]));
+    let (day, fav, albums) = meta_by_size(&v, 104);
+    assert!(near(day, Y2023) && fav);
+    assert_eq!(albums, ["Trip"]);
+
+    // Two people's exports hold the same folder and file names.
+    let dir = scratch("two-accounts");
+    let mut v = new_vault(&dir);
+    for (who, size, taken, fav) in [("a", 101, Y2023, true), ("b", 102, Y2023 + 9 * 86_400, false)] {
+        let year = dir.join(who).join("Takeout/Google Photos/Photos from 2023");
+        put(year.join("IMG_0001.jpg"), &vec![1; size]);
+        put(
+            year.join("IMG_0001.jpg.json"),
+            &sidecar("IMG_0001.jpg", taken, fav),
+        );
+    }
+    run_import(&mut v, &[dir.join("a"), dir.join("b")]);
+    let (day, fav, _) = meta_by_size(&v, 101);
+    assert!(near(day, Y2023) && fav);
+    let (day, fav, _) = meta_by_size(&v, 102);
+    assert!(near(day, Y2023 + 9 * 86_400) && !fav);
+}
+
+#[test]
+fn year_folders_passed_as_sources_stay_apart() {
+    let dir = scratch("year-sources");
+    let mut v = new_vault(&dir);
+    let year = |y: u32| dir.join(format!("Photos from {y}"));
+    for (y, size, taken, fav) in [(2019, 101, Y2019, true), (2023, 102, Y2023, false)] {
+        put(year(y).join("IMG_0001.jpg"), &vec![1; size]);
+        put(
+            year(y).join("IMG_0001.jpg.json"),
+            &sidecar("IMG_0001.jpg", taken, fav),
+        );
+    }
+    run_import(&mut v, &[year(2019), year(2023)]);
+    let (day, fav, _) = meta_by_size(&v, 101);
+    assert!(near(day, Y2019) && fav);
+    let (day, fav, _) = meta_by_size(&v, 102);
+    assert!(near(day, Y2023) && !fav);
+}
+
+#[test]
+fn long_names_that_differ_after_the_cut_keep_their_own_sidecars() {
+    let dir = scratch("long-names");
+    let mut v = new_vault(&dir);
+    let year = dir.join("Takeout/Google Photos/Photos from 2023");
+    // Google cuts sidecar names at 46 characters.
+    let cut = "Our long holiday in the mountains of Austria 0";
+    assert_eq!(cut.len(), 46);
+    for (n, size) in [(1, 101), (2, 102), (3, 103)] {
+        put(year.join(format!("{cut}{n}.jpg")), &vec![1; size]);
+    }
+    put(
+        year.join(format!("{cut}.json")),
+        &sidecar(&format!("{cut}1.jpg"), Y2019, true),
+    );
+    put(
+        year.join(format!("{cut}(1).json")),
+        &sidecar(&format!("{cut}2.jpg"), Y2023, false),
+    );
+    run_import(&mut v, &[dir.join("Takeout")]);
+    let (day, fav, _) = meta_by_size(&v, 101);
+    assert!(near(day, Y2019) && fav);
+    let (day, fav, _) = meta_by_size(&v, 102);
+    assert!(near(day, Y2023) && !fav);
+    // The third has no sidecar.
+    assert_eq!(meta_by_size(&v, 103), (None, false, vec![]));
+}
+
+#[test]
+fn oversized_metadata_and_absurd_dates_are_left_out() {
+    let dir = scratch("oversized");
+    let mut v = new_vault(&dir);
+    let year = dir.join("Takeout/Google Photos/Photos from 2023");
+    put(year.join("A.jpg"), &[1; 101]);
+    put(
+        year.join("A.jpg.json"),
+        &sidecar("A.jpg", 99_999_999_999_999, true),
+    );
+    fs::File::create(year.join("big.json"))
+        .unwrap()
+        .set_len(300 << 20)
+        .unwrap();
+    let icloud = dir.join("iCloud Photos/Photos");
+    put(icloud.join("B.jpg"), &[1; 102]);
+    let csv = b"imgName,favorite,originalCreationDate\nB.jpg,yes,9223372036854775807-01-01 00:00\n";
+    put(icloud.join("Photo Details.csv"), csv);
+    let big = fs::File::create(icloud.join("Photo Details-1.csv")).unwrap();
+    big.set_len(300 << 20).unwrap();
+
+    let r = run_import(&mut v, &[dir.join("Takeout"), dir.join("iCloud Photos")]);
+    assert_eq!((r.files, r.read_errors, r.taken_from_metadata), (2, 2, 0));
+    for size in [101, 102] {
+        assert_eq!(meta_by_size(&v, size), (None, true, vec![]), "{size}");
+    }
 }
