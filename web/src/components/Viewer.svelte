@@ -39,6 +39,7 @@
   let files = $state(untrack(() => [...initial]));
   let index = $state(untrack(() => start));
   let item = $derived(files[index]);
+  let itemId = $derived(item.id);
   let type = $derived(fileType(item.name, item.kind));
   let isCsv = $derived(item.name.toLowerCase().endsWith('.csv'));
   let zoom = $state<number | null>(null);
@@ -169,8 +170,10 @@
     return s;
   }
 
+  // Only when another file is shown: a favorite mark also replaces the item
+  // object, but its image does not load again.
   $effect(() => {
-    void item.id;
+    void itemId;
     const cur = untrack(() => item);
     const curType = untrack(() => type);
     const curCsv = untrack(() => isCsv);
@@ -265,7 +268,12 @@
     setZoom(null);
   }
 
+  let root: HTMLDivElement | undefined = $state();
+
   function key(e: KeyboardEvent) {
+    // A dialog over the viewer ("Add to album") and text fields keep their keys.
+    if ([...document.querySelectorAll('[aria-modal="true"]')].some((d) => d !== root)) return;
+    if (e.key !== 'Escape' && e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable]')) return;
     if (e.key === 'Escape') {
       if (detailsOpen) detailsOpen = false;
       else onClose();
@@ -568,7 +576,7 @@
 
 <svelte:window onkeydown={key} />
 
-<div class="viewer" role="dialog" aria-modal="true" aria-label={item.name}>
+<div class="viewer" role="dialog" aria-modal="true" aria-label={item.name} bind:this={root}>
   <div class="v-main">
   <header class="v-top">
     <div class="v-name">

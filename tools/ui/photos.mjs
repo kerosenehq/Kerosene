@@ -179,6 +179,38 @@ await session('desktop', { viewport: { width: 1440, height: 2800 } }, async (pag
   assert.equal(z100.pct, 100, `expected 100%, got ${z100.pct}%`);
   assert.ok(Math.abs(z100.width - 1200) <= 2, `100% width should match 1200px, got ${z100.width}`);
   assert.ok(z100.scrollH > z100.clientH, `100% portrait should be scrollable: ${JSON.stringify(z100)}`);
+  // Marking a favorite keeps the zoom and its controls.
+  const heart = page.locator('.viewer .v-actions [aria-label="Favorite"]');
+  for (const on of ['true', 'false']) {
+    await heart.click();
+    await page.waitForFunction((on) => document.querySelector('.viewer .v-actions [aria-label="Favorite"]')?.getAttribute('aria-pressed') === on, on);
+    await page.waitForTimeout(300);
+    assert.deepEqual(await readZoom(), z100, `favorite ${on} keeps the zoom`);
+  }
+  await page.keyboard.press('0');
+  assert.equal((await readZoom()).zoomed, false, '0 returns to fit after a favorite');
+  await page.keyboard.press('+');
+  await page.waitForFunction(() => document.querySelector('.viewer .v-stage')?.classList.contains('zoomed'));
+
+  // Add to album opens over the viewer and keeps its keys.
+  await page.click('.viewer [aria-label="Add to album"]');
+  const field = page.locator('.modal input.field');
+  await field.click();
+  await page.keyboard.type('Trip 2020-10+=');
+  assert.equal(await field.inputValue(), 'Trip 2020-10+=');
+  await page.keyboard.press('Home');
+  await page.keyboard.press('Delete');
+  assert.equal(await field.inputValue(), 'rip 2020-10+=');
+  const shown = await page.getAttribute('.viewer', 'aria-label');
+  await page.keyboard.press('ArrowRight');
+  await page.locator('.modal h2').click();
+  await page.keyboard.press('Delete');
+  await page.waitForTimeout(300);
+  assert.equal(await page.getAttribute('.viewer', 'aria-label'), shown, 'the viewer ignores keys typed in the dialog');
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('.modal', { state: 'detached' });
+  assert.equal(await page.locator('.viewer').count(), 1, 'Escape closes only the dialog');
+
   await page.click('.viewer .v-zpct');
   const zFitAgain = await checkFit('portrait 1366x768 after 100%');
   assert.equal(zFitAgain.pct, p1366.pct);

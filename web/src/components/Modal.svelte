@@ -40,6 +40,13 @@
     box-shadow: var(--shadow-pop);
     animation: modalin 0.18s var(--ease);
   }
+  /* Opened from the viewer (z-index 80), e.g. "Add to album". */
+  :global(body:has(.viewer)) .scrim {
+    z-index: 90;
+  }
+  :global(body:has(.viewer)) .modal {
+    z-index: 91;
+  }
   @keyframes modalin {
     from {
       opacity: 0;
