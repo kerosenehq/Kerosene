@@ -1167,16 +1167,7 @@ impl AppState {
     }
 
     fn panic_lock(&self, entries: &[LogEntry]) {
-        // Lock first and immediately kill all drop-upload sessions and pause new
-        // drop uploads until a key holder unlocks the vault again.
-        {
-            // Under this mutex, a finishing unlock cannot lift the pause again.
-            let mut sessions = self.0.sessions.lock().unwrap();
-            self.0.drop_paused.store(true, Ordering::SeqCst);
-            sessions.clear();
-        }
-        self.0.drop_sessions.lock().unwrap().clear();
-        self.0.drop_challenges.lock().unwrap().clear();
+        // Lock first; this also ends and pauses drop uploads.
         self.lock_with_reason(lock_reason::PANIC);
         let target = self.drop_target();
         let mut dl = self.0.drop_logger.lock().unwrap_or_else(|e| e.into_inner());
@@ -1207,13 +1198,22 @@ impl AppState {
     }
 
     /// Locks with an explicit reason code (`lock_reason::*` in FORMAT.md section 16.4).
+    /// A panic also ends all drop-upload sessions and pauses new drop uploads
+    /// until a key holder unlocks the vault again.
     pub fn lock_with_reason(&self, reason: u64) {
         let unlocked = {
             // One step, as in `open`: no unlock can finish in between.
             let mut sessions = self.0.sessions.lock().unwrap();
             sessions.clear();
+            if reason == lock_reason::PANIC {
+                self.0.drop_paused.store(true, Ordering::SeqCst);
+            }
             self.0.unlocked.write().unwrap().take()
         };
+        if reason == lock_reason::PANIC {
+            self.0.drop_sessions.lock().unwrap().clear();
+            self.0.drop_challenges.lock().unwrap().clear();
+        }
         self.0.challenges.lock().unwrap().clear();
         let _ = self.0.events.send(r#"{"kind":"locked"}"#.to_owned());
         if let Some(unlocked) = unlocked {
