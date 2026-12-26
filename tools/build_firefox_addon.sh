@@ -4,7 +4,8 @@
 # fixed file timestamps, so the same sources give the same zip contents.
 #   tools/build_firefox_addon.sh [OUT_DIR]     (default: target/firefox-addon)
 # Needs bash, python3, clang with the wasm32 target, and rustc (its bundled
-# rust-lld links the wasm). See docs/ADDON_BUILD.md for the versions used.
+# rust-lld links the wasm). Tested with clang 23.1.5 and rustc 1.99.1; other
+# versions may give different wasm bytes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
