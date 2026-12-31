@@ -500,18 +500,29 @@ fn prepare_system_tls(
         );
     }
 
-    if system_tls_dir.exists() {
-        match kerosene_server::tls::check_reusable(system_tls_dir, required_names, now_unix) {
+    // The server prefers the certificate of a vault outside the default folder
+    // that has its own; the system one can belong to another vault.
+    let in_use = kerosene_server::tls::resolve_dir_with(data_dir, system_tls_dir);
+    let own = in_use != system_tls_dir && in_use.join("ca.crt").exists();
+    let tls_dir = if own { in_use.as_path() } else { system_tls_dir };
+    let generate = || {
+        if own {
+            kerosene_server::tls::generate(data_dir, gen_names)
+        } else {
+            kerosene_server::tls::generate_system(system_tls_dir, gen_names, kerosene_gid)
+        }
+    };
+
+    if tls_dir.exists() {
+        match kerosene_server::tls::check_reusable(tls_dir, required_names, now_unix) {
             Ok(fp) => {
-                kerosene_server::tls::ensure_system_perms(system_tls_dir, kerosene_gid).map_err(|e| {
-                    format!(
-                        "failed to update permissions on {}: {e}",
-                        system_tls_dir.display()
-                    )
-                })?;
+                if !own {
+                    kerosene_server::tls::ensure_system_perms(tls_dir, kerosene_gid)
+                        .map_err(|e| format!("failed to update permissions on {}: {e}", tls_dir.display()))?;
+                }
                 println!(
                     "== Reusing TLS certificate in {} (CA fingerprint {fp})",
-                    system_tls_dir.display()
+                    tls_dir.display()
                 );
                 return Ok(if migrated {
                     TlsSetupAction::MigratedAndReused(fp)
@@ -520,20 +531,13 @@ fn prepare_system_tls(
                 });
             }
             Err(reason) => {
-                println!(
-                    "== Replacing TLS certificate in {} ({reason})",
-                    system_tls_dir.display()
-                );
-                let fp = kerosene_server::tls::generate_system(system_tls_dir, gen_names, kerosene_gid)
-                    .map_err(|e| {
-                        format!(
-                            "failed to generate TLS certificate in {}: {e}",
-                            system_tls_dir.display()
-                        )
-                    })?;
+                println!("== Replacing TLS certificate in {} ({reason})", tls_dir.display());
+                let fp = generate().map_err(|e| {
+                    format!("failed to generate TLS certificate in {}: {e}", tls_dir.display())
+                })?;
                 println!(
                     "== Created new TLS certificate in {} (CA fingerprint {fp})",
-                    system_tls_dir.display()
+                    tls_dir.display()
                 );
                 return Ok(TlsSetupAction::Replaced {
                     reason,
@@ -543,15 +547,11 @@ fn prepare_system_tls(
         }
     }
 
-    let fp = kerosene_server::tls::generate_system(system_tls_dir, gen_names, kerosene_gid).map_err(|e| {
-        format!(
-            "failed to generate TLS certificate in {}: {e}",
-            system_tls_dir.display()
-        )
-    })?;
+    let fp = generate()
+        .map_err(|e| format!("failed to generate TLS certificate in {}: {e}", tls_dir.display()))?;
     println!(
         "== Created TLS certificate in {} (CA fingerprint {fp})",
-        system_tls_dir.display()
+        tls_dir.display()
     );
     Ok(TlsSetupAction::Created(fp))
 }
@@ -1546,6 +1546,43 @@ listening on https://127.0.0.1:8443
         assert_eq!(migrated, TlsSetupAction::MigratedAndReused(legacy_fp));
         assert!(!data.join("tls").exists());
         assert!(sys.join("ca.crt").is_file());
+
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The server uses the certificate of a vault outside the default folder
+    /// that has its own, so setup checks and replaces that one.
+    #[test]
+    fn prepare_system_tls_uses_the_certificate_the_server_uses() {
+        use kerosene_server::tls::{ca_fingerprint_in_dir, generate, generate_system, resolve_dir_with};
+        let d = temp_dir("tls-own");
+        let data = d.join("vault");
+        let sys = d.join("etc/kerosene/tls");
+        fs::create_dir_all(&data).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let sys_fp = generate_system(&sys, &["nas.local".into()], 0).unwrap();
+        let own_fp = generate(&data, &["vault.local".into()]).unwrap();
+        assert_eq!(resolve_dir_with(&data, &sys), data.join("tls"));
+
+        // Only the vault's own certificate has this name.
+        let names = vec!["vault.local".into()];
+        let action = prepare_system_tls(&data, &sys, 0, &names, &names, now).unwrap();
+        assert_eq!(action, TlsSetupAction::Reused(own_fp.clone()));
+
+        // Only the system certificate has this name.
+        let names = vec!["nas.local".into()];
+        let action = prepare_system_tls(&data, &sys, 0, &names, &names, now).unwrap();
+        let TlsSetupAction::Replaced { reason, fingerprint } = action else {
+            panic!("expected Replaced, got {action:?}");
+        };
+        assert!(reason.contains("nas.local"), "{reason}");
+        assert_ne!(fingerprint, own_fp);
+        assert_eq!(resolve_dir_with(&data, &sys), data.join("tls"));
+        assert_eq!(ca_fingerprint_in_dir(&data.join("tls")).unwrap(), fingerprint);
+        assert_eq!(ca_fingerprint_in_dir(&sys).unwrap(), sys_fp);
 
         fs::remove_dir_all(&d).unwrap();
     }

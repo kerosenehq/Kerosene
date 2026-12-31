@@ -232,7 +232,9 @@ On a reinstall, `kerosene setup` reuses `/etc/kerosene/tls` when the
 certificate is still valid and still names this host; otherwise it creates a
 new one and prints why. On an upgrade from 1.3.x, `kerosene setup` moves
 `DATA/tls` to `/etc/kerosene/tls` once (copying, verifying, then removing the
-old files; if it is interrupted, run it again). Docker installs are unchanged and keep the certificate in
+old files; if it is interrupted, run it again). If `/etc/kerosene/tls` already
+exists, a vault outside `/var/lib/kerosene` that has its own `DATA/tls` keeps
+using it, and `kerosene setup` checks and renews that one. Docker installs are unchanged and keep the certificate in
 `DATA/tls` inside the volume.
 
 ## 2. Create your vault in the browser
