@@ -617,25 +617,17 @@ async fn a_device_blocked_or_revoked_after_its_proof_cannot_open() {
     let _ = std::fs::remove_dir_all(&f.dir);
 }
 
-/// The admin's connection drops while the server writes a revocation: the
-/// sessions of the device end all the same.
-#[tokio::test]
-async fn revocation_ends_sessions_without_the_client() {
-    let f = init("revoke-gone");
-    let (state, app) = new_app(&f.dir);
-    let admin = unlock(&app, &f).await;
-    let device = device_proof(&app, &f, &f.b).await;
-    assert_eq!(send_key(&app, &f, &device).await, StatusCode::OK);
-
+/// The body of `PUT /api/devices/roster` that revokes `dev`.
+fn revocation(f: &Fixture, dev: &DeviceKeyPair) -> Value {
     let mut header = kerosene_vault::read_header(&f.dir).unwrap();
     let sealed = kerosene_vault::read_roster(&f.dir).unwrap().unwrap();
     let mut roster = f
         .keys
         .open_roster(&sealed, &header.roster_digest().unwrap())
         .unwrap();
-    assert!(roster.remove(&f.b.device_id()));
+    assert!(roster.remove(&dev.device_id()));
     roster.version += 1;
-    header.remove_device_slot(&f.keys, &f.b.device_id()).unwrap();
+    header.remove_device_slot(&f.keys, &dev.device_id()).unwrap();
     let (sealed, digest) = f.keys.seal_roster(&mut os_rng(), &roster).unwrap();
     header.set_roster_digest(&f.keys, digest).unwrap();
     let auth: Vec<Value> = kerosene_vault::DeviceAuthEntry::from_roster(&roster)
@@ -649,13 +641,26 @@ async fn revocation_ends_sessions_without_the_client() {
             })
         })
         .collect();
-    let body = json!({
+    json!({
         "header": b64::encode(header.to_bytes().as_bytes()),
         "roster": b64::encode(sealed.as_bytes()),
         "auth": auth,
         "target": "password",
         "auth_proof": b64::encode(&f.auth),
-    });
+    })
+}
+
+/// The admin's connection drops while the server writes a revocation: the
+/// sessions of the device end all the same.
+#[tokio::test]
+async fn revocation_ends_sessions_without_the_client() {
+    let f = init("revoke-gone");
+    let (state, app) = new_app(&f.dir);
+    let admin = unlock(&app, &f).await;
+    let device = device_proof(&app, &f, &f.b).await;
+    assert_eq!(send_key(&app, &f, &device).await, StatusCode::OK);
+
+    let body = revocation(&f, &f.b);
 
     // Another request holds the store, so the write starts only after the
     // client has gone: dropping the request is what the server does then.
@@ -697,6 +702,34 @@ async fn revocation_ends_sessions_without_the_client() {
         assert!(Instant::now() < deadline, "revoked: {revoked}, session: {st}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+/// The header without the device is already on disk when a later step of the
+/// revocation fails: its sessions end all the same, and no others do.
+#[tokio::test]
+async fn a_revocation_that_fails_late_still_ends_sessions() {
+    let f = init("revoke-late");
+    let (_state, app) = new_app(&f.dir);
+    let admin = unlock(&app, &f).await;
+    let device = device_proof(&app, &f, &f.b).await;
+    assert_eq!(send_key(&app, &f, &device).await, StatusCode::OK);
+    let body = revocation(&f, &f.b).to_string().into_bytes();
+
+    // Lifting the panic block of a revoked device is the last step.
+    std::fs::write(f.dir.join("devices.blocked"), b"damaged").unwrap();
+    let json = Some("application/json");
+    let (st, _, _) = send(&app, "PUT", "/api/devices/roster", Some(&admin), body, json).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    let header = kerosene_vault::read_header(&f.dir).unwrap();
+    assert!(!header.has_device_slot(&f.b.device_id()));
+
+    let records = "/api/records.bin?since=0";
+    let (st, _, _) = send(&app, "GET", records, Some(&device), Vec::new(), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    let (st, _, _) = send(&app, "GET", records, Some(&admin), Vec::new(), None).await;
+    assert_eq!(st, StatusCode::OK);
 
     let _ = std::fs::remove_dir_all(&f.dir);
 }

@@ -1284,11 +1284,14 @@ pub async fn put_devices_roster(
     let removed = tokio::task::spawn_blocking(move || {
         let removed = {
             let mut store = u2.store.lock().unwrap_or_else(|e| e.into_inner());
-            store.replace_devices(&header, &roster, &auth_entries, t, proof.as_slice())?
+            store.replace_devices(&header, &roster, &auth_entries, t, proof.as_slice())
         };
         // In this task, so it also happens when the client has gone away.
-        state.revoke_device_sessions(&removed);
-        Ok::<_, kerosene_vault::Error>(removed)
+        match &removed {
+            Ok(removed) => state.revoke_device_sessions(removed),
+            Err(_) => state.end_unenrolled_sessions(),
+        }
+        removed
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))??;

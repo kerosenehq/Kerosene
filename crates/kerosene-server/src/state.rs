@@ -546,31 +546,52 @@ impl AppState {
     /// Terminates every active or proven session (including locked drop-upload
     /// sessions) belonging to any device in `revoked`.
     pub fn revoke_device_sessions(&self, revoked: &[DeviceId]) {
-        if revoked.is_empty() {
-            return;
+        if !revoked.is_empty() {
+            self.end_device_sessions(|id| revoked.contains(id));
         }
+    }
+
+    /// Terminates the sessions of every device that is not enrolled on disk,
+    /// for a revocation that failed: it may have replaced the header first.
+    /// If the files cannot be read, no device counts as enrolled.
+    pub fn end_unenrolled_sessions(&self) {
+        let header = kerosene_vault::read_header(&self.0.config.data_dir);
+        self.end_device_sessions(|id| {
+            !header.as_ref().is_ok_and(|h| h.has_device_slot(id)) && !self.is_uploader(id).unwrap_or(false)
+        });
+    }
+
+    /// Whether `devices.auth` lists the device as an uploader.
+    fn is_uploader(&self, id: &DeviceId) -> Result<bool, kerosene_vault::Error> {
+        let table = kerosene_vault::read_auth_table(&self.0.config.data_dir)?;
+        Ok(table
+            .iter()
+            .any(|e| e.device_id == *id && e.role == DeviceRole::Uploader))
+    }
+
+    fn end_device_sessions(&self, ended: impl Fn(&DeviceId) -> bool) {
         self.0.sessions.lock().unwrap().retain(|_, s| {
             let dev = match s {
                 Session::Proven { method, .. } => method.device_id(),
                 Session::Full { device_id, .. } => *device_id,
             };
-            !dev.is_some_and(|d| revoked.contains(&d))
+            !dev.is_some_and(|d| ended(&d))
         });
         self.0
             .challenges
             .lock()
             .unwrap()
-            .retain(|_, c| !revoked.contains(&c.device_id));
+            .retain(|_, c| !ended(&c.device_id));
         self.0
             .drop_sessions
             .lock()
             .unwrap()
-            .retain(|_, s| !revoked.contains(&s.device_id));
+            .retain(|_, s| !ended(&s.device_id));
         self.0
             .drop_challenges
             .lock()
             .unwrap()
-            .retain(|_, c| !revoked.contains(&c.device_id));
+            .retain(|_, c| !ended(&c.device_id));
     }
 
     /// Tells every open tab the vault reached change number `seq`.
