@@ -1424,8 +1424,8 @@ impl AppState {
         Ok((token, DROP_SESSION_TTL.as_secs()))
     }
 
-    /// Validates a 1-hour drop-only token, checking panic pause, expiry, block
-    /// list, and per-device rate limit.
+    /// Validates a 1-hour drop-only token, checking panic pause, expiry,
+    /// enrolment, block list, and per-device rate limit.
     pub fn verify_drop_token(&self, token: &str) -> Result<DeviceId, UnlockError> {
         if self.0.drop_paused.load(Ordering::SeqCst) {
             return Err(UnlockError::Refused(
@@ -1445,8 +1445,12 @@ impl AppState {
                 None => return Err(UnlockError::BadCredentials),
             }
         };
-        let blocked = self.blocked().map_err(|e| UnlockError::Other(e.to_string()))?;
-        if blocked.contains(&device_id) {
+        let other = |e: kerosene_vault::Error| UnlockError::Other(e.to_string());
+        // The CLI can revoke a device while the server is locked, without
+        // telling the server.
+        if !self.is_uploader(&device_id).map_err(other)?
+            || self.blocked().map_err(other)?.contains(&device_id)
+        {
             self.0
                 .drop_sessions
                 .lock()

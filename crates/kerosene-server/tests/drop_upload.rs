@@ -901,3 +901,63 @@ async fn locked_drop_upload_isolation_quota_panic_revocation_and_adopt() {
     let _ = OpenOptions::default();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `kerosene device revoke` can run while the server is locked, and the
+/// server is not told: the uploader's token must stop working all the same.
+#[tokio::test]
+async fn a_revoked_uploader_cannot_use_its_token() {
+    let dir = scratch("revoked-token");
+    let pw = Password::new(PW).unwrap();
+    let opts = OpenOptions {
+        seen_dir: None,
+        enforce_kdf_floor: false,
+        accept_older_state: false,
+    };
+    let mut v = Vault::init(&dir, &pw, testing::insecure_params(256, 1, 1).unwrap(), &opts)
+        .unwrap()
+        .0;
+    let revoked = DeviceKeyPair::generate(&mut os_rng()).unwrap();
+    let kept = DeviceKeyPair::generate(&mut os_rng()).unwrap();
+    for (dev, name) in [(&revoked, "Lost phone"), (&kept, "Phone")] {
+        v.enroll_device(dev.public().clone(), name.into(), DeviceRole::Uploader, false)
+            .unwrap();
+    }
+    drop(v);
+
+    let (_state, app) = new_app(&dir, 1 << 30);
+    let revoked_token = drop_login(&app, &revoked).await;
+    let kept_token = drop_login(&app, &kept).await;
+    assert_eq!(start_drop_upload(&app, &revoked_token).await, StatusCode::CREATED);
+
+    let mut v = Vault::open(&dir, kerosene_vault::Unlock::Password(&pw), &opts).unwrap();
+    assert!(v.revoke_device(&revoked.device_id()).unwrap().0);
+    drop(v);
+    assert_eq!(
+        start_drop_upload(&app, &revoked_token).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(start_drop_upload(&app, &kept_token).await, StatusCode::CREATED);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn start_drop_upload(app: &axum::Router, token: &str) -> StatusCode {
+    let body = json!({
+        "blob": BlobId::generate(&mut os_rng()).to_string(),
+        "length": blob_file_len(10, true),
+    });
+    let body = body.to_string().into_bytes();
+    let json = Some("application/json");
+    send(
+        app,
+        "POST",
+        "/api/drop/uploads",
+        None,
+        Some(token),
+        &[],
+        body,
+        json,
+    )
+    .await
+    .0
+}
