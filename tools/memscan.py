@@ -5,9 +5,10 @@
 
 HEX_MARKERS="hex1 hex2 ..." adds binary secrets. Markers come from the
 environment, never argv (argv is world-readable in
-/proc). Prints how many regions and bytes were read and how many hits
-were found, never a marker. Exit 0 clean, 1 hit, 2 not permitted (reading
-another process's memory needs root, or ptrace rights over it)."""
+/proc). Prints how many regions and bytes were read, how many hits were
+found and of which kind, never a marker. Exit 0 clean, 1 hit, 2 not
+permitted (reading another process's memory needs root, or ptrace rights
+over it)."""
 
 import os
 import re
@@ -16,32 +17,56 @@ import sys
 sys.dont_write_bytecode = True
 
 
+def program_text(maps: list[str]) -> list[bytes]:
+    """The program and its libraries, as on disk: every file mapped as code."""
+    fields = [line.split(None, 5) for line in maps]
+    paths = {f[5] for f in fields if len(f) == 6 and "x" in f[1] and f[5].startswith("/")}
+    text = []
+    for path in sorted(paths):
+        try:
+            with open(path, "rb") as f:
+                text.append(f.read())
+        except OSError:
+            pass  # Then its words count as hits.
+    return text
+
+
 def main() -> int:
     pid = int(sys.argv[1])
-    markers = [m.encode() for m in os.environ.get("MARKERS", "").split() if m]
+    # (what to call it, the bytes)
+    markers = [(f"marker {i}", m.encode()) for i, m in enumerate(os.environ.get("MARKERS", "").split(), 1)]
     phrase_words = [w for w in os.environ.get("PHRASE_WORDS", "").split() if w]
     # Build phrase-derived markers covering every word without false-positiving
     # on short English words in libc / the static BIP-39 table in .rodata:
     # every adjacent space pair, JSON array pair, and numbered display line.
+    phrase = []
     for i in range(len(phrase_words) - 1):
-        markers.append(f"{phrase_words[i]} {phrase_words[i + 1]}".encode())
-        markers.append(f'"{phrase_words[i]}","{phrase_words[i + 1]}"'.encode())
+        phrase.append(f"{phrase_words[i]} {phrase_words[i + 1]}".encode())
+        phrase.append(f'"{phrase_words[i]}","{phrase_words[i + 1]}"'.encode())
     for i, w in enumerate(phrase_words):
-        markers.append(f"{i + 1}. {w}".encode())
+        phrase.append(f"{i + 1}. {w}".encode())
     long_words = sorted({w.encode() for w in phrase_words if len(w) >= 5})
     # Binary secrets (drop key seeds, master key) as hex, from the environment.
-    markers += [bytes.fromhex(h) for h in os.environ.get("HEX_MARKERS", "").split() if h]
-    if not markers:
+    hex_markers = os.environ.get("HEX_MARKERS", "").split()
+    markers += [(f"binary secret {i}", bytes.fromhex(h)) for i, h in enumerate(hex_markers, 1)]
+    if not markers and not phrase:
         print("memscan: no markers given")
         return 2
-    longest = max(len(m) for m in markers)
     regions = read = hits = 0
+    kinds = set()
     try:
         maps = open(f"/proc/{pid}/maps").read().splitlines()
         mem = open(f"/proc/{pid}/mem", "rb", buffering=0)
     except PermissionError:
         print("memscan: not permitted (run as root)")
         return 2
+    # Two words of a random phrase can also be next to each other in a help
+    # text or an error message. Only such pairs are left out: the other words
+    # of the phrase, and every other marker, still count.
+    text = program_text(maps)
+    markers += [("recovery words", m) for m in phrase if not any(m in t for t in text)]
+    del text
+    longest = max((len(m) for _, m in markers), default=1)
     for line in maps:
         m = re.match(r"([0-9a-f]+)-([0-9a-f]+) (\S+)", line)
         if not m or m.group(3)[0] != "r" or line.endswith(("[vvar]", "[vsyscall]", "[vvar_vclock]")):
@@ -61,7 +86,10 @@ def main() -> int:
             if not chunk:
                 break
             buf = tail + chunk
-            hits += sum(buf.count(mk) for mk in markers)
+            for kind, mk in markers:
+                if n_found := buf.count(mk):
+                    hits += n_found
+                    kinds.add(kind)
             # In writable memory (heap/stack/anon), also flag any 512-byte
             # window that holds 3 or more distinct new recovery words (>=5 chars).
             if writable and len(long_words) >= 3:
@@ -82,13 +110,15 @@ def main() -> int:
                             seen.add(w1)
                             if len(seen) >= 3:
                                 hits += 1
+                                kinds.add("recovery words")
                                 break
                         if hits:
                             break
             tail = buf[-(longest - 1):] if longest > 1 else b""
             read += len(chunk)
             at += len(chunk)
-    print(f"memscan: {regions} regions, {read / 1e6:.1f} MB read, {hits} hit(s)")
+    found = ": " + ", ".join(sorted(kinds)) if hits else ""
+    print(f"memscan: {regions} regions, {read / 1e6:.1f} MB read, {hits} hit(s){found}")
     return 1 if hits else 0
 
 

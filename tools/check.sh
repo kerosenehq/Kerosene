@@ -63,6 +63,9 @@ tools/backup_cli_test.sh
 step "installer script (LAN detection, startup wait, output parsing)"
 tools/install_sh_test.sh
 
+step "the canary's memory scanner"
+python3 -I tools/memscan_test.py
+
 step "advisories"
 cargo audit -q
 cargo audit -q --file crates/kerosene-crypto/fuzz/Cargo.lock
