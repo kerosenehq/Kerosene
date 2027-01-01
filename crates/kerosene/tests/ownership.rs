@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Both tests copy the binary and then spawn it. Run in parallel, one test
+/// The tests copy the binary and then spawn it. Run in parallel, one test
 /// can fork while the other still holds its copy open for writing, and exec
 /// then fails with "Text file busy". Run them one at a time.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -393,6 +393,56 @@ fn root_backups_preserve_backup_folder_owner() {
         &as_root(&["backup", own.to_str().unwrap()]),
     );
     assert_eq!(find_wrong_owners(&own, 0, 0), Vec::new());
+}
+
+/// The vault folder can belong to root, such as a mount point the service may
+/// write to. A certificate root renews there must stay readable for it.
+#[test]
+fn root_renews_the_certificate_for_the_service_in_a_root_owned_folder() {
+    // SAFETY: geteuid has no preconditions and never fails.
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!(
+            "SKIP: root_renews_the_certificate_for_the_service_in_a_root_owned_folder requires root (euid != 0)"
+        );
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (uid, gid) = unprivileged_ids(63000);
+    let work = TempWorkDir::new("tls");
+    let bin = work.path().join("kerosene");
+    fs::copy(env!("CARGO_BIN_EXE_kerosene"), &bin).expect("copy kerosene binary");
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod binary");
+
+    let [vault, user_state, root_state, other] =
+        ["vault", "user-state", "root-state", "other"].map(|n| work.path().join(n));
+    for d in [&vault, &user_state, &root_state, &other] {
+        fs::create_dir(d).expect("create subdir");
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).expect("chmod subdir");
+    }
+    chown_path(&user_state, uid, gid);
+    chown_path(&vault, uid, gid);
+    let pw = "ownership test password one";
+    assert_ok(
+        "init",
+        &vault_cmd(&bin, &vault, &user_state, Some((uid, gid)), pw, &["init"]),
+    );
+    chown_path(&vault, 0, gid);
+    fs::set_permissions(&vault, fs::Permissions::from_mode(0o770)).expect("chmod vault");
+
+    let tls = vault.join("tls");
+    let renew = || vault_cmd(&bin, &vault, &root_state, None, pw, &["tls", "renew"]);
+    let old = fs::read(tls.join("server.key")).expect("read key");
+    assert_ok("tls renew as root", &renew());
+    assert_ne!(fs::read(tls.join("server.key")).expect("read key"), old);
+    assert_eq!(find_wrong_owners(&tls, uid, gid), Vec::new());
+
+    // The service can put a link there; root must not follow it.
+    fs::rename(&tls, vault.join("tls.old")).expect("move tls");
+    std::os::unix::fs::symlink(&other, &tls).expect("link tls");
+    chown_path(&tls, uid, gid);
+    let out = renew();
+    assert!(!out.status.success(), "root followed the link");
+    assert_eq!(fs::read_dir(&other).expect("read dir").count(), 0);
 }
 
 #[test]

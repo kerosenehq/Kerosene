@@ -275,7 +275,12 @@ pub fn generate(data_dir: &Path, names: &[String]) -> Result<String, TlsError> {
             .create(data_dir)
             .map_err(err)?;
     }
-    let owner = VaultOwner::from_vault_dir(data_dir).map_err(err)?;
+    // The service can keep its vault in a folder that belongs to root, such as
+    // a mount point. Its own `tls` folder then tells who must read the key.
+    let owner = match VaultOwner::from_vault_dir(data_dir).map_err(err)? {
+        Some(owner) => Some(owner),
+        None => VaultOwner::from_vault_dir(dir).map_err(err)?,
+    };
     mkdir_private_owned(dir, owner).map_err(err)?;
     generate_files(dir, names, owner, 0o600)
 }

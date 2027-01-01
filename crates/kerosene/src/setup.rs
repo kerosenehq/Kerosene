@@ -1582,6 +1582,19 @@ listening on https://127.0.0.1:8443
         assert_ne!(fingerprint, own_fp);
         assert_eq!(resolve_dir_with(&data, &sys), data.join("tls"));
         assert_eq!(ca_fingerprint_in_dir(&data.join("tls")).unwrap(), fingerprint);
+
+        // Files that are links stay in use.
+        fs::rename(data.join("tls/names.txt"), d.join("names.txt")).unwrap();
+        std::os::unix::fs::symlink(d.join("names.txt"), data.join("tls/names.txt")).unwrap();
+        let action = prepare_system_tls(&data, &sys, 0, &names, &names, now).unwrap();
+        assert_eq!(action, TlsSetupAction::Reused(fingerprint));
+
+        fs::remove_file(data.join("tls/server.key")).unwrap();
+        let action = prepare_system_tls(&data, &sys, 0, &names, &names, now).unwrap();
+        let TlsSetupAction::Replaced { reason, .. } = action else {
+            panic!("expected Replaced, got {action:?}");
+        };
+        assert_eq!(reason, "missing server.key");
         assert_eq!(ca_fingerprint_in_dir(&sys).unwrap(), sys_fp);
 
         fs::remove_dir_all(&d).unwrap();
