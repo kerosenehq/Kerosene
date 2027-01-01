@@ -1282,10 +1282,10 @@ pub async fn put_devices_roster(
     }
     let u2 = Arc::clone(&u);
     let removed = tokio::task::spawn_blocking(move || {
-        let removed = {
-            let mut store = u2.store.lock().unwrap_or_else(|e| e.into_inner());
-            store.replace_devices(&header, &roster, &auth_entries, t, proof.as_slice())
-        };
+        // Held until the sessions have ended: a device enrolled in between
+        // could otherwise lose its new one.
+        let mut store = u2.store.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = store.replace_devices(&header, &roster, &auth_entries, t, proof.as_slice());
         // In this task, so it also happens when the client has gone away.
         match &removed {
             Ok(removed) => state.revoke_device_sessions(removed),

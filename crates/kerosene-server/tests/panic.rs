@@ -650,6 +650,17 @@ fn revocation(f: &Fixture, dev: &DeviceKeyPair) -> Value {
     })
 }
 
+/// The body of a `PUT /api/devices/roster` with a wrong password proof.
+fn refused_roster_change() -> Value {
+    json!({
+        "header": "",
+        "roster": "",
+        "auth": [],
+        "target": "password",
+        "auth_proof": b64::encode(&[0; 32]),
+    })
+}
+
 /// The admin's connection drops while the server writes a revocation: the
 /// sessions of the device end all the same.
 #[tokio::test]
@@ -715,6 +726,8 @@ async fn a_revocation_that_fails_late_still_ends_sessions() {
     let admin = unlock(&app, &f).await;
     let device = device_proof(&app, &f, &f.b).await;
     assert_eq!(send_key(&app, &f, &device).await, StatusCode::OK);
+    let enrolled = device_proof(&app, &f, &f.a).await;
+    assert_eq!(send_key(&app, &f, &enrolled).await, StatusCode::OK);
     let body = revocation(&f, &f.b).to_string().into_bytes();
 
     // Lifting the panic block of a revoked device is the last step.
@@ -724,6 +737,89 @@ async fn a_revocation_that_fails_late_still_ends_sessions() {
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
     let header = kerosene_vault::read_header(&f.dir).unwrap();
     assert!(!header.has_device_slot(&f.b.device_id()));
+
+    let records = "/api/records.bin?since=0";
+    let (st, _, _) = send(&app, "GET", records, Some(&device), Vec::new(), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    for kept in [&admin, &enrolled] {
+        let (st, _, _) = send(&app, "GET", records, Some(kept), Vec::new(), None).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+/// A failed roster change reads which devices are enrolled and ends the
+/// sessions of the others. It holds the store meanwhile: a device enrolled in
+/// between would lose its new session.
+#[tokio::test]
+async fn a_failed_roster_change_holds_the_store_until_sessions_ended() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = init("roster-race");
+    let (state, app) = new_app(&f.dir);
+    let admin = unlock(&app, &f).await;
+    let device = device_proof(&app, &f, &f.a).await;
+    assert_eq!(send_key(&app, &f, &device).await, StatusCode::OK);
+
+    // Reading the header waits until something is written to the pipe.
+    let path = f.dir.join("vault.header");
+    let header = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&path).status().unwrap();
+    assert!(made.success());
+
+    let body = refused_roster_change();
+    let request = tokio::spawn({
+        let (app, admin) = (app.clone(), admin.clone());
+        async move {
+            let body = body.to_string().into_bytes();
+            let json = Some("application/json");
+            send(&app, "PUT", "/api/devices/roster", Some(&admin), body, json)
+                .await
+                .0
+        }
+    });
+    // Opening the pipe fails until the server has opened it for reading.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut pipe = loop {
+        let mut opts = std::fs::OpenOptions::new();
+        match opts.write(true).custom_flags(libc::O_NONBLOCK).open(&path) {
+            Ok(p) => break p,
+            Err(e) => assert!(Instant::now() < deadline, "the header is not read: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let held = state.unlocked().unwrap().store.try_lock().is_err();
+    pipe.write_all(&header).unwrap();
+    drop(pipe);
+    assert_ne!(request.await.unwrap(), StatusCode::OK);
+    assert!(held, "another roster change could come in between");
+
+    let records = "/api/records.bin?since=0";
+    for kept in [&admin, &device] {
+        let (st, _, _) = send(&app, "GET", records, Some(kept), Vec::new(), None).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
+/// When the header cannot be read after a failed change, no device counts as
+/// enrolled. Sessions without a device stay.
+#[tokio::test]
+async fn a_failed_roster_change_with_a_damaged_header_ends_device_sessions() {
+    let f = init("roster-damaged");
+    let (_state, app) = new_app(&f.dir);
+    let admin = unlock(&app, &f).await;
+    let device = device_proof(&app, &f, &f.a).await;
+    assert_eq!(send_key(&app, &f, &device).await, StatusCode::OK);
+
+    let body = refused_roster_change().to_string().into_bytes();
+    std::fs::write(f.dir.join("vault.header"), b"damaged").unwrap();
+    let json = Some("application/json");
+    let (st, _, _) = send(&app, "PUT", "/api/devices/roster", Some(&admin), body, json).await;
+    assert_ne!(st, StatusCode::OK);
 
     let records = "/api/records.bin?since=0";
     let (st, _, _) = send(&app, "GET", records, Some(&device), Vec::new(), None).await;

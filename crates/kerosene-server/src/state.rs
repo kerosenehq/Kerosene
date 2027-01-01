@@ -288,6 +288,13 @@ struct Inner {
     backup_runtime: Mutex<BackupRuntime>,
 }
 
+/// Whether the auth table lists the device as an uploader.
+fn lists_uploader(table: &[kerosene_vault::DeviceAuthEntry], id: &DeviceId) -> bool {
+    table
+        .iter()
+        .any(|e| e.device_id == *id && e.role == DeviceRole::Uploader)
+}
+
 fn token_hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
@@ -553,20 +560,14 @@ impl AppState {
 
     /// Terminates the sessions of every device that is not enrolled on disk,
     /// for a revocation that failed: it may have replaced the header first.
-    /// If the files cannot be read, no device counts as enrolled.
+    /// If the files cannot be read, no device counts as enrolled. The caller
+    /// holds the store, so that no device is enrolled in the meantime.
     pub fn end_unenrolled_sessions(&self) {
         let header = kerosene_vault::read_header(&self.0.config.data_dir);
+        let auth = kerosene_vault::read_auth_table(&self.0.config.data_dir).unwrap_or_default();
         self.end_device_sessions(|id| {
-            !header.as_ref().is_ok_and(|h| h.has_device_slot(id)) && !self.is_uploader(id).unwrap_or(false)
+            !header.as_ref().is_ok_and(|h| h.has_device_slot(id)) && !lists_uploader(&auth, id)
         });
-    }
-
-    /// Whether `devices.auth` lists the device as an uploader.
-    fn is_uploader(&self, id: &DeviceId) -> Result<bool, kerosene_vault::Error> {
-        let table = kerosene_vault::read_auth_table(&self.0.config.data_dir)?;
-        Ok(table
-            .iter()
-            .any(|e| e.device_id == *id && e.role == DeviceRole::Uploader))
     }
 
     fn end_device_sessions(&self, ended: impl Fn(&DeviceId) -> bool) {
@@ -1448,9 +1449,8 @@ impl AppState {
         let other = |e: kerosene_vault::Error| UnlockError::Other(e.to_string());
         // The CLI can revoke a device while the server is locked, without
         // telling the server.
-        if !self.is_uploader(&device_id).map_err(other)?
-            || self.blocked().map_err(other)?.contains(&device_id)
-        {
+        let auth = kerosene_vault::read_auth_table(&self.0.config.data_dir).map_err(other)?;
+        if !lists_uploader(&auth, &device_id) || self.blocked().map_err(other)?.contains(&device_id) {
             self.0
                 .drop_sessions
                 .lock()

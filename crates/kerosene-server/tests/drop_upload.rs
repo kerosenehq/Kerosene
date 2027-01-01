@@ -941,6 +941,60 @@ async fn a_revoked_uploader_cannot_use_its_token() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A failed roster change ends no session of an enrolled uploader. If
+/// `devices.auth` cannot be read, no uploader counts as enrolled.
+#[tokio::test]
+async fn a_failed_roster_change_keeps_enrolled_uploaders() {
+    let dir = scratch("roster-failed");
+    let pw = Password::new(PW).unwrap();
+    let opts = OpenOptions {
+        seen_dir: None,
+        enforce_kdf_floor: false,
+        accept_older_state: false,
+    };
+    let mut v = Vault::init(&dir, &pw, testing::insecure_params(256, 1, 1).unwrap(), &opts)
+        .unwrap()
+        .0;
+    let uploader = DeviceKeyPair::generate(&mut os_rng()).unwrap();
+    v.enroll_device(
+        uploader.public().clone(),
+        "Phone".into(),
+        DeviceRole::Uploader,
+        false,
+    )
+    .unwrap();
+    drop(v);
+
+    let (_state, app) = new_app(&dir, 1 << 30);
+    let token = drop_login(&app, &uploader).await;
+    let (admin, _, _) = unlock_password(&app).await;
+    let change = async || {
+        let wrong_proof = json!({
+            "header": "",
+            "roster": "",
+            "auth": [],
+            "target": "password",
+            "auth_proof": b64::encode(&[0; 32]),
+        });
+        let body = wrong_proof.to_string().into_bytes();
+        let json = Some("application/json");
+        let path = "/api/devices/roster";
+        let (st, _, _) = send(&app, "PUT", path, Some(&admin), None, &[], body, json).await;
+        assert_ne!(st, StatusCode::OK);
+    };
+    change().await;
+    assert_eq!(start_drop_upload(&app, &token).await, StatusCode::CREATED);
+
+    let auth = std::fs::read(dir.join("devices.auth")).unwrap();
+    std::fs::write(dir.join("devices.auth"), b"damaged").unwrap();
+    assert_ne!(start_drop_upload(&app, &token).await, StatusCode::CREATED);
+    change().await;
+    std::fs::write(dir.join("devices.auth"), auth).unwrap();
+    assert_eq!(start_drop_upload(&app, &token).await, StatusCode::UNAUTHORIZED);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 async fn start_drop_upload(app: &axum::Router, token: &str) -> StatusCode {
     let body = json!({
         "blob": BlobId::generate(&mut os_rng()).to_string(),
